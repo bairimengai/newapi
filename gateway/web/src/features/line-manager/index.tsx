@@ -1,0 +1,157 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
+import { useTranslation } from 'react-i18next'
+
+import { ErrorState } from '@/components/error-state'
+import { SectionPageLayout } from '@/components/layout'
+import { LoadingState } from '@/components/loading-state'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+
+import { getChannels, getConfig, getStatus } from './api'
+import { ConfigEditor } from './components/config-editor'
+import { HealthPanel } from './components/health-panel'
+import { HistoryPanel, IncidentPanel } from './components/history-panel'
+import { TracePanel } from './components/trace-panel'
+import type { ConfigRevision } from './types'
+
+export function LineManager() {
+  const { t } = useTranslation()
+  const client = useQueryClient()
+  const config = useQuery({
+    queryKey: ['line-manager', 'config'],
+    queryFn: getConfig,
+    refetchOnWindowFocus: false,
+  })
+  const channels = useQuery({
+    queryKey: ['line-manager', 'channels'],
+    queryFn: getChannels,
+  })
+  const status = useQuery({
+    queryKey: ['line-manager', 'status'],
+    queryFn: getStatus,
+  })
+  const saved = (snapshot: ConfigRevision) => {
+    client.setQueryData(['line-manager', 'config'], snapshot)
+    void client.invalidateQueries({ queryKey: ['line-manager', 'versions'] })
+    void client.invalidateQueries({ queryKey: ['line-manager', 'status'] })
+    void client.invalidateQueries({ queryKey: ['line-manager', 'incidents'] })
+  }
+  return (
+    <SectionPageLayout stackActionsOnMobile>
+      <SectionPageLayout.Title>{t('Line Manager')}</SectionPageLayout.Title>
+      <SectionPageLayout.Actions>
+        <Button variant='outline' render={<Link to='/channels' />}>
+          {t('Native channels')}
+        </Button>
+        <Button
+          variant='outline'
+          render={
+            <Link to='/usage-logs/$section' params={{ section: 'common' }} />
+          }
+        >
+          {t('Native usage logs')}
+        </Button>
+      </SectionPageLayout.Actions>
+      <SectionPageLayout.Content>
+        <div className='space-y-4 pb-6'>
+          <div className='flex flex-wrap items-center gap-2 rounded-lg border p-3 text-sm'>
+            <Badge variant='outline'>{t('Single-instance deployment')}</Badge>
+            {status.data && (
+              <>
+                <Badge
+                  variant={status.data.ready ? 'secondary' : 'destructive'}
+                >
+                  {status.data.ready
+                    ? t('Routing ready')
+                    : t('Routing unavailable')}
+                </Badge>
+                <span className='text-muted-foreground'>
+                  {status.data.worker_running
+                    ? t('Recovery worker running')
+                    : t('Recovery worker stopped')}
+                </span>
+              </>
+            )}
+            {status.isError && (
+              <span className='text-destructive'>
+                {t('Runtime status unavailable')}
+              </span>
+            )}
+            <span className='text-muted-foreground'>
+              {t(
+                'Native authentication, token accounting and model pricing are preserved.'
+              )}
+            </span>
+          </div>
+          {(config.isPending || channels.isPending) && <LoadingState />}
+          {(config.isError || channels.isError) && (
+            <ErrorState
+              description={t(
+                'Unable to load line configuration or native channels.'
+              )}
+              onRetry={() => {
+                void config.refetch()
+                void channels.refetch()
+              }}
+            />
+          )}
+          {config.data && channels.data && (
+            <Tabs defaultValue='config'>
+              <TabsList className='h-auto max-w-full flex-wrap justify-start'>
+                <TabsTrigger value='config'>{t('Configuration')}</TabsTrigger>
+                <TabsTrigger value='health'>{t('Health states')}</TabsTrigger>
+                <TabsTrigger value='traces'>{t('Request traces')}</TabsTrigger>
+                <TabsTrigger value='events'>{t('Events')}</TabsTrigger>
+                <TabsTrigger value='versions'>
+                  {t('Version history')}
+                </TabsTrigger>
+              </TabsList>
+              <TabsContent value='config' className='pt-3' keepMounted>
+                <ConfigEditor
+                  key={config.data.revision}
+                  snapshot={config.data}
+                  channels={channels.data}
+                  onSaved={saved}
+                />
+              </TabsContent>
+              <TabsContent value='health' className='pt-3'>
+                <HealthPanel
+                  minSamples={config.data.config.health.min_samples}
+                />
+              </TabsContent>
+              <TabsContent value='traces' className='pt-3'>
+                <TracePanel />
+              </TabsContent>
+              <TabsContent value='events' className='pt-3'>
+                <IncidentPanel />
+              </TabsContent>
+              <TabsContent value='versions' className='pt-3'>
+                <HistoryPanel snapshot={config.data} onSaved={saved} />
+              </TabsContent>
+            </Tabs>
+          )}
+        </div>
+      </SectionPageLayout.Content>
+    </SectionPageLayout>
+  )
+}

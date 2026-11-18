@@ -1,0 +1,83 @@
+name: ${COMPOSE_PROJECT_NAME:-newapi}
+services:
+  new-api:
+    image: ${NEWAPI_IMAGE:-new-api-lines:local}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+    restart: unless-stopped
+    command: ["--log-dir", "/app/logs"]
+    ports:
+      - "127.0.0.1:${NEWAPI_PORT:-3000}:3000"
+    environment:
+      SQL_DSN: "newapi:${MYSQL_PASSWORD:?Generate deploy/.env first}@tcp(mysql:3306)/newapi?charset=utf8mb4&parseTime=True&loc=Local"
+      REDIS_CONN_STRING: "redis://:${REDIS_PASSWORD:?Generate deploy/.env first}@redis:6379/0"
+      SESSION_SECRET: ${SESSION_SECRET:?Generate deploy/.env first}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      SESSION_COOKIE_TRUSTED_URL: ${SESSION_COOKIE_TRUSTED_URL:-}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-none}
+      DEFAULT_LANGUAGE: ${DEFAULT_LANGUAGE:-zh-CN}
+      TZ: ${TZ:-Asia/Shanghai}
+      ERROR_LOG_ENABLED: "true"
+      BATCH_UPDATE_ENABLED: "true"
+      NODE_NAME: new-api-lines-1
+    volumes:
+      - gateway_data:/data
+      - gateway_logs:/app/logs
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/api/status | grep -Eq '\"success\"[[:space:]]*:[[:space:]]*true'"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  mysql:
+    image: mysql:8.4@sha256:0f51e63e537a1f176423fa03ef559aabe6fa4372a53160a44bc7e75da7d15364
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Generate deploy/.env first}
+      MYSQL_DATABASE: newapi
+      MYSQL_USER: newapi
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Generate deploy/.env first}
+      TZ: ${TZ:-Asia/Shanghai}
+    command: ["--innodb-buffer-pool-size=256M", "--max-connections=100"]
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$${MYSQL_PASSWORD}\" mysql --user=newapi --database=newapi --batch --skip-column-names -e 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  redis:
+    image: redis:7.4-alpine@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Generate deploy/.env first}
+    command: ["/bin/sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  gateway_data:
+  gateway_logs:
+  mysql_data:
+  redis_data:

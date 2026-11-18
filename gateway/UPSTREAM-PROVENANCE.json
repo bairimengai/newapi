@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/QuantumNous/new-api",
+  "tag": "v1.0.0-rc.51",
+  "commit": "c9c6da2786b6a0912215127e78e28fbc6650c85f",
+  "tagVerification": "https://api.github.com/repos/QuantumNous/new-api/git/ref/tags/v1.0.0-rc.51",
+  "sourceArchive": "https://codeload.github.com/QuantumNous/new-api/tar.gz/c9c6da2786b6a0912215127e78e28fbc6650c85f",
+  "archiveBytes": 7845464,
+  "archiveSHA256": "DE8CE65CBFAF9F72BD77F44D693710F58B972D8CEC52FE28794477BCB255DACD",
+  "retrievedAtUtc": "2026-11-18T17:05:30.4971836Z"
+}

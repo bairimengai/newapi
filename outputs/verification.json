@@ -1,0 +1,29 @@
+{
+  "checks": [
+    "20 chapters and 49 acceptance cases",
+    "Default same-channel retry succeeds in 2 attempts",
+    "Cross-line fallback shares total budget",
+    "Total attempts cannot exceed T",
+    "Disabled candidate skipped without consuming attempt",
+    "No retry after response written",
+    "First failure remains sample-insufficient",
+    "Consecutive recovery resets after failure",
+    "Third consecutive success restores",
+    "Forced enable bypasses health actions",
+    "Forced expiry starts fresh samples",
+    "Full-plan search works",
+    "Two-level model rotation",
+    "Alias cursors independent",
+    "Channel disabled in both pools",
+    "Low tokens trigger sampled channel disable",
+    "Success-rate strict threshold equality",
+    "Unknown usage excluded from denominator",
+    "Valid tool output not empty",
+    "Email accurately describes written response limitation",
+    "Desktop has no page overflow",
+    "Mobile has no page overflow",
+    "Expanded document still fits mobile width",
+    "No browser runtime errors"
+  ],
+  "date": "2026-11-18"
+}

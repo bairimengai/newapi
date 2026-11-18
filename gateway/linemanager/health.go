@@ -1,0 +1,540 @@
+package linemanager
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"gorm.io/gorm"
+	"local/newapi/healthkit"
+	"local/newapi/routekit"
+)
+
+const nativeHealthOwner = "line_manager:"
+
+func healthKeys(channelID int, name string) []string {
+	keys := []string{"channel:" + strconv.Itoa(channelID)}
+	if name != "" {
+		keys = append(keys, "model:"+strconv.Itoa(channelID)+":"+name)
+	}
+	return keys
+}
+func parseHealthKey(key string) (int, string, error) {
+	parts := strings.SplitN(key, ":", 3)
+	if len(parts) < 2 || (parts[0] != "channel" && parts[0] != "model") {
+		return 0, "", errors.New("invalid health entity key")
+	}
+	id, err := strconv.Atoi(parts[1])
+	if err != nil || id < 1 || strconv.Itoa(id) != parts[1] {
+		return 0, "", errors.New("invalid channel ID")
+	}
+	if parts[0] == "model" {
+		if len(parts) != 3 || parts[2] == "" {
+			return 0, "", errors.New("model name required")
+		}
+		if len(parts[2]) > 200 || strings.TrimSpace(parts[2]) != parts[2] {
+			return 0, "", errors.New("invalid health model name")
+		}
+		return id, parts[2], nil
+	}
+	if len(parts) != 2 {
+		return 0, "", errors.New("invalid channel key")
+	}
+	return id, "", nil
+}
+
+func healthRule(cfg Config, revision int64) healthkit.Rule {
+	r := healthkit.DefaultRule()
+	if revision < 1 {
+		revision = 1
+	}
+	r.Version = revision
+	r.WindowSeconds = cfg.Health.WindowSeconds
+	r.MinSamples = cfg.Health.MinSamples
+	r.MaxSamples = cfg.Health.MaxSamples
+	if r.MaxSamples == 0 {
+		r.MaxSamples = 100
+		if r.MaxSamples < r.MinSamples {
+			r.MaxSamples = r.MinSamples
+		}
+	}
+	r.Comparison = cfg.Health.Comparison
+	r.Threshold = cfg.Health.SuccessThreshold
+	if r.Comparison == healthkit.FailureAtLeast {
+		r.Threshold = cfg.Health.FailureThreshold
+	}
+	r.InstantFailure = cfg.Health.InstantFailure
+	r.Action = cfg.Health.Action
+	r.RecoveryAttempts = cfg.Recovery.Attempts
+	r.RecoverySuccesses = cfg.Recovery.Successes
+	r.Consecutive = cfg.Recovery.Consecutive
+	return r
+}
+
+func (m *Manager) initHealth() error {
+	engine, err := healthkit.New(healthRule(m.snapshot.Config, m.snapshot.Revision))
+	if err != nil {
+		return err
+	}
+	states := []healthkit.State{}
+	for _, record := range m.states {
+		if record.Payload == "" {
+			return fmt.Errorf("health state %s has no restorable payload", record.Key)
+		}
+		var state healthkit.State
+		if err := common.UnmarshalJsonStr(string(record.Payload), &state); err != nil {
+			return err
+		}
+		if state.Key != record.Key {
+			return fmt.Errorf("health payload key mismatch")
+		}
+		states = append(states, state)
+	}
+	if err = engine.Restore(states); err != nil {
+		return err
+	}
+	m.engine = engine
+	before := engine.SnapshotAll()
+	events := engine.Tick(time.Now())
+	if len(events) > 0 {
+		if err = m.persistHealthLocked(engine.SnapshotAll(), events, "", ""); err != nil {
+			_ = engine.Restore(before)
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) States() []StateRecord {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	result := make([]StateRecord, 0, len(m.states))
+	for _, record := range m.states {
+		result = append(result, record)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Key < result[j].Key })
+	return result
+}
+
+// persistHealthLocked commits the state and durable mail outbox together. The
+// caller holds m.mu and restores its Engine checkpoint if this transaction fails.
+func (m *Manager) persistHealthLocked(states []healthkit.State, events []healthkit.Event, requestID, reason string) error {
+	records := make([]StateRecord, 0, len(states))
+	now := time.Now()
+	for _, state := range states {
+		id, name, err := parseHealthKey(state.Key)
+		if err != nil {
+			return err
+		}
+		payload, err := common.Marshal(state)
+		if err != nil {
+			return err
+		}
+		record := m.states[state.Key]
+		record.Key = state.Key
+		record.ChannelID = id
+		record.Model = name
+		record.Status = string(state.Phase)
+		record.Epoch = state.Epoch
+		record.Samples = state.ValidSamples()
+		record.Failures = state.Failures
+		record.SuccessRate = state.SuccessRate()
+		record.UpdatedAt = now.Unix()
+		record.Payload = LargeText(payload)
+		record.ForceUntil = 0
+		if !state.ForcedUntil.IsZero() {
+			record.ForceUntil = state.ForcedUntil.Unix()
+		}
+		if reason != "" {
+			record.Reason = reason
+		}
+		for _, event := range events {
+			if event.Key == state.Key {
+				record.Reason = event.Kind + ": " + event.Reason
+				if reason != "" {
+					record.Reason += "; " + reason
+				}
+				if event.After == healthkit.Disabled || event.After == healthkit.Deprioritized {
+					record.NextProbe = now.Add(time.Duration(state.Rule.CooldownSeconds) * time.Second).Unix()
+				} else {
+					record.NextProbe = 0
+				}
+				if event.Kind == "probe_requested" {
+					record.NextProbe = -1
+				}
+			}
+		}
+		records = append(records, record)
+	}
+	cfg := m.snapshot.Config.Notifications
+	err := m.db.Transaction(func(tx *gorm.DB) error {
+		for i := range records {
+			if err := tx.Save(&records[i]).Error; err != nil {
+				return err
+			}
+		}
+		for _, event := range events {
+			detail, err := common.Marshal(healthIncidentDetail{Event: event, Affected: affectedRoutes(m.snapshot.Config, event.Key), Recovery: m.snapshot.Config.Recovery, ResponseBoundary: "此处置影响后续候选选择；已写给调用方的响应不得重试或拼接第二份回答。是否实际切换以及是否救回，以同请求的切换事件和最终日志为准。"})
+			if err != nil {
+				return err
+			}
+			incident := Incident{CreatedAt: now.Unix(), Kind: event.Kind, Key: event.Key, RequestID: requestID, Detail: LargeText(detail), Delivery: "disabled", NextAttempt: now.Unix()}
+			if cfg.Enabled && len(cfg.Recipients) > 0 {
+				recipients, err := common.Marshal(cfg.Recipients)
+				if err != nil {
+					return err
+				}
+				incident.Recipients = string(recipients)
+				incident.Delivery = "pending"
+			}
+			if err := tx.Create(&incident).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		m.states[record.Key] = record
+	}
+	return nil
+}
+
+func (m *Manager) ensureHealthLocked(keys []string, now time.Time) error {
+	before := m.engine.SnapshotAll()
+	rule := healthRule(m.snapshot.Config, m.snapshot.Revision)
+	changed := []healthkit.State{}
+	events := []healthkit.Event{}
+	for _, key := range keys {
+		if err := m.engine.Configure(key, rule, now); err != nil {
+			return err
+		}
+		state := m.engine.Snapshot(key)
+		if !state.Complete {
+			var event *healthkit.Event
+			state, event = m.engine.RestartEpoch(key, now)
+			events = append(events, *event)
+		}
+		if prior, ok := m.states[key]; !ok || prior.Epoch != state.Epoch {
+			changed = append(changed, state)
+		}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	if err := m.persistHealthLocked(changed, events, "", ""); err != nil {
+		_ = m.engine.Restore(before)
+		for _, key := range keys {
+			m.engine.SetComplete(key, false)
+		}
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) Epochs(target routekit.Target) map[string]uint64 {
+	if err := m.expireForcedKeys(healthKeys(target.ChannelID, target.Model)); err != nil {
+		common.SysError("line manager force expiry: " + err.Error())
+		return map[string]uint64{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	keys := healthKeys(target.ChannelID, target.Model)
+	if err := m.ensureHealthLocked(keys, time.Now()); err != nil {
+		common.SysError("line manager health snapshot: " + err.Error())
+	}
+	result := map[string]uint64{}
+	for _, key := range keys {
+		result[key] = m.engine.Snapshot(key).Epoch
+	}
+	return result
+}
+
+func (m *Manager) EligibleState(target routekit.Target) bool {
+	if err := m.expireForcedKeys(healthKeys(target.ChannelID, target.Model)); err != nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, key := range healthKeys(target.ChannelID, target.Model) {
+		if m.states[key].Status == string(healthkit.Disabled) {
+			return false
+		}
+	}
+	return true
+}
+func (m *Manager) Deprioritized(target routekit.Target) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, key := range healthKeys(target.ChannelID, target.Model) {
+		if m.states[key].Status == string(healthkit.Deprioritized) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) Action(key, action string, duration int, reason string) error {
+	id, _, err := parseHealthKey(key)
+	if err != nil {
+		return err
+	}
+	if duration < 0 || duration > 7*24*3600 {
+		return errors.New("force duration must be 0..604800 seconds")
+	}
+	nativeChannel, err := model.GetChannelById(id, false)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if err = m.ensureHealthLocked([]string{key}, time.Now()); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	before := m.engine.SnapshotAll()
+	now := time.Now()
+	var state healthkit.State
+	var event *healthkit.Event
+	switch action {
+	case "probe":
+		state = m.engine.Snapshot(key)
+		if state.Manual || nativeChannel.Status == common.ChannelStatusManuallyDisabled {
+			m.mu.Unlock()
+			return errors.New("manually disabled entity cannot be automatically probed for recovery")
+		}
+		if state.Phase != healthkit.Disabled && state.Phase != healthkit.Deprioritized {
+			m.mu.Unlock()
+			return errors.New("recovery probe requires an automatically disabled or deprioritized entity")
+		}
+		event = &healthkit.Event{Key: key, Kind: "probe_requested", Before: state.Phase, After: state.Phase, Epoch: state.Epoch, At: now, Reason: "manual probe requested; bypass automatic schedule and cooldown, preserve native restrictions", Rule: state.Rule, Successes: state.Successes, Failures: state.Failures, ValidSamples: state.ValidSamples()}
+	case "disable":
+		state, event = m.engine.Disable(key, true, now)
+	case "enable":
+		state, event = m.engine.Enable(key, now)
+	case "force":
+		until := time.Time{}
+		if duration > 0 {
+			until = now.Add(time.Duration(duration) * time.Second)
+		}
+		state, event = m.engine.Force(key, until, now)
+		if event == nil && state.Manual {
+			m.mu.Unlock()
+			return errors.New("manually disabled entity must be explicitly enabled before forcing")
+		}
+	case "cancel_force":
+		state, event = m.engine.CancelForce(key, now)
+	default:
+		m.mu.Unlock()
+		return errors.New("unsupported health action")
+	}
+	events := []healthkit.Event{}
+	if event != nil {
+		events = append(events, *event)
+	}
+	err = m.persistHealthLocked([]healthkit.State{state}, events, "", reason)
+	if err != nil {
+		_ = m.engine.Restore(before)
+	}
+	m.mu.Unlock()
+	if err == nil {
+		m.syncNativeHealth(state, action == "enable")
+	}
+	return err
+}
+
+func attemptOutcome(a Attempt) healthkit.Outcome {
+	switch healthkit.Outcome(a.Quality) {
+	case healthkit.Success, healthkit.Failure, healthkit.Unknown, healthkit.Cancelled, healthkit.CallerError:
+		return healthkit.Outcome(a.Quality)
+	}
+	if a.Success {
+		return healthkit.Success
+	}
+	if a.Status == 499 || strings.Contains(strings.ToLower(a.ErrorCode), "cancel") {
+		return healthkit.Cancelled
+	}
+	if a.Status == 400 || a.Status == 401 || a.Status == 403 || a.Status == 402 {
+		return healthkit.CallerError
+	}
+	if a.Status == 429 || a.Status >= 500 || a.Error != "" {
+		return healthkit.Failure
+	}
+	return healthkit.Unknown
+}
+func aggregateOutcomes(attempts []Attempt, scope string) map[string]healthkit.Outcome {
+	result := map[string]healthkit.Outcome{}
+	// A rescued entity succeeds once; a known failure dominates unknown evidence.
+	rank := map[healthkit.Outcome]int{healthkit.Success: 5, healthkit.Failure: 4, healthkit.Unknown: 3, healthkit.Cancelled: 2, healthkit.CallerError: 1}
+	for _, attempt := range attempts {
+		if attempt.ChannelID < 1 {
+			continue
+		}
+		outcome := attemptOutcome(attempt)
+		for _, key := range healthKeys(attempt.ChannelID, attempt.Model) {
+			if strings.HasPrefix(key, "channel:") && scope == "model" {
+				continue
+			}
+			if strings.HasPrefix(key, "model:") && scope == "channel" {
+				continue
+			}
+			if rank[outcome] > rank[result[key]] {
+				result[key] = outcome
+			}
+		}
+	}
+	return result
+}
+
+func (m *Manager) ObserveRequest(requestID string, attempts []Attempt, epochs map[string]uint64, cfg Config) {
+	m.mu.Lock()
+	// Results validated against an old quality rule never enter a new epoch.
+	if !reflect.DeepEqual(cfg.Quality, m.snapshot.Config.Quality) || !reflect.DeepEqual(cfg.Health, m.snapshot.Config.Health) {
+		m.mu.Unlock()
+		return
+	}
+	outcomes := aggregateOutcomes(attempts, cfg.Health.Scope)
+	keys := []string{}
+	for key := range outcomes {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	if err := m.ensureHealthLocked(keys, time.Now()); err != nil {
+		m.mu.Unlock()
+		common.SysError("line manager health unavailable: " + err.Error())
+		return
+	}
+	before := m.engine.SnapshotAll()
+	states := []healthkit.State{}
+	events := []healthkit.Event{}
+	now := time.Now()
+	for _, key := range keys {
+		epoch, ok := epochs[key]
+		if !ok {
+			continue
+		}
+		state, event, err := m.engine.Observe(key, healthkit.Sample{RequestID: requestID, Epoch: epoch, At: now, Outcome: outcomes[key]})
+		if err != nil && !errors.Is(err, healthkit.ErrStaleEpoch) {
+			common.SysError("line manager observe: " + err.Error())
+			continue
+		}
+		states = append(states, state)
+		if event != nil {
+			events = append(events, *event)
+		}
+	}
+	err := m.persistHealthLocked(states, events, requestID, "")
+	if err != nil {
+		_ = m.engine.Restore(before)
+		for _, key := range keys {
+			m.engine.SetComplete(key, false)
+		}
+	}
+	m.mu.Unlock()
+	if err != nil {
+		common.SysError("line manager health persistence: " + err.Error())
+		return
+	}
+	for _, state := range states {
+		m.syncNativeHealth(state, false)
+	}
+}
+
+// Native manual disables and unrelated automatic disables retain ownership.
+// Restore uses the native compare-and-swap other_info helper, so a concurrent
+// manual operation replacing its reason cannot be overwritten by recovery.
+func (m *Manager) syncNativeHealth(state healthkit.State, allowManualEnable bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	current, ok := m.states[state.Key]
+	if !ok || current.Epoch != state.Epoch || current.Status != string(state.Phase) {
+		return
+	}
+	id, name, err := parseHealthKey(state.Key)
+	if err != nil || name != "" {
+		return
+	}
+	if state.Phase == healthkit.Deprioritized {
+		return
+	}
+	// Match the native status API's per-channel lock through DB, abilities and
+	// cache updates, so a concurrent native manual operation cannot be reordered.
+	pollingLock := model.GetChannelPollingLock(id)
+	pollingLock.Lock()
+	defer pollingLock.Unlock()
+	desired := common.ChannelStatusEnabled
+	if state.Phase == healthkit.Disabled {
+		desired = common.ChannelStatusAutoDisabled
+		if state.Manual {
+			desired = common.ChannelStatusManuallyDisabled
+		}
+	}
+	alreadyOwned := false
+	written, err := model.UpdateChannelOtherInfo(id, func(channel *model.Channel) (map[string]any, error) {
+		info := channel.GetOtherInfo()
+		reason, _ := info["status_reason"].(string)
+		owned := strings.HasPrefix(reason, nativeHealthOwner+state.Key+":")
+		if desired == common.ChannelStatusEnabled {
+			if !owned {
+				return nil, nil
+			}
+			if channel.Key == "" {
+				return nil, nil
+			}
+			if channel.ChannelInfo.IsMultiKey {
+				usable := false
+				for index := range channel.GetKeys() {
+					status, exists := channel.ChannelInfo.MultiKeyStatusList[index]
+					if !exists || status == common.ChannelStatusEnabled {
+						usable = true
+						break
+					}
+				}
+				if !usable {
+					return nil, nil
+				}
+			}
+			if channel.Status == common.ChannelStatusEnabled {
+				alreadyOwned = true
+				return nil, nil
+			}
+			if channel.Status == common.ChannelStatusManuallyDisabled && !allowManualEnable {
+				return nil, nil
+			}
+		} else {
+			if channel.Status != common.ChannelStatusEnabled && !owned {
+				return nil, nil
+			}
+			if channel.Status == desired {
+				alreadyOwned = owned
+				return nil, nil
+			}
+		}
+		info["status_reason"] = fmt.Sprintf("%s%s:%d", nativeHealthOwner, state.Key, state.Epoch)
+		info["status_time"] = time.Now().Unix()
+		channel.SetOtherInfo(info)
+		return map[string]any{"status": desired}, nil
+	})
+	if err != nil {
+		common.SysError("line manager native status: " + err.Error())
+		return
+	}
+	if written || alreadyOwned {
+		if err := model.UpdateAbilityStatus(id, desired == common.ChannelStatusEnabled); err != nil {
+			common.SysError("line manager native abilities: " + err.Error())
+		}
+		if common.MemoryCacheEnabled {
+			model.CacheUpdateChannelStatus(id, desired)
+		}
+		if written {
+			model.BumpSyncTopic(model.SyncTopicChannels)
+		}
+	}
+}

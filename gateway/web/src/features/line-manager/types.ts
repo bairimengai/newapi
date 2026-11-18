@@ -1,0 +1,285 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { z } from 'zod'
+
+const positive = z.number().int().min(1)
+const ratio = z.number().min(0).max(1)
+export const modelSchema = z.object({
+  name: z.string().trim().min(1),
+  enabled: z.boolean(),
+})
+export const routeChannelSchema = z.object({
+  id: positive,
+  enabled: z.boolean(),
+  priority: z.number().int(),
+  weight: z.number().int().min(0),
+  model_mode: z.enum(['rotate', 'priority']),
+  models: z.array(modelSchema).min(1),
+})
+export const poolSchema = z.object({
+  alias: z.string().trim().min(1),
+  mode: z.enum(['sequential', 'weighted']),
+  channels: z.array(routeChannelSchema).min(1),
+})
+export const lineSchema = z.object({
+  id: z.string().trim().min(1),
+  version: positive,
+  enabled: z.boolean(),
+  pools: z.array(poolSchema).min(1),
+  fallbacks: z.array(z.string()).optional(),
+  budget: z.object({
+    candidate: z.number().int().min(0),
+    channel: z.number().int().min(0),
+    line: z.number().int().min(0),
+    total: z.number().int().min(0),
+    timeout_ms: z.number().int().min(0).max(86400000),
+  }),
+})
+export const configSchema = z
+  .object({
+    routing: z.object({
+      lines: z.array(lineSchema),
+      bindings: z.object({
+        global: z.string().optional(),
+        groups: z.record(z.string(), z.string()).optional(),
+        tokens: z.record(z.string(), z.string()).optional(),
+      }),
+    }),
+    quality: z.object({
+      min_output_tokens: z.number().int().min(0),
+      max_output_tokens: z.number().int().min(0),
+      allow_estimated_tokens: z.boolean(),
+      unknown_usage: z.enum(['observe', 'fail']),
+      require_text: z.boolean(),
+      empty_is_failure: z.boolean(),
+    }),
+    health: z.object({
+      window_seconds: positive.max(604800),
+      min_samples: positive.max(100000),
+      max_samples: z.number().int().min(0).max(100000),
+      comparison: z.enum(['success_below', 'failure_at_least']),
+      success_threshold: ratio,
+      failure_threshold: ratio,
+      instant_failure: z.boolean(),
+      action: z.enum(['disable', 'deprioritize']),
+      scope: z.enum(['model', 'channel', 'both']),
+    }),
+    recovery: z.object({
+      enabled: z.boolean(),
+      interval_seconds: z.number().int().min(10),
+      attempts: positive.max(100),
+      successes: positive.max(100),
+      consecutive: z.boolean(),
+      timezone: z.string().min(1),
+      start_hour: z.number().int().min(0).max(23),
+      end_hour: z.number().int().min(0).max(24),
+      timeout_seconds: positive.max(300),
+    }),
+    notifications: z.object({
+      enabled: z.boolean(),
+      recipients: z.array(z.email()).max(20),
+      max_retries: positive.max(20),
+    }),
+  })
+  .superRefine((config, ctx) => {
+    const ids = new Set<string>()
+    for (const [index, line] of config.routing.lines.entries()) {
+      if (ids.has(line.id)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['routing', 'lines', index, 'id'],
+          message: 'Line IDs must be unique',
+        })
+      }
+      ids.add(line.id)
+      const aliases = new Set<string>()
+      for (const [poolIndex, pool] of line.pools.entries()) {
+        if (aliases.has(pool.alias)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['routing', 'lines', index, 'pools', poolIndex, 'alias'],
+            message: 'Model aliases must be unique within a line',
+          })
+        }
+        aliases.add(pool.alias)
+      }
+    }
+    if (config.recovery.successes > config.recovery.attempts) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['recovery', 'successes'],
+        message: 'Required successes cannot exceed probe attempts',
+      })
+    }
+    if (
+      config.quality.max_output_tokens > 0 &&
+      config.quality.min_output_tokens > config.quality.max_output_tokens
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['quality', 'max_output_tokens'],
+        message: 'Maximum tokens must not be below minimum tokens',
+      })
+    }
+    if (
+      config.notifications.enabled &&
+      config.notifications.recipients.length === 0
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['notifications', 'recipients'],
+        message: 'Email alerts require at least one recipient',
+      })
+    }
+    if (
+      config.health.max_samples > 0 &&
+      config.health.max_samples < config.health.min_samples
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['health', 'max_samples'],
+        message: 'Maximum samples must not be below minimum samples',
+      })
+    }
+  })
+
+export type Config = z.infer<typeof configSchema>
+export type Line = z.infer<typeof lineSchema>
+export type Pool = z.infer<typeof poolSchema>
+export type RouteChannel = z.infer<typeof routeChannelSchema>
+export type ConfigRevision = { revision: number; config: Config }
+export type Preview = { impacts: string[]; warnings: string[] }
+export type Version = {
+  id: number
+  created_at: number
+  actor_id: number
+  note: string
+}
+export type NativeChannel = {
+  id: number
+  name: string
+  status: number
+  models: string
+  group: string
+}
+export type HealthState = {
+  key: string
+  channel_id: number
+  model: string
+  status: string
+  epoch: number
+  samples: number
+  failures: number
+  success_rate: number
+  updated_at: number
+  reason: string
+  force_until: number
+  next_probe: number
+}
+export type StateAction = {
+  key: string
+  action: 'disable' | 'enable' | 'force' | 'probe' | 'cancel_force'
+  duration_seconds: number
+  reason: string
+}
+export type Status = {
+  ready: boolean
+  revision: number
+  worker_running: boolean
+  single_instance: boolean
+}
+export type Page<T> = { items: T[]; total: number }
+export type Attempt = {
+  number: number
+  channel_id: number
+  model: string
+  line_id: string
+  success: boolean
+  status: number
+  error: string
+  error_code: string
+  elapsed_ms: number
+  started_ms?: number
+  first_packet_ms: number | null
+  first_text_ms: number | null
+  input_tokens: number
+  output_tokens: number
+  usage_source: string
+  response_written: boolean
+  quality: string
+  quality_reason?: string
+}
+export type Trace = {
+  id: string
+  created_at: number
+  user_id: number
+  token_id: number
+  alias: string
+  line_id: string
+  revision: number
+  success: boolean
+  attempts_count: number
+  failures_count: number
+  first_packet_ms: number | null
+  first_text_ms: number | null
+  complete_ms: number
+  started_ms?: number
+  input_tokens: number
+  output_tokens: number
+  usage_source: string
+  response_written: boolean
+  error: string
+  attempts?: Attempt[]
+}
+export type Incident = {
+  id: number
+  created_at: number
+  kind: string
+  key: string
+  request_id: string
+  detail: string
+  delivery: string
+  tries: number
+  next_attempt: number
+  last_error: string
+}
+
+export function newLine(): Line {
+  return {
+    id: '',
+    version: 1,
+    enabled: true,
+    pools: [],
+    fallbacks: [],
+    budget: { candidate: 2, channel: 3, line: 4, total: 6, timeout_ms: 120000 },
+  }
+}
+export function newPool(): Pool {
+  return { alias: '', mode: 'sequential', channels: [] }
+}
+export function newChannel(id = 0): RouteChannel {
+  return {
+    id,
+    enabled: true,
+    priority: 0,
+    weight: 1,
+    model_mode: 'rotate',
+    models: [{ name: '', enabled: true }],
+  }
+}

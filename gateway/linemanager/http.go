@@ -1,0 +1,294 @@
+package linemanager
+
+import (
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+// Register is mounted only behind the gateway's AdminAuth and native cookie
+// origin guard. API keys used for model calls cannot access these operations.
+func Register(group *gin.RouterGroup) {
+	group.Use(func(c *gin.Context) {
+		if Default == nil {
+			c.AbortWithStatusJSON(503, gin.H{"success": false, "message": "Line manager is unavailable"})
+			return
+		}
+		c.Next()
+	})
+	group.GET("/config", func(c *gin.Context) { ok(c, Default.Snapshot()) })
+	group.GET("/status", func(c *gin.Context) {
+		Default.mu.RLock()
+		defer Default.mu.RUnlock()
+		ok(c, gin.H{"ready": true, "revision": Default.snapshot.Revision, "worker_running": Default.workerRunning, "single_instance": true})
+	})
+	group.GET("/channels", func(c *gin.Context) {
+		var channels []model.Channel
+		if err := Default.db.Select("id", "name", "status", "models", "group").Order("id").Find(&channels).Error; err != nil {
+			fail(c, err)
+			return
+		}
+		result := make([]gin.H, 0, len(channels))
+		for _, ch := range channels {
+			result = append(result, gin.H{"id": ch.Id, "name": ch.Name, "status": ch.Status, "models": ch.Models, "group": ch.Group})
+		}
+		ok(c, result)
+	})
+	group.POST("/preview", func(c *gin.Context) {
+		var input struct {
+			Config Config `json:"config"`
+		}
+		if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 2<<20), &input); err != nil {
+			fail(c, err)
+			return
+		}
+		if err := input.Config.Validate(); err != nil {
+			fail(c, err)
+			return
+		}
+		impacts, warnings := Default.Preview(input.Config)
+		ok(c, gin.H{"impacts": impacts, "warnings": warnings})
+	})
+	group.PUT("/config", func(c *gin.Context) {
+		var input struct {
+			Expected int64  `json:"expected_revision"`
+			Config   Config `json:"config"`
+			Note     string `json:"note"`
+		}
+		if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 2<<20), &input); err != nil {
+			fail(c, err)
+			return
+		}
+		snapshot, err := Default.Publish(input.Expected, input.Config, c.GetInt("id"), input.Note)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		ok(c, snapshot)
+	})
+	group.GET("/versions", func(c *gin.Context) {
+		var versions []Version
+		if err := Default.db.Order("id DESC").Limit(200).Find(&versions).Error; err != nil {
+			fail(c, err)
+			return
+		}
+		ok(c, versions)
+	})
+	group.POST("/rollback", func(c *gin.Context) {
+		var input struct {
+			Revision int64  `json:"revision"`
+			Expected int64  `json:"expected_revision"`
+			Note     string `json:"note"`
+		}
+		if err := common.DecodeJson(c.Request.Body, &input); err != nil {
+			fail(c, err)
+			return
+		}
+		var version Version
+		if err := Default.db.First(&version, input.Revision).Error; err != nil {
+			fail(c, err)
+			return
+		}
+		var cfg Config
+		if err := common.UnmarshalJsonStr(string(version.Payload), &cfg); err != nil {
+			fail(c, err)
+			return
+		}
+		snapshot, err := Default.Publish(input.Expected, cfg, c.GetInt("id"), fmt.Sprintf("Rollback to %d: %s", input.Revision, input.Note))
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		ok(c, snapshot)
+	})
+	group.GET("/states", func(c *gin.Context) { ok(c, Default.States()) })
+	group.POST("/states/action", func(c *gin.Context) {
+		var input struct {
+			Key      string `json:"key"`
+			Action   string `json:"action"`
+			Duration int    `json:"duration_seconds"`
+			Reason   string `json:"reason"`
+		}
+		if err := common.DecodeJson(c.Request.Body, &input); err != nil {
+			fail(c, err)
+			return
+		}
+		if err := Default.Action(input.Key, input.Action, input.Duration, input.Reason); err != nil {
+			fail(c, err)
+			return
+		}
+		ok(c, Default.States())
+	})
+	group.GET("/traces", func(c *gin.Context) {
+		page, size := pagination(c)
+		query, err := traceQuery(c, Default.db)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		var total int64
+		if err := query.Count(&total).Error; err != nil {
+			fail(c, err)
+			return
+		}
+		var traces []Trace
+		if err := query.Order("created_at DESC").Offset((page - 1) * size).Limit(size).Find(&traces).Error; err != nil {
+			fail(c, err)
+			return
+		}
+		ok(c, gin.H{"items": traces, "total": total})
+	})
+	group.GET("/traces/export", func(c *gin.Context) {
+		query, err := traceQuery(c, Default.db)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		var traces []Trace
+		if err = query.Order("created_at DESC").Limit(10000).Find(&traces).Error; err != nil {
+			fail(c, err)
+			return
+		}
+		c.Header("Content-Type", "text/csv; charset=utf-8")
+		c.Header("Content-Disposition", `attachment; filename="line-traces.csv"`)
+		_, _ = c.Writer.WriteString("\uFEFF")
+		writer := csv.NewWriter(c.Writer)
+		_ = writer.Write([]string{"request_id", "created_at", "user_id", "token_id", "alias", "line_id", "revision", "success", "attempts", "failures", "first_packet_ms", "first_text_ms", "complete_ms", "input_tokens", "output_tokens", "usage_source", "error"})
+		for _, trace := range traces {
+			packet, text := "", ""
+			if trace.FirstPacketMS != nil {
+				packet = strconv.FormatInt(*trace.FirstPacketMS, 10)
+			}
+			if trace.FirstTextMS != nil {
+				text = strconv.FormatInt(*trace.FirstTextMS, 10)
+			}
+			_ = writer.Write([]string{csvCell(trace.ID), time.Unix(trace.CreatedAt, 0).UTC().Format(time.RFC3339), strconv.Itoa(trace.UserID), strconv.Itoa(trace.TokenID), csvCell(trace.Alias), csvCell(trace.LineID), strconv.FormatInt(trace.Revision, 10), strconv.FormatBool(trace.Success), strconv.Itoa(trace.AttemptsCount), strconv.Itoa(trace.FailuresCount), packet, text, strconv.FormatInt(trace.CompleteMS, 10), strconv.FormatInt(trace.InputTokens, 10), strconv.FormatInt(trace.OutputTokens, 10), csvCell(trace.UsageSource), csvCell(trace.Error)})
+		}
+		writer.Flush()
+	})
+	group.GET("/traces/:id", func(c *gin.Context) {
+		var trace Trace
+		if err := Default.db.First(&trace, "id = ?", c.Param("id")).Error; err != nil {
+			fail(c, err)
+			return
+		}
+		if err := common.UnmarshalJsonStr(string(trace.Payload), &trace.Attempts); err != nil {
+			fail(c, err)
+			return
+		}
+		ok(c, trace)
+	})
+	group.GET("/incidents", func(c *gin.Context) {
+		page, size := pagination(c)
+		var total int64
+		query := Default.db.Model(&Incident{})
+		if err := query.Count(&total).Error; err != nil {
+			fail(c, err)
+			return
+		}
+		var incidents []Incident
+		if err := query.Order("id DESC").Offset((page - 1) * size).Limit(size).Find(&incidents).Error; err != nil {
+			fail(c, err)
+			return
+		}
+		ok(c, gin.H{"items": incidents, "total": total})
+	})
+}
+func traceQuery(c *gin.Context, db *gorm.DB) (*gorm.DB, error) {
+	query := db.Model(&Trace{})
+	for _, field := range []string{"alias", "line_id"} {
+		if value := c.Query(field); value != "" {
+			query = query.Where(field+" = ?", value)
+		}
+	}
+	if value := c.Query("request_id"); value != "" {
+		query = query.Where("id = ?", value)
+	}
+	if value := c.Query("success"); value == "true" || value == "false" {
+		query = query.Where("success = ?", value == "true")
+	}
+	for _, field := range []string{"user_id", "token_id", "channel_id", "start_time", "end_time"} {
+		value := c.Query(field)
+		if value == "" {
+			continue
+		}
+		number, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || number < 0 {
+			return nil, errors.New("invalid numeric trace filter")
+		}
+		switch field {
+		case "channel_id":
+			query = query.Where("payload LIKE ?", fmt.Sprintf("%%\"channel_id\":%d,%%", number))
+		case "start_time":
+			query = query.Where("created_at >= ?", number)
+		case "end_time":
+			query = query.Where("created_at <= ?", number)
+		default:
+			query = query.Where(field+" = ?", number)
+		}
+	}
+	if value := c.Query("error_code"); value != "" {
+		encoded, _ := common.Marshal(value)
+		literal := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(string(encoded))
+		query = query.Where("payload LIKE ? ESCAPE '!'", "%\"error_code\":"+literal+"%")
+	}
+	return query, nil
+}
+func csvCell(value string) string {
+	trimmed := strings.TrimLeft(value, " \t\r\n")
+	if trimmed != "" && strings.ContainsRune("=+-@", rune(trimmed[0])) {
+		return "'" + value
+	}
+	return value
+}
+func ok(c *gin.Context, data any) { c.JSON(200, gin.H{"success": true, "data": data}) }
+func fail(c *gin.Context, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, ErrConflict) {
+		status = http.StatusConflict
+	}
+	c.JSON(status, gin.H{"success": false, "message": err.Error()})
+}
+func pagination(c *gin.Context) (int, int) {
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	size, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+	return max(1, page), min(100, max(1, size))
+}
+
+func (m *Manager) Preview(cfg Config) ([]string, []string) {
+	impacts, warnings := []string{}, []string{}
+	for _, line := range cfg.Routing.Lines {
+		impacts = append(impacts, fmt.Sprintf("Line %s: %d model pools; new requests use the published version", line.ID, len(line.Pools)))
+		for _, pool := range line.Pools {
+			for _, candidate := range pool.Channels {
+				var ch model.Channel
+				err := m.db.Select("id", "status", "models", "group").First(&ch, candidate.ID).Error
+				if err != nil {
+					warnings = append(warnings, fmt.Sprintf("%s/%s: channel %d is missing; remaining configured candidates will be selected", line.ID, pool.Alias, candidate.ID))
+					continue
+				}
+				if ch.Status != common.ChannelStatusEnabled {
+					warnings = append(warnings, fmt.Sprintf("%s/%s: channel %d is disabled; remaining configured candidates will be selected", line.ID, pool.Alias, candidate.ID))
+				}
+				for _, target := range candidate.Models {
+					if target.Name != pool.Alias {
+						warnings = append(warnings, fmt.Sprintf("%s/%s -> channel %d model %s: explicit substitution; native entry-model pricing is unchanged", line.ID, pool.Alias, candidate.ID, target.Name))
+					}
+					if !strings.Contains(","+ch.Models+",", ","+target.Name+",") {
+						warnings = append(warnings, fmt.Sprintf("Channel %d does not list model %s; explicit configured target will still be sent", candidate.ID, target.Name))
+					}
+				}
+			}
+		}
+	}
+	return impacts, warnings
+}

@@ -1,0 +1,17 @@
+.git
+**/.git
+**/node_modules
+**/dist
+**/.env
+**/.env.*
+**/secrets
+**/*.db
+**/*.sqlite*
+**/*.log
+**/*.exe
+**/*.test
+outputs
+docs
+.cache
+gateway/data
+gateway/logs

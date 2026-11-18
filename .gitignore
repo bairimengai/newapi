@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+**/node_modules/
+**/dist/
+**/bin/
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.exe
+**/coverage/
+**/test-results/
+**/.rsbuild/
+**/data/
+**/logs/
+.local/
+*.log
