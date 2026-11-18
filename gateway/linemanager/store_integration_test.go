@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -100,6 +101,21 @@ func TestStoreIntegration(t *testing.T) {
 	assertNativeFixture(t, baseline)
 	manager, err := Open(model.DB)
 	require.NoError(t, err)
+	if engine == "mysql" {
+		// Simulate an earlier enhanced installation that used MySQL TEXT.
+		// The fixtures are still small here, so narrowing them cannot lose data.
+		for _, column := range []struct{ table, name string }{
+			{"line_manager_heads", "payload"}, {"line_manager_versions", "payload"},
+			{"line_manager_states", "payload"}, {"line_manager_traces", "payload"},
+			{"line_manager_incidents", "detail"},
+		} {
+			require.NoError(t, model.DB.Exec("ALTER TABLE "+column.table+" MODIFY COLUMN "+column.name+" TEXT").Error)
+		}
+		require.NoError(t, model.DB.Exec("ALTER TABLE line_manager_states CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci").Error)
+		require.NoError(t, Migrate(model.DB))
+		require.NoError(t, Migrate(model.DB))
+		assertLargeTextColumns(t)
+	}
 	staleManager, err := Open(model.DB)
 	require.NoError(t, err)
 	Default = manager
@@ -107,9 +123,18 @@ func TestStoreIntegration(t *testing.T) {
 	config := DefaultConfig()
 	config.Routing.Lines = []routekit.Line{{ID: "matrix-line", Version: 1, Enabled: true, Budget: routekit.DefaultBudget(), Pools: []routekit.Pool{{Alias: "model-a", Mode: routekit.Sequential, Channels: []routekit.Channel{{ID: baseline.Channel.Id, Enabled: true, Weight: 1, ModelMode: routekit.Rotate, Models: []routekit.Model{{Name: "provider-model", Enabled: true}}}}}}}}
 	config.Routing.Bindings.Global = "matrix-line"
+	for i := range 2500 {
+		config.Routing.Bindings.Groups[fmt.Sprintf("matrix-large-group-%04d", i)] = "matrix-line"
+	}
 	config.Health.MinSamples = 2
+	config.Health.MaxSamples = 2000
 	config.Notifications.Enabled = true
 	config.Notifications.Recipients = []string{"fixture@example.invalid"}
+	for _, invalidName := range []string{"provider-model ", " provider-model"} {
+		invalidConfig := cloneConfig(config)
+		invalidConfig.Routing.Lines[0].Pools[0].Channels[0].Models[0].Name = invalidName
+		require.Error(t, invalidConfig.Validate(), "ambiguous padded model names must be rejected without trimming")
+	}
 	first, err := manager.Publish(0, config, baseline.User.Id, "initial fixture publish")
 	require.NoError(t, err)
 	require.EqualValues(t, 1, first.Revision)
@@ -118,6 +143,7 @@ func TestStoreIntegration(t *testing.T) {
 	var head ConfigHead
 	require.NoError(t, model.DB.First(&head, 1).Error)
 	assert.EqualValues(t, 1, head.Revision)
+	require.Greater(t, len(head.Payload), 65535, "valid routing configurations must exceed the old MySQL TEXT limit")
 
 	// A history insert failure must roll back the head update atomically.
 	require.NoError(t, model.DB.Create(&Version{ID: 2, Payload: "fault-injection fixture"}).Error)
@@ -219,6 +245,10 @@ func TestStoreIntegration(t *testing.T) {
 	var pending int64
 	require.NoError(t, model.DB.Model(&Incident{}).Where("delivery = ?", "pending").Count(&pending).Error)
 	assert.Positive(t, pending, "health transitions must durably queue their alert in the same database")
+	largeTrace, largeState, largeIncident := seedLargePayloads(t, manager, baseline.Channel.Id)
+	// Restore normalizes nil recovery maps; capture the persisted checkpoint
+	// after adding the independent large-state fixture.
+	require.NoError(t, model.DB.Where(map[string]any{"key": stateKey}).First(&disabled).Error)
 
 	for restart := range 2 {
 		require.NoError(t, model.CloseDB())
@@ -229,13 +259,31 @@ func TestStoreIntegration(t *testing.T) {
 		Default = manager
 		assertNativeFixture(t, baseline)
 		assert.EqualValues(t, 3, manager.Snapshot().Revision)
+		assert.Equal(t, config.Routing.Bindings.Groups, manager.Snapshot().Config.Routing.Bindings.Groups)
+		if engine == "mysql" {
+			assertLargeTextColumns(t)
+		}
+		var retainedTrace Trace
+		var retainedState StateRecord
+		var retainedIncident Incident
+		require.NoError(t, model.DB.First(&retainedTrace, "id = ?", largeTrace.ID).Error)
+		require.NoError(t, model.DB.Where(map[string]any{"key": largeState.Key}).First(&retainedState).Error)
+		require.NoError(t, model.DB.First(&retainedIncident, largeIncident.ID).Error)
+		assert.Equal(t, largeTrace.Payload, retainedTrace.Payload)
+		assert.Equal(t, largeState.Payload, retainedState.Payload)
+		assert.Equal(t, largeIncident.Detail, retainedIncident.Detail)
+		assertCaseSensitiveStates(t, manager, baseline.Channel.Id)
+		largeDetail := matrixHTTP(t, api, http.MethodGet, "/lines/traces/"+largeTrace.ID, nil)
+		require.Equal(t, http.StatusOK, largeDetail.Code)
+		require.NoError(t, common.Unmarshal(largeDetail.Body.Bytes(), &detailed))
+		assert.Equal(t, largeTrace.Attempts, detailed.Data.Attempts)
 		var versionCount, headCount, traceCount int64
 		require.NoError(t, model.DB.Model(&Version{}).Count(&versionCount).Error)
 		require.NoError(t, model.DB.Model(&ConfigHead{}).Count(&headCount).Error)
 		require.NoError(t, model.DB.Model(&Trace{}).Count(&traceCount).Error)
 		assert.EqualValues(t, 3, versionCount)
 		assert.EqualValues(t, 1, headCount)
-		assert.EqualValues(t, 2, traceCount)
+		assert.EqualValues(t, 3, traceCount)
 		var persisted StateRecord
 		require.NoError(t, model.DB.Where(map[string]any{"key": stateKey}).First(&persisted).Error)
 		if restart == 0 {
@@ -271,7 +319,83 @@ func TestStoreIntegration(t *testing.T) {
 	require.Len(t, boundedRows, 10001, "10,000 data rows plus one header")
 	assert.Equal(t, "csv-boundary-10000", boundedRows[1][0])
 	assert.Equal(t, "csv-boundary-00001", boundedRows[len(boundedRows)-1][0])
-	t.Logf("PASS %s/%s: full native migrations + two restarts, native rows/indexes, CAS, atomic rollback, HTTP rollback, trace query, durable health/outbox", engine, scenario)
+	t.Logf("PASS %s/%s: full native migrations + two restarts, native rows/indexes, CAS, atomic rollback, HTTP rollback, trace query, durable health/outbox, >64 KiB payloads (config=%d trace=%d state=%d incident=%d)", engine, scenario, len(head.Payload), len(largeTrace.Payload), len(largeState.Payload), len(largeIncident.Detail))
+}
+
+func assertLargeTextColumns(t *testing.T) {
+	t.Helper()
+	for _, column := range []struct{ table, name string }{
+		{"line_manager_heads", "payload"}, {"line_manager_versions", "payload"},
+		{"line_manager_states", "payload"}, {"line_manager_traces", "payload"},
+		{"line_manager_incidents", "detail"},
+	} {
+		var dataType string
+		require.NoError(t, model.DB.Raw("SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?", column.table, column.name).Scan(&dataType).Error)
+		assert.Equal(t, "longtext", strings.ToLower(dataType), column.table+"."+column.name)
+	}
+	var collation string
+	require.NoError(t, model.DB.Raw("SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?", "line_manager_states").Scan(&collation).Error)
+	assert.Equal(t, "utf8mb4_bin", collation)
+}
+
+func assertCaseSensitiveStates(t *testing.T, manager *Manager, channelID int) {
+	t.Helper()
+	for _, fixture := range []struct {
+		name     string
+		phase    healthkit.Phase
+		eligible bool
+	}{{"ABC", healthkit.Disabled, false}, {"abc", healthkit.Available, true}} {
+		var record StateRecord
+		require.NoError(t, model.DB.Where(map[string]any{"key": fmt.Sprintf("model:%d:%s", channelID, fixture.name)}).First(&record).Error)
+		assert.Equal(t, fixture.name, record.Model)
+		assert.Equal(t, string(fixture.phase), record.Status)
+		assert.Equal(t, fixture.eligible, manager.EligibleState(routekit.Target{ChannelID: channelID, Model: fixture.name}))
+	}
+}
+
+func seedLargePayloads(t *testing.T, manager *Manager, channelID int) (Trace, StateRecord, Incident) {
+	t.Helper()
+	trace := Trace{ID: "matrix-large-trace", Alias: "large-payload-fixture", CreatedAt: 1700000102, AttemptsCount: 50, FailuresCount: 50}
+	for i := range trace.AttemptsCount {
+		trace.Attempts = append(trace.Attempts, Attempt{Number: i + 1, ChannelID: channelID, Model: "provider-model", Status: 503, Error: strings.Repeat("错误", 300), ErrorCode: "large_fixture", Quality: string(healthkit.Failure)})
+	}
+	require.NoError(t, manager.SaveTrace(trace))
+	payload, err := common.Marshal(trace.Attempts)
+	require.NoError(t, err)
+	trace.Payload = LargeText(payload)
+	require.Greater(t, len(trace.Payload), 65535)
+
+	now := time.Now().UTC()
+	state := healthkit.State{Key: fmt.Sprintf("model:%d:large-health-fixture", channelID), Rule: healthRule(manager.Snapshot().Config, manager.Snapshot().Revision), Epoch: 1, Phase: healthkit.Disabled, Since: now, UpdatedAt: now, Complete: true, Seen: map[string]time.Time{}}
+	for i := range 1000 {
+		id := fmt.Sprintf("matrix-large-health-request-%04d", i)
+		state.Samples = append(state.Samples, healthkit.Sample{RequestID: id, Epoch: 1, At: now, Outcome: healthkit.Failure})
+		state.Seen[id] = now
+	}
+	state.Failures = len(state.Samples)
+	states := append(manager.engine.SnapshotAll(), state)
+	for _, fixture := range []struct {
+		name  string
+		phase healthkit.Phase
+	}{{"ABC", healthkit.Disabled}, {"abc", healthkit.Available}} {
+		states = append(states, healthkit.State{Key: fmt.Sprintf("model:%d:%s", channelID, fixture.name), Rule: state.Rule, Epoch: 1, Phase: fixture.phase, Since: now, UpdatedAt: now, Complete: true})
+	}
+	require.NoError(t, manager.engine.Restore(states))
+	manager.mu.Lock()
+	err = manager.persistHealthLocked(manager.engine.SnapshotAll(), nil, "", "")
+	manager.mu.Unlock()
+	require.NoError(t, err)
+	assertCaseSensitiveStates(t, manager, channelID)
+	var record StateRecord
+	require.NoError(t, model.DB.Where(map[string]any{"key": state.Key}).First(&record).Error)
+	require.Greater(t, len(record.Payload), 65535)
+
+	detail, err := common.Marshal(map[string]any{"message": strings.Repeat("完整的多模型线路影响说明。", 3000), "fixture": true})
+	require.NoError(t, err)
+	incident := Incident{Kind: "large_fixture", Key: state.Key, Detail: LargeText(detail), Delivery: "disabled", Recipients: "[]"}
+	require.Greater(t, len(incident.Detail), 65535)
+	require.NoError(t, model.DB.Create(&incident).Error)
+	return trace, record, incident
 }
 
 func matrixHTTP(t *testing.T, handler http.Handler, method, path string, payload any) *httptest.ResponseRecorder {

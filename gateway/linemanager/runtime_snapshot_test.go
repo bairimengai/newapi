@@ -161,3 +161,25 @@ func TestPendingPermitRechecksCredentialGroupAndManualStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestConfiguredModelNameRemainsExactAndRejectsPadding(t *testing.T) {
+	m := runtimeSnapshotManager(t)
+	cfg := m.Snapshot().Config
+	cfg.Routing.Bindings.Tokens = map[string]string{"7": "global"}
+	cfg.Routing.Lines[0].Pools[0].Channels[0].Models = []routekit.Model{{Name: "Vendor/Actual.v1", Enabled: true}, {Name: "vendor/actual.v1", Enabled: true}}
+	_, err := m.Publish(m.Snapshot().Revision, cfg, 1, "case-sensitive explicit names")
+	require.NoError(t, err)
+	c, _, err := beginSnapshotRequest(t, "vip", 7, []string{"vip"})
+	require.NoError(t, err)
+	assert.Equal(t, "Vendor/Actual.v1", RequestOf(c).Target.Model)
+	assert.Equal(t, "vendor/actual.v1", m.Snapshot().Config.Routing.Lines[0].Pools[0].Channels[0].Models[1].Name)
+	for _, name := range []string{" actual", "actual ", "actual\t"} {
+		invalid := m.Snapshot().Config
+		invalid.Routing.Lines[0].Pools[0].Channels[0].Models[0].Name = name
+		assert.Error(t, invalid.Validate(), "reject padded names instead of silently trimming %q", name)
+	}
+	for _, key := range []string{"model:1: actual", "model:1:actual ", "model:01:actual", "model:+1:actual", "model:1:" + strings.Repeat("x", 201)} {
+		_, _, err := parseHealthKey(key)
+		assert.Error(t, err, key)
+	}
+}

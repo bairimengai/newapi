@@ -62,6 +62,8 @@ MySQL、PostgreSQL 的测试数据库与用户名均为 `newapi_test`。密码�
 
 密码文件使用 `.env.test` 格式。脚本为每次执行生成新的随机数据库名，分别测试新建和升级；升级种子由官方源码中的真实 `model.InitDB` / `model.InitLogDB` 产生，并保留 User、Channel、Token、Log 示例数据和全部原生索引快照。测试会验证配置 CAS、事务失败回滚、HTTP 历史回滚、日志查询、熔断/强制启用状态以及邮件队列在重启后的保留。MySQL 和 PostgreSQL 同时使用独立日志库。
 
+矩阵还会写入超过 64 KiB 的配置、完整尝试日志、健康采样状态与告警说明，验证两次迁移/重启后完整读取；MySQL 额外模拟旧 `TEXT` 列向 `LONGTEXT` 升级、旧不区分大小写的状态表向 `utf8mb4_bin` 转换，确保模型 `ABC` 和 `abc` 的健康状态独立。模型名首尾空白会被明确拒绝，不会自动修剪。
+
 执行日志、收据和包含连接凭据的临时 `.env` 文件保存在工作区外的测试产物目录；数据库保留以便检查，脚本不会清空或删除已有数据库。`-SkipCompile` 仅适用于确认源文件未变更时复用同一批测试二进制，正式验收应重新编译。
 
 运行中的隔离服务还可用 `scripts/smoke-local.ps1` 做原生 HTTP 与真实 SMTP 验收。它要求 PowerShell 7，限定网关 `http://127.0.0.1:3001` 和 Mailpit `http://127.0.0.1:8026`，从工作区外的登录文件读取 `base_url`、`username`、`password`，不会打印密码或会话令牌：
