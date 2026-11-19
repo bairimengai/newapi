@@ -1,0 +1,41 @@
+# Combine with compose.yaml; use only for this isolated test project.
+services:
+  new-api:
+    mem_limit: 768m
+    cpus: 1.0
+    pids_limit: 256
+    environment:
+      SQL_MAX_OPEN_CONNS: "20"
+      SQL_MAX_IDLE_CONNS: "5"
+      NODE_NAME: newapi-rainyun-test
+  mysql:
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 256
+  redis:
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+  newapi-mock:
+    image: newapi-rainyun-mock:lines.3
+    profiles: [verification]
+    restart: unless-stopped
+    entrypoint: [/mock-provider]
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 32m
+    cpus: 0.25
+    pids_limit: 32
+    logging:
+      driver: json-file
+      options:
+        max-size: "2m"
+        max-file: "2"
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.31.251.0/24
+          gateway: 172.31.251.1

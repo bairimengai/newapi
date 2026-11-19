@@ -131,4 +131,22 @@ git worktree add --detach C:\sources\newapi-lines-2 5cbe8bdf4ffb613f4104e3955da4
 
 lines.2 曾完成本机三库九场景矩阵与升级前后只读核对，详情及镜像摘要保留在 [构筑记录](../docs/build-v1.5.md) 的历史章节。该轮本机测试 MySQL 因并行矩阵与 1 GiB 内存限制出现写库超时，调整为 2 GiB 并串行重跑后通过；没有放宽应用数据库超时。这是旧版本、本机隔离测试的结论，不代表 lines.3、雨云容量或外部邮件/供应商验收。
 
-lines.3 仍需分别确认真实外部邮件、供应商调用、完整浏览器操作、雨云部署、24 小时稳定性和生产备份恢复。每次重试重新核对全部用户/令牌权限、多实例协调及严格供应商费用封顶仍未完成。
+lines.3 仍需分别确认真实外部邮件、供应商调用、完整浏览器操作、24 小时稳定性和生产备份恢复。每次重试重新核对全部用户/令牌权限、多实例协调及严格供应商费用封顶仍未完成。
+
+## 雨云独立测试站（2026-11-19 已部署）
+
+入口为 `https://api.ydyczzpt.tech`；服务器目录 `/opt/newapi-test`。运行命令使用 `compose.yaml` 与 `compose.rainyun-test.yaml`，项目名 `newapi-rainyun-test`，端口 `127.0.0.1:3005`。后者提供独立资源上限及网段 `172.31.251.0/24`，仅适用于已确认没有冲突的此测试环境。实际 `.env` 保存在服务器私有目录，不能提交仓库。
+
+`nginx.rainyun-test.conf` 需要先初始化管理员、通过 webroot 签发同名证书，再启用并执行 `nginx -t`。已部署实例设置 `SESSION_COOKIE_SECURE=true`、`SESSION_COOKIE_TRUSTED_URL=https://api.ydyczzpt.tech`、`TRUSTED_PROXIES=172.31.251.1/32`。证书和自动续期验收见 [构筑记录](../docs/build-v1.5.md)。
+
+验收使用独立模拟上游，路径 `/bad/v1/chat/completions` 固定 503，`/good/v1/chat/completions` 返回固定成功内容与 2/3/5 token。可在已构建网关镜像的机器上执行 `docker build -f deploy/Dockerfile.mock -t newapi-rainyun-mock:lines.3 .`，然后将两个镜像归档、校验并导入服务器。`newapi-mock` 仅随 Compose 的 `verification` profile 启动，不开放主机端口。验收完成后停止该服务。
+
+本机 SSH 隧道将 `127.0.0.1:13005` 转到雨云 `127.0.0.1:3005`。凭据 JSON 在工作区外，包含 `base_url`、`username`、`password`；`base_url` 必须为 `http://127.0.0.1:13005`。脚本携带可信公开 Host/Origin，通过原生校验，不降低服务器来源限制。
+
+```powershell
+python scripts/smoke-rainyun.py --credential-file C:\private\rainyun-login.json --result-file C:\private\rainyun-smoke.json --allow-isolated-fixture-write
+# 备份并重启专用网关后，只读核对旧请求及配置；不再发起模型调用
+python scripts/smoke-rainyun.py --credential-file C:\private\rainyun-login.json --verify-receipt C:\private\rainyun-smoke.json --result-file C:\private\rainyun-restart.json
+```
+
+写入验收仅接受空线路、未启用通知且没有真实渠道的独立网关。它保留合成日志和审计记录，结束时停用测试渠道/令牌并恢复配置与价格，不触碰 SMTP。只读重启模式只登录、查询、登出。当前模拟换线、原生单笔结算、重启持久化及真实公网登录均已通过；真实渠道与 SMTP 尚需管理员配置，尚未执行真实供应商/外部邮件测试。
