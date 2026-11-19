@@ -1,9 +1,10 @@
 package linemanager
 
 import (
+	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,11 +13,20 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"local/newapi/healthkit"
 	"local/newapi/routekit"
 )
 
 const nativeHealthOwner = "line_manager:"
+
+// Final diagnostics and health commits must survive a client cancellation, but
+// a broken database connection must not hold routing or recovery indefinitely.
+func (m *Manager) healthTransaction(fn func(*gorm.DB) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return m.db.WithContext(ctx).Transaction(fn)
+}
 
 func healthKeys(channelID int, name string) []string {
 	keys := []string{"channel:" + strconv.Itoa(channelID)}
@@ -78,12 +88,24 @@ func healthRule(cfg Config, revision int64) healthkit.Rule {
 }
 
 func (m *Manager) initHealth() error {
+	m.healthEntities = map[string]HealthEntity{}
 	engine, err := healthkit.New(healthRule(m.snapshot.Config, m.snapshot.Revision))
 	if err != nil {
 		return err
 	}
 	states := []healthkit.State{}
 	for _, record := range m.states {
+		e := HealthEntity{Scope: record.Scope, LineID: record.LineID, Alias: record.Alias, ChannelID: record.ChannelID, Model: record.Model}
+		if e.Scope == "" {
+			e.Scope = "channel"
+			if e.Model != "" {
+				e.Scope = "model"
+			}
+		}
+		if e.Key() != record.Key {
+			return fmt.Errorf("health entity key mismatch")
+		}
+		m.healthEntities[record.Key] = e
 		if record.Payload == "" {
 			return fmt.Errorf("health state %s has no restorable payload", record.Key)
 		}
@@ -100,6 +122,16 @@ func (m *Manager) initHealth() error {
 		return err
 	}
 	m.engine = engine
+	// A restart cannot prove whether a reserved network call reached upstream.
+	// Preserve all budget reservations and never replay these calls.
+	if err = m.healthTransaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&ProbeAttempt{}).Where("status = ?", "reserved").Updates(map[string]any{"status": "interrupted", "reason": "process restarted before confirmed completion"}).Error; err != nil {
+			return err
+		}
+		return tx.Model(&ProbeTask{}).Where("status = ?", "running").Updates(map[string]any{"status": "interrupted", "reason": "process restarted; unresolved reservations retained", "finished_at": time.Now().Unix()}).Error
+	}); err != nil {
+		return err
+	}
 	before := engine.SnapshotAll()
 	events := engine.Tick(time.Now())
 	if len(events) > 0 {
@@ -116,6 +148,9 @@ func (m *Manager) States() []StateRecord {
 	defer m.mu.RUnlock()
 	result := make([]StateRecord, 0, len(m.states))
 	for _, record := range m.states {
+		if entity, err := m.entityLocked(record.Key); err == nil {
+			record.EffectiveMinSamples = m.snapshot.Config.policyForEntity(entity).Health.MinSamples
+		}
 		result = append(result, record)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Key < result[j].Key })
@@ -128,7 +163,7 @@ func (m *Manager) persistHealthLocked(states []healthkit.State, events []healthk
 	records := make([]StateRecord, 0, len(states))
 	now := time.Now()
 	for _, state := range states {
-		id, name, err := parseHealthKey(state.Key)
+		entity, err := m.entityLocked(state.Key)
 		if err != nil {
 			return err
 		}
@@ -138,8 +173,11 @@ func (m *Manager) persistHealthLocked(states []healthkit.State, events []healthk
 		}
 		record := m.states[state.Key]
 		record.Key = state.Key
-		record.ChannelID = id
-		record.Model = name
+		record.ChannelID = entity.ChannelID
+		record.Model = entity.Model
+		record.Scope = entity.Scope
+		record.LineID = entity.LineID
+		record.Alias = entity.Alias
 		record.Status = string(state.Phase)
 		record.Epoch = state.Epoch
 		record.Samples = state.ValidSamples()
@@ -173,25 +211,30 @@ func (m *Manager) persistHealthLocked(states []healthkit.State, events []healthk
 		records = append(records, record)
 	}
 	cfg := m.snapshot.Config.Notifications
-	err := m.db.Transaction(func(tx *gorm.DB) error {
+	err := m.healthTransaction(func(tx *gorm.DB) error {
 		for i := range records {
+			if old, exists := m.states[records[i].Key]; exists && old.Payload != "" && old.Epoch != records[i].Epoch {
+				window := HealthWindow{ID: fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%d", old.Key, old.Epoch)))), Key: old.Key, Epoch: old.Epoch, ArchivedAt: now.Unix(), Payload: old.Payload}
+				if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&window).Error; err != nil {
+					return err
+				}
+			}
 			if err := tx.Save(&records[i]).Error; err != nil {
 				return err
 			}
 		}
 		for _, event := range events {
-			detail, err := common.Marshal(healthIncidentDetail{Event: event, Affected: affectedRoutes(m.snapshot.Config, event.Key), Recovery: m.snapshot.Config.Recovery, ResponseBoundary: "此处置影响后续候选选择；已写给调用方的响应不得重试或拼接第二份回答。是否实际切换以及是否救回，以同请求的切换事件和最终日志为准。"})
+			entity, err := m.entityLocked(event.Key)
+			if err != nil {
+				return err
+			}
+			detail, err := common.Marshal(healthIncidentDetail{Event: event, Affected: affectedRoutes(m.snapshot.Config, event.Key), Recovery: m.snapshot.Config.policyForEntity(entity).Recovery, ResponseBoundary: "此处置影响后续候选选择；已写给调用方的响应不得重试或拼接第二份回答。是否实际切换以及是否救回，以同请求的切换事件和最终日志为准。"})
 			if err != nil {
 				return err
 			}
 			incident := Incident{CreatedAt: now.Unix(), Kind: event.Kind, Key: event.Key, RequestID: requestID, Detail: LargeText(detail), Delivery: "disabled", NextAttempt: now.Unix()}
-			if cfg.Enabled && len(cfg.Recipients) > 0 {
-				recipients, err := common.Marshal(cfg.Recipients)
-				if err != nil {
-					return err
-				}
-				incident.Recipients = string(recipients)
-				incident.Delivery = "pending"
+			if err := prepareIncident(&incident, cfg); err != nil {
+				return err
 			}
 			if err := tx.Create(&incident).Error; err != nil {
 				return err
@@ -210,10 +253,15 @@ func (m *Manager) persistHealthLocked(states []healthkit.State, events []healthk
 
 func (m *Manager) ensureHealthLocked(keys []string, now time.Time) error {
 	before := m.engine.SnapshotAll()
-	rule := healthRule(m.snapshot.Config, m.snapshot.Revision)
 	changed := []healthkit.State{}
 	events := []healthkit.Event{}
 	for _, key := range keys {
+		entity, err := m.entityLocked(key)
+		if err != nil {
+			return err
+		}
+		rule := policyRule(m.snapshot.Config.policyForEntity(entity))
+		rule.Version = m.snapshot.Config.entityPolicyVersion(entity)
 		if err := m.engine.Configure(key, rule, now); err != nil {
 			return err
 		}
@@ -241,13 +289,17 @@ func (m *Manager) ensureHealthLocked(keys []string, now time.Time) error {
 }
 
 func (m *Manager) Epochs(target routekit.Target) map[string]uint64 {
-	if err := m.expireForcedKeys(healthKeys(target.ChannelID, target.Model)); err != nil {
+	if err := m.expireForcedKeys(m.targetHealthKeys(target)); err != nil {
 		common.SysError("line manager force expiry: " + err.Error())
 		return map[string]uint64{}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	keys := healthKeys(target.ChannelID, target.Model)
+	keys := []string{}
+	for _, entity := range m.snapshot.Config.HealthEntities(target) {
+		m.healthEntities[entity.Key()] = entity
+		keys = append(keys, entity.Key())
+	}
 	if err := m.ensureHealthLocked(keys, time.Now()); err != nil {
 		common.SysError("line manager health snapshot: " + err.Error())
 	}
@@ -259,12 +311,13 @@ func (m *Manager) Epochs(target routekit.Target) map[string]uint64 {
 }
 
 func (m *Manager) EligibleState(target routekit.Target) bool {
-	if err := m.expireForcedKeys(healthKeys(target.ChannelID, target.Model)); err != nil {
+	keys := m.targetHealthKeys(target)
+	if err := m.expireForcedKeys(keys); err != nil {
 		return false
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	for _, key := range healthKeys(target.ChannelID, target.Model) {
+	for _, key := range keys {
 		if m.states[key].Status == string(healthkit.Disabled) {
 			return false
 		}
@@ -272,9 +325,10 @@ func (m *Manager) EligibleState(target routekit.Target) bool {
 	return true
 }
 func (m *Manager) Deprioritized(target routekit.Target) bool {
+	keys := m.targetHealthKeys(target)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	for _, key := range healthKeys(target.ChannelID, target.Model) {
+	for _, key := range keys {
 		if m.states[key].Status == string(healthkit.Deprioritized) {
 			return true
 		}
@@ -283,16 +337,25 @@ func (m *Manager) Deprioritized(target routekit.Target) bool {
 }
 
 func (m *Manager) Action(key, action string, duration int, reason string) error {
-	id, _, err := parseHealthKey(key)
+	m.mu.RLock()
+	entity, err := m.entityLocked(key)
+	m.mu.RUnlock()
 	if err != nil {
 		return err
 	}
 	if duration < 0 || duration > 7*24*3600 {
 		return errors.New("force duration must be 0..604800 seconds")
 	}
-	nativeChannel, err := model.GetChannelById(id, false)
-	if err != nil {
-		return err
+	nativeManual := false
+	if entity.ChannelID > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		nativeChannel := &model.Channel{}
+		err := model.DB.WithContext(ctx).First(nativeChannel, "id = ?", entity.ChannelID).Error
+		cancel()
+		if err != nil {
+			return err
+		}
+		nativeManual = nativeChannel.Status == common.ChannelStatusManuallyDisabled
 	}
 	m.mu.Lock()
 	if err = m.ensureHealthLocked([]string{key}, time.Now()); err != nil {
@@ -306,7 +369,7 @@ func (m *Manager) Action(key, action string, duration int, reason string) error 
 	switch action {
 	case "probe":
 		state = m.engine.Snapshot(key)
-		if state.Manual || nativeChannel.Status == common.ChannelStatusManuallyDisabled {
+		if state.Manual || nativeManual {
 			m.mu.Unlock()
 			return errors.New("manually disabled entity cannot be automatically probed for recovery")
 		}
@@ -395,12 +458,46 @@ func aggregateOutcomes(attempts []Attempt, scope string) map[string]healthkit.Ou
 
 func (m *Manager) ObserveRequest(requestID string, attempts []Attempt, epochs map[string]uint64, cfg Config) {
 	m.mu.Lock()
-	// Results validated against an old quality rule never enter a new epoch.
-	if !reflect.DeepEqual(cfg.Quality, m.snapshot.Config.Quality) || !reflect.DeepEqual(cfg.Health, m.snapshot.Config.Health) {
-		m.mu.Unlock()
-		return
+	outcomes := map[string]healthkit.Outcome{}
+	rank := map[healthkit.Outcome]int{healthkit.Success: 5, healthkit.Failure: 4, healthkit.Unknown: 3, healthkit.Cancelled: 2, healthkit.CallerError: 1}
+	for _, attempt := range attempts {
+		if attempt.ChannelID < 1 {
+			continue
+		}
+		for _, entity := range cfg.HealthEntities(routekit.Target{LineID: attempt.LineID, Alias: attempt.Alias, ChannelID: attempt.ChannelID, Model: attempt.Model}) {
+			if !cfg.observesEntity(entity) || !m.snapshot.Config.observesEntity(entity) {
+				continue
+			}
+			if cfg.Policies.Enabled != m.snapshot.Config.Policies.Enabled {
+				continue
+			}
+			if cfg.Policies.Enabled && (entity.Scope == "channel" || entity.Scope == "model") && m.snapshot.Config.Policies.Shared == nil {
+				continue
+			}
+			policy := cfg.policyForEntity(entity)
+			if cfg.entityPolicyVersion(entity) != m.snapshot.Config.entityPolicyVersion(entity) {
+				continue
+			}
+			if (entity.Scope == "channel" && policy.Health.Scope == "model") || (entity.Scope == "model" && policy.Health.Scope == "channel") {
+				continue
+			}
+			outcome := attemptOutcome(attempt)
+			if attempt.Evidence != nil {
+				outcome = healthkit.Assess(qualityRule(policy.Quality), *attempt.Evidence).Outcome
+			} else if cfg.Policies.Enabled && (entity.Scope == "channel" || entity.Scope == "model") {
+				// A local short/empty-output verdict is not proof of a global fault.
+				outcome = healthkit.Unknown
+				if attempt.Success {
+					outcome = healthkit.Success
+				}
+			}
+			key := entity.Key()
+			m.healthEntities[key] = entity
+			if rank[outcome] > rank[outcomes[key]] {
+				outcomes[key] = outcome
+			}
+		}
 	}
-	outcomes := aggregateOutcomes(attempts, cfg.Health.Scope)
 	keys := []string{}
 	for key := range outcomes {
 		keys = append(keys, key)

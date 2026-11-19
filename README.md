@@ -1,6 +1,6 @@
 # New API 线路与模型调度扩展
 
-基于 QuantumNous/new-api `v1.0.0-rc.51`，扩展版本 `v1.0.0-rc.51-lines.1`。官方源码固定在提交 `c9c6da2786b6a0912215127e78e28fbc6650c85f`，来源与校验见 [UPSTREAM-PROVENANCE.json](gateway/UPSTREAM-PROVENANCE.json)。这是含完整网关源码的工程，管理入口为 `/line-manager`，普通调用与原生控制台继续保留。
+基于 QuantumNous/new-api `v1.0.0-rc.51`，扩展版本 `v1.0.0-rc.51-lines.2`。官方源码固定在提交 `c9c6da2786b6a0912215127e78e28fbc6650c85f`，来源与校验见 [UPSTREAM-PROVENANCE.json](gateway/UPSTREAM-PROVENANCE.json)。这是含完整网关源码的工程，管理入口为 `/line-manager`，普通调用与原生控制台继续保留。
 
 当前采用一个网关实例：Go 调度及健康策略在请求处理过程中运行，恢复探测、强制状态到期和邮件投递分别由固定后台工作协程处理。配置、版本、尝试日志、健康状态、邮件队列均进入同一业务数据库；部署模板默认 MySQL。没有用日志轮询来替代请求内调度，也没有在重试时重新调用公网 `/v1` 接口。
 
@@ -21,7 +21,7 @@
 
 当前边界：用于单实例部署，不能将多个副本宣称为全局精确轮询；没有运行生产供应商调用或雨云上线验收。四类文本接口为增强范围（Chat Completions、Responses、Claude Messages、Gemini generateContent/streamGenerateContent）；图片、音频、异步任务及 Realtime 继续走原生能力。超出内存观察上限、不能证明完整的工具调用或缺少必要证据时显示未知，避免误判为空回。邮件采用至少一次投递，SMTP 接受后丢失确认时可能重复。
 
-开发验证命令与实际结果见 [IMPLEMENTATION.md](IMPLEMENTATION.md)。原设计含更长期的独立控制服务、多实例协调、整线/别名独立健康策略、故障补偿与长期容量目标；这些目标不能仅凭本次编译和本地验收宣称全部满足。
+开发验证命令与实际结果见 [IMPLEMENTATION.md](IMPLEMENTATION.md)。本轮新增功能、验证及剩余边界见 [v1.5 构筑记录](docs/build-v1.5.md)。独立控制服务、多实例协调和长期容量目标仍需独立验收。
 
 设计文件：
 

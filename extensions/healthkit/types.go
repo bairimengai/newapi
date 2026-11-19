@@ -70,6 +70,7 @@ type Evidence struct {
 	TextPresent           bool   `json:"text_present"`
 	ProtocolValid         bool   `json:"protocol_valid"` // complete valid tool/structured result
 	OutputTokens          *int64 `json:"output_tokens"`
+	InputTokens           *int64 `json:"input_tokens"`
 	UsageSource           string `json:"usage_source"` // upstream, estimated, unknown
 	Error                 string `json:"error"`
 	Attribution           string `json:"attribution"` // upstream, caller, unknown

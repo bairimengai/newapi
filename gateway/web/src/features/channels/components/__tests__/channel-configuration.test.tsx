@@ -2145,6 +2145,46 @@ test('model configuration is available for a plugin channel without upstream dis
   expect(trigger).toBeDisabled()
 })
 
+test.each([
+  {
+    settings: '{}',
+    message: 'Configure forwarding routes before fetching models.',
+  },
+  {
+    settings: JSON.stringify({
+      advanced_custom: {
+        advanced_routes: [
+          {
+            incoming_path: '/v1/chat/completions',
+            upstream_path: '/v1/chat/completions',
+            converter: 'none',
+          },
+        ],
+      },
+    }),
+    message:
+      'Configure the model list route before fetching models. You can also enter model names manually.',
+  },
+])(
+  'advanced custom discovery explains missing configuration without requesting the upstream: $message',
+  async ({ settings, message }) => {
+    editingChannel = { ...editingChannel, type: 58, settings }
+    const post = vi.spyOn(api, 'post')
+    const user = userEvent.setup()
+    render(<ConfigurationHarness currentRow={editingChannel} />)
+    await screen.findByDisplayValue('Existing channel')
+    await user.click(
+      screen.getByRole('button', { name: 'Fetch from Upstream' })
+    )
+    await waitFor(() => expect(screen.getByText(message)).toBeVisible())
+    expect(post).not.toHaveBeenCalled()
+    await user.click(
+      screen.getByRole('button', { name: 'Configure model discovery' })
+    )
+    expect(await screen.findByRole('tab', { name: /Model List/ })).toBeVisible()
+  }
+)
+
 test('advanced custom edits preview draft connection settings with the saved key', async () => {
   editingChannel = {
     ...editingChannel,

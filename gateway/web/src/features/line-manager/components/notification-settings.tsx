@@ -1,0 +1,185 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { Controller, useFieldArray, useFormContext } from 'react-hook-form'
+import { useTranslation } from 'react-i18next'
+
+import { Button } from '@/components/ui/button'
+import { Field, FieldLabel } from '@/components/ui/field'
+import { Input } from '@/components/ui/input'
+
+import type { Config } from '../types'
+import { ConfigInput, ConfigToggle, StringListInput } from './config-fields'
+
+export function NotificationSettings() {
+  const { t } = useTranslation()
+  const form = useFormContext<Config>()
+  const groups = useFieldArray({
+    control: form.control,
+    name: 'notifications.groups',
+    keyName: 'fieldID',
+  })
+  return (
+    <div className='space-y-4'>
+      <div className='grid gap-4 sm:grid-cols-2'>
+        <Controller
+          control={form.control}
+          name='notifications.merge_window_seconds'
+          render={({ field }) => (
+            <Field>
+              <FieldLabel htmlFor='notification-merge'>
+                {t('Notification merge window (seconds)')}
+              </FieldLabel>
+              <Input
+                id='notification-merge'
+                type='number'
+                min={0}
+                max={86400}
+                value={field.value ?? 300}
+                onChange={(event) => field.onChange(Number(event.target.value))}
+              />
+            </Field>
+          )}
+        />
+        <Controller
+          control={form.control}
+          name='notifications.max_per_minute'
+          render={({ field }) => (
+            <Field>
+              <FieldLabel htmlFor='notification-rate'>
+                {t('Maximum emails per minute')}
+              </FieldLabel>
+              <Input
+                id='notification-rate'
+                type='number'
+                min={0}
+                max={120}
+                value={field.value ?? 10}
+                onChange={(event) => field.onChange(Number(event.target.value))}
+              />
+            </Field>
+          )}
+        />
+      </div>
+      <Controller
+        control={form.control}
+        name='notifications.events'
+        render={({ field }) => (
+          <Field>
+            <FieldLabel htmlFor='notification-events'>
+              {t('Default group event subscriptions')}
+            </FieldLabel>
+            <StringListInput
+              id='notification-events'
+              value={field.value ?? []}
+              onChange={field.onChange}
+              placeholder='disabled, fault_switch, no_backup, recovered'
+            />
+          </Field>
+        )}
+      />
+      <p className='text-muted-foreground text-sm'>
+        {t(
+          'Empty subscriptions include all events. The first alert is immediate; later events are merged without deleting evidence. Zero merge window or rate uses the server defaults (300 seconds / 10 per minute).'
+        )}
+      </p>
+      <div className='flex items-center justify-between gap-2'>
+        <h4 className='font-medium'>{t('Notification groups')}</h4>
+        <Button
+          type='button'
+          variant='outline'
+          disabled={groups.fields.length >= 20}
+          onClick={() =>
+            groups.append({
+              id: `group_${crypto.randomUUID().slice(0, 8)}`,
+              name: '',
+              enabled: true,
+              recipients: [],
+              events: [],
+            })
+          }
+        >
+          {t('Add notification group')}
+        </Button>
+      </div>
+      {groups.fields.map((group, index) => (
+        <section
+          key={group.fieldID}
+          className='space-y-3 rounded-md border p-3'
+        >
+          <div className='grid gap-3 sm:grid-cols-2'>
+            <ConfigInput
+              name={`notifications.groups.${index}.id`}
+              label='Notification group ID'
+            />
+            <ConfigInput
+              name={`notifications.groups.${index}.name`}
+              label='Notification group name'
+            />
+            <ConfigToggle
+              name={`notifications.groups.${index}.enabled`}
+              label='Enable notification group'
+            />
+          </div>
+          <Controller
+            control={form.control}
+            name={`notifications.groups.${index}.recipients`}
+            render={({ field }) => (
+              <Field>
+                <FieldLabel htmlFor={`notification-group-${index}-recipients`}>
+                  {t('Group alert recipients')}
+                </FieldLabel>
+                <StringListInput
+                  id={`notification-group-${index}-recipients`}
+                  value={field.value ?? []}
+                  onChange={field.onChange}
+                  multiline
+                  placeholder='ops@example.com'
+                />
+              </Field>
+            )}
+          />
+          <Controller
+            control={form.control}
+            name={`notifications.groups.${index}.events`}
+            render={({ field }) => (
+              <Field>
+                <FieldLabel htmlFor={`notification-group-${index}-events`}>
+                  {t('Group event subscriptions')}
+                </FieldLabel>
+                <StringListInput
+                  id={`notification-group-${index}-events`}
+                  value={field.value ?? []}
+                  onChange={field.onChange}
+                  placeholder='disabled, fault_switch, no_backup, recovered'
+                />
+              </Field>
+            )}
+          />
+          <Button
+            type='button'
+            variant='outline'
+            onClick={() => groups.remove(index)}
+          >
+            {t('Remove notification group')}
+          </Button>
+        </section>
+      ))}
+    </div>
+  )
+}

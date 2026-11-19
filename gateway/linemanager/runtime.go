@@ -100,6 +100,24 @@ func Begin(c *gin.Context, alias string, groups []string) (*model.Channel, error
 		return nil, errors.New("line state database unavailable")
 	}
 	r := &Request{Manager: m, Session: session, Config: snapshot.Config, Revision: snapshot.Revision, Alias: alias, Group: group, Started: session.Metadata().StartedAt, Epochs: map[string]uint64{}, Cancel: requestCancel, context: requestCtx}
+	if c.GetString(common.RequestIdKey) == "" {
+		c.Set(common.RequestIdKey, common.NewRequestId())
+	}
+	if err := m.ReserveTraceSpool(c.GetString(common.RequestIdKey)); err != nil {
+		return nil, err
+	}
+	if err := m.StartTraceContext(requestCtx, r.traceBase(c)); err != nil {
+		m.ReleaseTraceSpool(c.GetString(common.RequestIdKey))
+		return nil, errors.New("line request registration unavailable")
+	}
+	defer func() {
+		if !bound {
+			if r.Termination == "" {
+				r.Termination = "unable to select a configured channel"
+			}
+			r.Finish(c)
+		}
+	}()
 	r.Channels = map[int]*model.Channel{}
 	lines := make(map[string]routekit.Line, len(snapshot.Config.Routing.Lines))
 	for _, line := range snapshot.Config.Routing.Lines {
@@ -135,6 +153,7 @@ func Begin(c *gin.Context, alias string, groups []string) (*model.Channel, error
 	if len(ids) > 0 {
 		var channels []*model.Channel
 		if err := model.DB.WithContext(requestCtx).Where("id IN ?", ids).Find(&channels).Error; err != nil {
+			r.Termination = "channel snapshot unavailable"
 			return nil, err
 		}
 		for _, ch := range channels {
@@ -164,12 +183,16 @@ func Begin(c *gin.Context, alias string, groups []string) (*model.Channel, error
 	session.SetDeprioritized(m.Deprioritized)
 	target, err := session.Next(c.Request.Context())
 	if err != nil {
-		requestCancel()
+		r.Termination = err.Error()
+		if errors.Is(err, routekit.ErrExhausted) {
+			entity := HealthEntity{Scope: "route_line", LineID: session.Metadata().BoundLine}
+			m.RecordNoBackupWithContext(c.GetString(common.RequestIdKey), entity.Key(), err.Error(), 0, snapshot.Config.entityPolicyVersion(entity))
+		}
 		return nil, err
 	}
 	ch, err := r.selectedChannel(target.ChannelID)
 	if err != nil {
-		requestCancel()
+		r.Termination = SanitizeError(err.Error(), c)
 		return nil, err
 	}
 	if autoGroup && r.Group != "auto" {
@@ -224,6 +247,11 @@ func (r *Request) Next(c *gin.Context) (*model.Channel, error) {
 	if !r.Pending {
 		target, err := r.Session.Next(c.Request.Context())
 		if err != nil {
+			if (errors.Is(err, routekit.ErrExhausted) || errors.Is(err, routekit.ErrTotalBudget)) && len(r.Attempts) > 0 {
+				last := r.Attempts[len(r.Attempts)-1]
+				key, epoch, version := r.incidentContext(last)
+				r.Manager.RecordNoBackupWithContext(c.GetString(common.RequestIdKey), key, err.Error(), epoch, version)
+			}
 			return nil, err
 		}
 		r.Target = target
@@ -292,12 +320,34 @@ func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError)
 			evidence.Attribution = "caller"
 		}
 	}
-	assessment := healthkit.Assess(qualityRule(r.Config.Quality), evidence)
+	assessment := healthkit.Assess(qualityRule(r.Config.PolicyFor(r.Target).Quality), evidence)
 	if o.assessment.Outcome != "" && (apiErr == nil || qualityRejected) && evidence.Error == "" && !evidence.Cancelled {
 		assessment = o.assessment
 	}
 	entry := Attempt{Number: r.Target.Attempt, ChannelID: r.Target.ChannelID, Model: r.Target.Model, LineID: r.Target.LineID, Success: apiErr == nil && assessment.Outcome != healthkit.Failure, Status: o.Status(), ElapsedMS: time.Since(o.started).Milliseconds(), FirstPacketMS: o.firstPacket, FirstTextMS: o.firstText, InputTokens: o.inputTokens, UsageSource: evidence.UsageSource, ResponseWritten: o.ResponseWriter.Written(), Quality: string(assessment.Outcome), QualityReason: assessment.Primary}
 	entry.StartedMS = o.started.Sub(r.Started).Milliseconds()
+	entry.Alias = r.Alias
+	entry.Evidence = &evidence
+	entry.ReturnedModel = boundedIdentifier(SanitizeError(o.returnedModel, c))
+	entry.UpstreamRequestID = boundedIdentifier(SanitizeError(o.upstreamRequestID, c))
+	entry.UpstreamStatus = o.upstreamStatus
+	if ch := r.Channels[r.Target.ChannelID]; ch != nil {
+		entry.ChannelName = ch.Name
+	}
+	entry.SelectionReason = "first_assignment"
+	if len(r.Attempts) > 0 {
+		previous := r.Attempts[len(r.Attempts)-1]
+		switch {
+		case previous.LineID != entry.LineID:
+			entry.SelectionReason = "fallback_line"
+		case previous.ChannelID != entry.ChannelID:
+			entry.SelectionReason = "next_channel"
+		case previous.Model != entry.Model:
+			entry.SelectionReason = "next_model"
+		default:
+			entry.SelectionReason = "retry_same_model"
+		}
+	}
 	if evidence.Cancelled || evidence.Error != "" {
 		entry.Success = false
 		entry.Error = evidence.Error
@@ -320,8 +370,9 @@ func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError)
 	_ = r.Session.Record(routekit.Result{Attempt: r.Target.Attempt, Success: apiErr == nil, Retryable: retryable, ResponseWritten: entry.ResponseWritten})
 	if len(r.Attempts) > 1 {
 		previous := r.Attempts[len(r.Attempts)-2]
-		if previous.ChannelID != entry.ChannelID || previous.Model != entry.Model {
-			r.Manager.RecordSwitch(c.GetString(common.RequestIdKey), previous, entry)
+		if previous.ChannelID != entry.ChannelID || previous.Model != entry.Model || previous.LineID != entry.LineID {
+			key, epoch, version := r.incidentContext(previous)
+			r.Manager.RecordSwitchWithContext(c.GetString(common.RequestIdKey), previous, entry, key, epoch, version)
 		}
 	}
 	return retryable
@@ -332,11 +383,16 @@ func (r *Request) Finish(c *gin.Context) {
 		return
 	}
 	r.finished = true
+	contextError := c.Request.Context().Err()
 	if r.Cancel != nil {
 		r.Cancel()
 	}
-	metadata := r.Session.Metadata()
-	trace := Trace{ID: c.GetString(common.RequestIdKey), CreatedAt: r.Started.Unix(), UserID: common.GetContextKeyInt(c, constant.ContextKeyUserId), TokenID: common.GetContextKeyInt(c, constant.ContextKeyTokenId), Alias: r.Alias, LineID: metadata.BoundLine, Revision: r.Revision, AttemptsCount: len(r.Attempts), CompleteMS: time.Since(r.Started).Milliseconds(), Attempts: r.Attempts, ResponseWritten: c.Writer.Written(), UsageSource: "unknown"}
+	trace := r.traceBase(c)
+	trace.AttemptsCount = len(r.Attempts)
+	trace.CompleteMS = time.Since(r.Started).Milliseconds()
+	trace.Attempts = r.Attempts
+	trace.ResponseWritten = c.Writer.Written()
+	trace.UsageSource = "unknown"
 	for _, attempt := range r.Attempts {
 		if !attempt.Success {
 			trace.FailuresCount++
@@ -362,15 +418,41 @@ func (r *Request) Finish(c *gin.Context) {
 		trace.InputTokens = last.InputTokens
 		trace.OutputTokens = last.OutputTokens
 		trace.UsageSource = last.UsageSource
+		trace.Quality = last.Quality
+		trace.ActualLineID = last.LineID
 	}
 	if r.Termination != "" {
 		trace.Success = false
 		trace.Error = r.Termination
 	}
-	if err := r.Manager.SaveTrace(trace); err != nil {
+	trace.Status = "failed"
+	if trace.Success {
+		trace.Status = "success"
+	} else if errors.Is(contextError, context.Canceled) {
+		trace.Status = "cancelled"
+	} else if trace.ResponseWritten {
+		trace.Status = "interrupted"
+	}
+	if err := r.Manager.PersistFinalTrace(trace); err != nil {
 		common.SysError(fmt.Sprintf("line trace persistence failed request=%s: %v", trace.ID, err))
 	}
 	r.Manager.ObserveRequest(trace.ID, r.Attempts, r.Epochs, r.Config)
+}
+
+func (r *Request) traceBase(c *gin.Context) Trace {
+	metadata := r.Session.Metadata()
+	return Trace{ID: c.GetString(common.RequestIdKey), CreatedAt: r.Started.Unix(), UserID: common.GetContextKeyInt(c, constant.ContextKeyUserId), TokenID: common.GetContextKeyInt(c, constant.ContextKeyTokenId), Alias: r.Alias, LineID: metadata.BoundLine, Revision: r.Revision, GroupName: r.Group, BindingSource: metadata.BindingSource}
+}
+
+func (r *Request) incidentContext(a Attempt) (string, uint64, int64) {
+	t := routekit.Target{LineID: a.LineID, Alias: a.Alias, ChannelID: a.ChannelID, Model: a.Model}
+	entities := r.Config.HealthEntities(t)
+	if len(entities) == 0 {
+		return "", 0, r.Revision
+	}
+	e := entities[len(entities)-1]
+	key := e.Key()
+	return key, r.Epochs[key], r.Config.entityPolicyVersion(e)
 }
 
 func SanitizeError(message string, c *gin.Context) string {

@@ -51,7 +51,7 @@ func TestStoreIntegration(t *testing.T) {
 	}
 	engine, scenario := os.Getenv("NEWAPI_MATRIX_ENGINE"), os.Getenv("NEWAPI_MATRIX_SCENARIO")
 	require.Contains(t, []string{"sqlite", "mysql", "postgres"}, engine)
-	require.Contains(t, []string{"fresh", "upgrade"}, scenario)
+	require.Contains(t, []string{"fresh", "upgrade", "extension"}, scenario)
 	common.IsMasterNode = true
 	common.DebugEnabled = false
 	common.MemoryCacheEnabled = false
@@ -77,7 +77,12 @@ func TestStoreIntegration(t *testing.T) {
 	}
 	before, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
-	require.False(t, before.Migrator().HasTable(&ConfigHead{}), "fixture must not contain an earlier enhanced installation")
+	if scenario == "extension" {
+		require.True(t, before.Migrator().HasTable(&ConfigHead{}))
+		require.False(t, before.Migrator().HasTable(&AttemptRecord{}))
+	} else {
+		require.False(t, before.Migrator().HasTable(&ConfigHead{}), "fixture must not contain an earlier enhanced installation")
+	}
 	if scenario == "fresh" {
 		tables, err := before.Migrator().GetTables()
 		require.NoError(t, err)
@@ -87,7 +92,7 @@ func TestStoreIntegration(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, connection.Close())
 	baseline := nativeBaseline{}
-	if scenario == "upgrade" {
+	if scenario == "upgrade" || scenario == "extension" {
 		data, err := os.ReadFile(os.Getenv("NEWAPI_MATRIX_BASELINE"))
 		require.NoError(t, err)
 		require.NoError(t, common.Unmarshal(data, &baseline))
@@ -101,6 +106,23 @@ func TestStoreIntegration(t *testing.T) {
 	assertNativeFixture(t, baseline)
 	manager, err := Open(model.DB)
 	require.NoError(t, err)
+	if scenario == "extension" {
+		legacy, e := manager.TraceDetail("prior-extension-upgrade")
+		require.NoError(t, e)
+		require.Len(t, legacy.Attempts, 2)
+		require.Equal(t, "ABC", legacy.Attempts[0].Model)
+		require.Equal(t, "abc", legacy.Attempts[1].Model)
+		n, e := manager.BackfillAttempts(500)
+		require.NoError(t, e)
+		require.Equal(t, 1, n)
+		next, e := manager.TraceDetail(legacy.ID)
+		require.NoError(t, e)
+		require.Equal(t, legacy.Attempts, next.Attempts)
+		require.NoError(t, model.DB.Where("trace_id = ?", legacy.ID).Delete(&AttemptRecord{}).Error)
+		require.NoError(t, model.DB.Where("id = ?", legacy.ID).Delete(&Trace{}).Error)
+	}
+	verifyDiagnostics(t, manager)
+	assertPresetOperations(t, manager)
 	if engine == "mysql" {
 		// Simulate an earlier enhanced installation that used MySQL TEXT.
 		// The fixtures are still small here, so narrowing them cannot lose data.
@@ -176,7 +198,10 @@ func TestStoreIntegration(t *testing.T) {
 	trace.Attempts[0].ErrorCode = "upstream_unavailable"
 	require.NoError(t, manager.SaveTrace(trace))
 	require.NoError(t, manager.SaveTrace(Trace{ID: "matrix-other-trace", CreatedAt: 1700000101, Alias: "model-b", LineID: "matrix-line", Success: false, AttemptsCount: 1, FailuresCount: 1, Error: "=SUM(1,2)", UsageSource: "unknown", Attempts: []Attempt{{Number: 1, ChannelID: 10, Model: "other", Status: 502, ErrorCode: "upstreamXunavailable"}}}))
-	require.Error(t, manager.SaveTrace(trace), "a logical request must not silently overwrite an existing trace")
+	require.NoError(t, manager.SaveTrace(trace), "an identical final diagnostic can be replayed idempotently")
+	conflicting := trace
+	conflicting.Success = false
+	require.Error(t, manager.SaveTrace(conflicting), "a different result must not overwrite an existing final trace")
 	list := matrixHTTP(t, api, http.MethodGet, fmt.Sprintf("/lines/traces?alias=model-a&success=true&channel_id=%d", baseline.Channel.Id), nil)
 	require.Equal(t, http.StatusOK, list.Code)
 	var listed struct {
@@ -319,6 +344,10 @@ func TestStoreIntegration(t *testing.T) {
 	require.Len(t, boundedRows, 10001, "10,000 data rows plus one header")
 	assert.Equal(t, "csv-boundary-10000", boundedRows[1][0])
 	assert.Equal(t, "csv-boundary-00001", boundedRows[len(boundedRows)-1][0])
+	verifyNotificationDatabaseContract(t, manager)
+	verifyHealthProbeDatabaseContract(t, manager)
+	verifyAnalyticsDatabaseContract(t, manager)
+	verifyExportDatabaseContract(t, manager)
 	t.Logf("PASS %s/%s: full native migrations + two restarts, native rows/indexes, CAS, atomic rollback, HTTP rollback, trace query, durable health/outbox, >64 KiB payloads (config=%d trace=%d state=%d incident=%d)", engine, scenario, len(head.Payload), len(largeTrace.Payload), len(largeState.Payload), len(largeIncident.Detail))
 }
 

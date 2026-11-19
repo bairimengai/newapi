@@ -1,9 +1,11 @@
 param(
     [Parameter(Mandatory=$true)][string]$EnvironmentFile,
     [Parameter(Mandatory=$true)][string]$UpstreamDirectory,
+    [Parameter(Mandatory=$true)][string]$PreviousExtensionDirectory,
     [string]$DockerPath = 'docker',
     [string]$ModuleCache = (Join-Path $env:USERPROFILE 'go\pkg\mod'),
     [string]$Network = 'newapi-test_default',
+    [ValidateSet('sqlite','mysql','postgres')][string[]]$Engines = @('sqlite','mysql','postgres'),
     [string]$ArtifactDirectory = (Join-Path $env:TEMP ('newapi-matrix-' + [guid]::NewGuid().ToString('N').Substring(0,12))),
     [switch]$SkipCompile
 )
@@ -14,6 +16,7 @@ $newapiMysqlImage = 'mysql:8.4@sha256:0f51e63e537a1f176423fa03ef559aabe6fa4372a5
 $newapiPostgresImage = 'postgres:17-alpine@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7'
 $EnvironmentFile = (Resolve-Path -LiteralPath $EnvironmentFile).Path
 $UpstreamDirectory = (Resolve-Path -LiteralPath $UpstreamDirectory).Path
+$PreviousExtensionDirectory = (Resolve-Path -LiteralPath $PreviousExtensionDirectory).Path
 $ModuleCache = (Resolve-Path -LiteralPath $ModuleCache).Path
 if (-not (Test-Path -LiteralPath (Join-Path $UpstreamDirectory 'model\main.go'))) { throw 'An independently verified upstream checkout is required.' }
 New-Item -ItemType Directory -Path $ArtifactDirectory -Force | Out-Null
@@ -57,15 +60,16 @@ function Invoke-MatrixDocker {
 
 $newapiBuildArgs = @('run','--rm','--mount',"type=bind,source=$newapiRoot,target=/src,readonly",'--mount',"type=bind,source=$UpstreamDirectory,target=/upstream,readonly",'--mount',"type=bind,source=$ArtifactDirectory,target=/matrix",'--mount',"type=bind,source=$ModuleCache,target=/go/pkg/mod",'--mount','type=volume,source=newapi-go-build-cache,target=/root/.cache/go-build','--env','GOTOOLCHAIN=local','--env','GOWORK=off','--env','CGO_ENABLED=0','--env','GOMAXPROCS=4','--env','GOFLAGS=-mod=readonly','--env','GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct')
 if (-not $SkipCompile) {
+    Invoke-MatrixDocker -Arguments ($newapiBuildArgs + @('--mount',"type=bind,source=$PreviousExtensionDirectory,target=/previous,readonly",'--workdir','/previous/gateway',$newapiGoImage,'go','build','-p','4','-o','/matrix/extension-seed','/src/scripts/fixtures/extension_seed.go')) -LogPath (Join-Path $ArtifactDirectory 'compile-extension.log')
     Invoke-MatrixDocker -Arguments ($newapiBuildArgs + @('--workdir','/upstream',$newapiGoImage,'go','build','-p','4','-o','/matrix/upstream-seed','/src/scripts/fixtures/upstream_seed.go')) -LogPath (Join-Path $ArtifactDirectory 'compile-upstream.log')
     Invoke-MatrixDocker -Arguments ($newapiBuildArgs + @('--workdir','/src/gateway',$newapiGoImage,'go','test','-p','4','-c','-o','/matrix/linemanager.test','./linemanager')) -LogPath (Join-Path $ArtifactDirectory 'compile-fork.log')
 }
-foreach ($newapiBinary in @('upstream-seed','linemanager.test')) {
+foreach ($newapiBinary in @('upstream-seed','extension-seed','linemanager.test')) {
     if (-not (Test-Path -LiteralPath (Join-Path $ArtifactDirectory $newapiBinary))) { throw "Missing compiled binary $newapiBinary" }
 }
 
-foreach ($newapiEngine in @('sqlite','mysql','postgres')) {
-    foreach ($newapiScenario in @('fresh','upgrade')) {
+foreach ($newapiEngine in $Engines) {
+    foreach ($newapiScenario in @('fresh','upgrade','extension')) {
         $newapiCase = "${newapiRun}_${newapiEngine}_${newapiScenario}"
         $newapiLogDatabase = "${newapiCase}_log"
         $newapiCaseEnv = @('NEWAPI_MATRIX_ALLOW=isolated-fixtures',"NEWAPI_MATRIX_ENGINE=$newapiEngine","NEWAPI_MATRIX_SCENARIO=$newapiScenario","NEWAPI_MATRIX_BASELINE=/matrix/$newapiCase-baseline.json",'SQL_MAX_IDLE_CONNS=2','SQL_MAX_OPEN_CONNS=6','SQL_SLOW_THRESHOLD_MS=0','GIN_MODE=release')
@@ -92,8 +96,11 @@ foreach ($newapiEngine in @('sqlite','mysql','postgres')) {
         $newapiRunArgs = @('run','--rm','--network',$Network,'--env-file',$newapiCaseEnvPath,'--mount',"type=bind,source=$ArtifactDirectory,target=/matrix",'--workdir','/matrix',$newapiGoImage)
         $newapiResult = [ordered]@{engine=$newapiEngine;scenario=$newapiScenario;schema=$newapiCase;separate_log_database=($newapiEngine -ne 'sqlite');status='running'}
         try {
-            if ($newapiScenario -eq 'upgrade') {
+            if ($newapiScenario -in @('upgrade','extension')) {
                 Invoke-MatrixDocker -Arguments ($newapiRunArgs + @('/matrix/upstream-seed')) -LogPath (Join-Path $ArtifactDirectory "$newapiCase-upstream.log")
+            }
+            if ($newapiScenario -eq 'extension') {
+                Invoke-MatrixDocker -Arguments ($newapiRunArgs + @('/matrix/extension-seed')) -LogPath (Join-Path $ArtifactDirectory "$newapiCase-extension.log")
             }
             Invoke-MatrixDocker -Arguments ($newapiRunArgs + @('/matrix/linemanager.test','-test.run','^TestStoreIntegration$','-test.v','-test.timeout','5m')) -LogPath (Join-Path $ArtifactDirectory "$newapiCase-test.log")
             $newapiResult.status = 'passed'
@@ -108,5 +115,5 @@ foreach ($newapiEngine in @('sqlite','mysql','postgres')) {
 }
 $newapiReceipt.completed = (Get-Date).ToUniversalTime().ToString('o')
 $newapiReceipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $ArtifactDirectory 'receipt.json') -Encoding UTF8
-Write-Output "All six database cases passed. Receipt: $ArtifactDirectory\receipt.json"
+Write-Output "All $($newapiReceipt.cases.Count) database cases passed. Receipt: $ArtifactDirectory\receipt.json"
 Write-Output 'Fixture schemas, logs, and local secret environment files were preserved for review; none were added to Git.'

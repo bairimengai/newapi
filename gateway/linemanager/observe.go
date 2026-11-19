@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -36,6 +37,10 @@ type Observer struct {
 	textPresent        bool
 	toolPresent        bool
 	inputTokens        int64
+	inputObserved      bool
+	returnedModel      string
+	upstreamRequestID  string
+	upstreamStatus     int
 	outputTokens       *int64
 	estimated          bool
 	truncated          bool
@@ -231,6 +236,15 @@ func (b *observedBody) Read(data []byte) (int, error) {
 }
 func ObserveUpstream(c *gin.Context, response *http.Response) {
 	if o := observation(c); o != nil && response != nil && response.Body != nil {
+		o.mu.Lock()
+		o.upstreamStatus = response.StatusCode
+		for _, key := range []string{"X-Request-Id", "Request-Id", "X-Amzn-Requestid"} {
+			if value := response.Header.Get(key); value != "" {
+				o.upstreamRequestID = boundedIdentifier(value)
+				break
+			}
+		}
+		o.mu.Unlock()
 		if strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
 			o.mu.Lock()
 			o.stream = true
@@ -295,6 +309,12 @@ func (o *Observer) inspect(data []byte) {
 	if root.Get("error").Exists() {
 		o.upstreamError = true
 	}
+	for _, path := range []string{"model", "message.model", "response.model", "modelVersion"} {
+		if value := root.Get(path); value.Type == gjson.String {
+			o.returnedModel = boundedIdentifier(value.String())
+			break
+		}
+	}
 	if root.Get("choices").IsArray() || root.Get("content").IsArray() || root.Get("output").IsArray() || root.Get("candidates").IsArray() {
 		o.protocolRecognized = true
 	}
@@ -302,6 +322,7 @@ func (o *Observer) inspect(data []byte) {
 		v := root.Get(path)
 		if v.Type == gjson.Number && v.Int() >= 0 {
 			o.inputTokens = v.Int()
+			o.inputObserved = true
 		}
 	}
 	for _, path := range []string{"usage.completion_tokens", "usage.output_tokens", "message.usage.output_tokens", "response.usage.output_tokens", "usageMetadata.candidatesTokenCount"} {
@@ -479,6 +500,10 @@ func (o *Observer) Evidence(completed bool) healthkit.Evidence {
 	}
 	fullyObserved := o.protocolRecognized && !o.truncated && !incompleteTool
 	e := healthkit.Evidence{Completed: completed && (!o.stream || o.completed), ObservationIncomplete: !fullyObserved, TextPresent: o.textPresent, ProtocolValid: validTool && !incompleteTool, OutputTokens: o.outputTokens, UsageSource: "unknown", Attribution: "upstream"}
+	if o.inputObserved {
+		n := o.inputTokens
+		e.InputTokens = &n
+	}
 	if o.outputTokens != nil {
 		e.UsageSource = "upstream"
 		if o.estimated {
@@ -511,6 +536,7 @@ func CheckResponse(c *gin.Context, usage *dto.Usage) *types.NewAPIError {
 		n := int64(usage.CompletionTokens)
 		o.outputTokens = &n
 		o.inputTokens = int64(usage.PromptTokens)
+		o.inputObserved = true
 		o.estimated = true
 		o.mu.Unlock()
 	}
@@ -534,7 +560,7 @@ func CheckQuality(c *gin.Context) error {
 		o.inspect(o.upstream.Bytes())
 		o.mu.Unlock()
 	}
-	assessment := healthkit.Assess(qualityRule(r.Config.Quality), o.Evidence(true))
+	assessment := healthkit.Assess(qualityRule(r.Config.PolicyFor(r.Target).Quality), o.Evidence(true))
 	o.assessment = assessment
 	if assessment.Outcome == healthkit.Failure && !o.ResponseWriter.Written() {
 		return &QualityError{Reason: assessment.Primary}
@@ -552,7 +578,23 @@ func EvidenceFromBody(body []byte, usage *dto.Usage) healthkit.Evidence {
 	if o.outputTokens == nil && usage != nil {
 		n := int64(usage.CompletionTokens)
 		o.outputTokens = &n
+		o.inputTokens = int64(usage.PromptTokens)
+		o.inputObserved = true
 		o.estimated = true
 	}
 	return o.Evidence(true)
+}
+
+func boundedIdentifier(value string) string {
+	value = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return -1
+		}
+		return r
+	}, value)
+	for len(value) > 200 {
+		_, size := utf8.DecodeLastRuneInString(value)
+		value = value[:len(value)-size]
+	}
+	return value
 }

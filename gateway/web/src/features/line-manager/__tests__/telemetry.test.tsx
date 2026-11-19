@@ -53,16 +53,14 @@ describe('routing investigation and actions', () => {
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(
       () => undefined
     )
-    const get = vi
-      .spyOn(api, 'get')
-      .mockImplementation(async (url) =>
-        String(url).endsWith('/export')
-          ? {
-              data: '\uFEFF"request_id"\r\n"request-one"\r\n',
-              headers: { 'content-type': 'text/csv; charset=utf-8' },
-            }
-          : { data: { success: true, data: { items: [], total: 0 } } }
-      )
+    const get = vi.spyOn(api, 'get').mockImplementation(async (url) =>
+      String(url).endsWith('/export')
+        ? {
+            data: '\uFEFF"request_id"\r\n"request-one"\r\n',
+            headers: { 'content-type': 'text/csv; charset=utf-8' },
+          }
+        : { data: { success: true, data: { items: [], total: 0 } } }
+    )
     const client = renderQuery(<TracePanel />)
     const user = userEvent.setup()
     await user.type(screen.getByLabelText('User ID'), '9')

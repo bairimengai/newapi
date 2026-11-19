@@ -30,7 +30,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { getChannels, getConfig, getStatus } from './api'
 import { ConfigEditor } from './components/config-editor'
 import { HealthPanel } from './components/health-panel'
-import { HistoryPanel, IncidentPanel } from './components/history-panel'
+import { HistoryPanel } from './components/history-panel'
+import { NotificationEventsPanel } from './components/notifications-panel'
+import { OperationsPanel } from './components/operations-panel'
 import { TracePanel } from './components/trace-panel'
 import type { ConfigRevision } from './types'
 
@@ -122,6 +124,7 @@ export function LineManager() {
                 <TabsTrigger value='health'>{t('Health states')}</TabsTrigger>
                 <TabsTrigger value='traces'>{t('Request traces')}</TabsTrigger>
                 <TabsTrigger value='events'>{t('Events')}</TabsTrigger>
+                <TabsTrigger value='operations'>{t('Operations')}</TabsTrigger>
                 <TabsTrigger value='versions'>
                   {t('Version history')}
                 </TabsTrigger>
@@ -143,7 +146,10 @@ export function LineManager() {
                 <TracePanel />
               </TabsContent>
               <TabsContent value='events' className='pt-3'>
-                <IncidentPanel />
+                <NotificationEventsPanel />
+              </TabsContent>
+              <TabsContent value='operations' className='pt-3'>
+                <OperationsPanel config={config.data.config} />
               </TabsContent>
               <TabsContent value='versions' className='pt-3'>
                 <HistoryPanel snapshot={config.data} onSaved={saved} />

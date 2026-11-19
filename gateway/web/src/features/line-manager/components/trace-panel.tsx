@@ -38,8 +38,31 @@ import { formatNumber, formatTimestamp } from '@/lib/format'
 
 import { exportTraces, readManager, type TraceQuery } from '../api'
 import type { Page, Trace } from '../types'
+import { AnalyticsPanel } from './analytics-panel'
+import { ExportJobsPanel } from './export-jobs-panel'
 
-type Filters = {
+const extraFilters = [
+  ['line_id', 'Line ID'],
+  ['group_name', 'Group'],
+  ['revision', 'Revision'],
+  ['model', 'Target model'],
+  ['returned_model', 'Returned model'],
+  ['upstream_request_id', 'Upstream request ID'],
+  ['error_keyword', 'Error keyword'],
+  ['min_first_text_ms', 'Minimum first text time (ms)'],
+  ['min_complete_ms', 'Minimum completion time (ms)'],
+] as const
+const statuses: Record<string, string> = {
+  running: 'Running',
+  success: 'Success',
+  failed: 'Failure',
+  interrupted: 'Interrupted',
+  cancelled: 'Cancelled',
+  unknown: 'Unknown',
+}
+type Filters = Partial<
+  Record<(typeof extraFilters)[number][0] | 'status', string>
+> & {
   alias: string
   channel_id: string
   success: string
@@ -62,6 +85,10 @@ const emptyFilters: Filters = {
 
 function traceParams(filter: Filters): TraceQuery {
   return {
+    ...Object.fromEntries(
+      extraFilters.map(([key]) => [key, filter[key] || undefined])
+    ),
+    status: filter.status || undefined,
     alias: filter.alias || undefined,
     channel_id: filter.channel_id || undefined,
     success: filter.success || undefined,
@@ -81,10 +108,18 @@ export function TracePanel() {
   const [filter, setFilter] = useState(emptyFilters)
   const [page, setPage] = useState(1)
   const [selected, setSelected] = useState<string | null>(null)
+  const [statistics, setStatistics] = useState(false)
   const query = useQuery({
     queryKey: ['line-manager', 'traces', filter, page],
     queryFn: () =>
-      readManager<Page<Trace>>('/traces', {
+      readManager<
+        Page<Trace> & {
+          coverage?: {
+            attempt_filter_incomplete: boolean
+            expired_details: number
+          }
+        }
+      >('/traces', {
         page,
         page_size: 20,
         ...traceParams(filter),
@@ -257,6 +292,45 @@ export function TracePanel() {
               }
             />
           </Field>
+          {extraFilters.map(([key, label]) => (
+            <Field key={key}>
+              <FieldLabel htmlFor={`trace-${key}`}>{t(label)}</FieldLabel>
+              <Input
+                id={`trace-${key}`}
+                value={draft[key] ?? ''}
+                type={
+                  key === 'revision' || key.startsWith('min_')
+                    ? 'number'
+                    : 'text'
+                }
+                min={0}
+                onChange={(event) =>
+                  setDraft({ ...draft, [key]: event.target.value })
+                }
+              />
+            </Field>
+          ))}
+          <Field>
+            <FieldLabel htmlFor='trace-status'>
+              {t('Request status')}
+            </FieldLabel>
+            <NativeSelect
+              id='trace-status'
+              value={draft.status ?? ''}
+              onChange={(event) =>
+                setDraft({ ...draft, status: event.target.value })
+              }
+            >
+              <NativeSelectOption value=''>
+                {t('All results')}
+              </NativeSelectOption>
+              {Object.entries(statuses).map(([value, label]) => (
+                <NativeSelectOption key={value} value={value}>
+                  {t(label)}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </Field>
           <Button
             type='button'
             variant='outline'
@@ -287,6 +361,28 @@ export function TracePanel() {
           )}
         </p>
       </form>
+      <Button variant='outline' onClick={() => setStatistics(!statistics)}>
+        {t('Request and attempt statistics')}
+      </Button>
+      {statistics && (
+        <AnalyticsPanel
+          filters={traceParams(filter)}
+          onChannel={(id) => {
+            const next = { ...filter, channel_id: String(id) }
+            setFilter(next)
+            setDraft(next)
+            setPage(1)
+          }}
+        />
+      )}
+      <ExportJobsPanel filters={traceParams(filter)} />
+      {query.data?.coverage?.attempt_filter_incomplete && (
+        <p role='status' className='text-sm'>
+          {t(
+            'Some matching requests have expired attempt details. Attempt filters cannot include those records; narrow the time range for a complete result.'
+          )}
+        </p>
+      )}
       {query.isPending && <LoadingState />}
       {query.isError && (
         <ErrorState
@@ -338,7 +434,10 @@ export function TracePanel() {
                 header: t('Result'),
                 cell: (row) => (
                   <Badge variant={row.success ? 'outline' : 'destructive'}>
-                    {row.success ? t('Success') : t('Failure')}
+                    {t(
+                      statuses[row.status ?? ''] ||
+                        (row.success ? 'Success' : 'Failure')
+                    )}
                   </Badge>
                 ),
               },
@@ -378,8 +477,9 @@ export function TracePanel() {
                 cell: (row) => (
                   <div>
                     <p>
-                      {formatNumber(row.input_tokens, locale)} /{' '}
-                      {formatNumber(row.output_tokens, locale)}
+                      {row.usage_source === 'unknown'
+                        ? t('Unknown')
+                        : `${formatNumber(row.input_tokens, locale)} / ${formatNumber(row.output_tokens, locale)}`}
                     </p>
                     <p className='text-muted-foreground text-xs'>
                       {t(row.usage_source || 'unknown')}
@@ -468,6 +568,19 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
           </div>
           <div className='bg-muted/40 grid gap-3 rounded-lg p-4 text-sm sm:grid-cols-3'>
             <p>
+              {t('Request status')}:{' '}
+              {t(statuses[trace.status ?? ''] || 'Unknown')}
+            </p>
+            <p>
+              {t('Group')}: {trace.group_name || t('Not recorded')}
+            </p>
+            <p>
+              {t('Binding source')}: {trace.binding_source || t('Not recorded')}
+            </p>
+            <p>
+              {t('Actual line')}: {trace.actual_line_id || t('Not recorded')}
+            </p>
+            <p>
               {t('User / token')}: {trace.user_id} / {trace.token_id}
             </p>
             <p>
@@ -490,6 +603,14 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
               {trace.response_written ? t('Yes') : t('No')}
             </p>
           </div>
+          <NativeBilling id={trace.id} />
+          {trace.details_expired && (
+            <p role='status'>
+              {t(
+                'Attempt details have expired under the diagnostic retention policy.'
+              )}
+            </p>
+          )}
           {trace.error && (
             <p
               role='alert'
@@ -523,6 +644,22 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
                   )}
                 </div>
                 <dl className='grid gap-2 text-sm sm:grid-cols-3'>
+                  {(
+                    [
+                      ['Channel name', attempt.channel_name],
+                      ['Returned model', attempt.returned_model],
+                      ['Upstream request ID', attempt.upstream_request_id],
+                      ['Upstream status', attempt.upstream_status || undefined],
+                      ['Selection reason', attempt.selection_reason],
+                    ] as const
+                  ).map(([label, value]) => (
+                    <div key={label}>
+                      <dt className='text-muted-foreground'>{t(label)}</dt>
+                      <dd className='break-all'>
+                        {value || t('Not recorded')}
+                      </dd>
+                    </div>
+                  ))}
                   <div>
                     <dt className='text-muted-foreground'>
                       {t('First packet')}
@@ -593,5 +730,47 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
         </div>
       )}
     </Dialog>
+  )
+}
+
+function NativeBilling({ id }: { id: string }) {
+  const { t } = useTranslation()
+  const query = useQuery({
+    queryKey: ['line-manager', 'billing', id],
+    queryFn: () =>
+      readManager<{
+        status: string
+        items: { id: number; quota: number; model_name: string }[]
+      }>(`/traces/${encodeURIComponent(id)}/billing`),
+  })
+  if (query.isPending) return <p>{t('Loading billing records...')}</p>
+  if (query.isError) {
+    return (
+      <ErrorState
+        onRetry={() => {
+          void query.refetch()
+        }}
+      />
+    )
+  }
+  return (
+    <div className='rounded-lg border p-3 text-sm'>
+      <p className='font-medium'>{t('Native billing records')}</p>
+      {query.data?.status === 'linked' ? (
+        <ul>
+          {query.data.items.map((item) => (
+            <li key={item.id}>
+              #{item.id} · {item.model_name} · {t('Quota')}: {item.quota}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className='text-muted-foreground'>
+          {t(
+            'Billing is pending, unavailable or not recorded. This does not mean zero cost.'
+          )}
+        </p>
+      )}
+    </div>
   )
 }

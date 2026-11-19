@@ -45,6 +45,7 @@ import {
   ConfigToggle,
   StringListInput,
 } from './config-fields'
+import { NotificationSettings } from './notification-settings'
 
 export function BindingEditor() {
   const { t } = useTranslation()
@@ -497,6 +498,7 @@ export function PolicyEditor() {
               min={1}
               max={20}
             />
+            <NotificationSettings />
           </FieldGroup>
         </CardContent>
       </Card>

@@ -5,7 +5,6 @@ package linemanager
 import (
 	"errors"
 	"fmt"
-	"net/mail"
 	"strings"
 	"time"
 
@@ -44,9 +43,13 @@ type RecoveryConfig struct {
 	TimeoutSeconds  int    `json:"timeout_seconds"`
 }
 type NotificationsConfig struct {
-	Enabled    bool     `json:"enabled"`
-	Recipients []string `json:"recipients"`
-	MaxRetries int      `json:"max_retries"`
+	Enabled            bool                `json:"enabled"`
+	Recipients         []string            `json:"recipients"`
+	MaxRetries         int                 `json:"max_retries"`
+	Groups             []NotificationGroup `json:"groups"`
+	Events             []string            `json:"events"`
+	MergeWindowSeconds int                 `json:"merge_window_seconds"`
+	MaxPerMinute       int                 `json:"max_per_minute"`
 }
 type Config struct {
 	Routing       routekit.Config     `json:"routing"`
@@ -54,6 +57,9 @@ type Config struct {
 	Health        HealthConfig        `json:"health"`
 	Recovery      RecoveryConfig      `json:"recovery"`
 	Notifications NotificationsConfig `json:"notifications"`
+	Policies      HealthPolicies      `json:"policies"`
+	Probes        ProbeConfig         `json:"probes"`
+	Diagnostics   DiagnosticsConfig   `json:"diagnostics"`
 }
 type Snapshot struct {
 	Revision int64  `json:"revision"`
@@ -66,7 +72,9 @@ func DefaultConfig() Config {
 		Quality:       QualityConfig{UnknownUsage: "observe", EmptyIsFailure: true},
 		Health:        HealthConfig{MaxSamples: 100, Comparison: "success_below", WindowSeconds: 600, MinSamples: 20, SuccessThreshold: .8, FailureThreshold: .2, Action: "disable", Scope: "model"},
 		Recovery:      RecoveryConfig{IntervalSeconds: 300, Attempts: 3, Successes: 2, Consecutive: true, Timezone: "Asia/Shanghai", EndHour: 24, TimeoutSeconds: 30},
-		Notifications: NotificationsConfig{Recipients: []string{}, MaxRetries: 5},
+		Notifications: NotificationsConfig{Recipients: []string{}, MaxRetries: 5, Groups: []NotificationGroup{}, Events: []string{}, MergeWindowSeconds: 300, MaxPerMinute: 10},
+		Probes:        DefaultProbeConfig(),
+		Diagnostics:   DefaultDiagnostics(),
 	}
 }
 
@@ -107,7 +115,23 @@ func (c Config) Validate() error {
 	if _, err := routekit.New(routing); err != nil {
 		return err
 	}
-	q, h, r := c.Quality, c.Health, c.Recovery
+	if err := validatePolicy(EffectivePolicy{Quality: c.Quality, Health: c.Health, Recovery: c.Recovery}); err != nil {
+		return err
+	}
+	if err := c.validatePolicies(); err != nil {
+		return err
+	}
+	if err := c.Probes.Validate(); err != nil {
+		return err
+	}
+	if err := c.Diagnostics.Validate(); err != nil {
+		return err
+	}
+	return validateNotifications(c.Notifications)
+}
+
+func validatePolicy(p EffectivePolicy) error {
+	q, h, r := p.Quality, p.Health, p.Recovery
 	if h.MaxSamples < 0 || h.MaxSamples > 100000 || (h.MaxSamples > 0 && h.MaxSamples < h.MinSamples) {
 		return errors.New("max_samples must be at least min_samples and at most 100000")
 	}
@@ -137,20 +161,6 @@ func (c Config) Validate() error {
 	}
 	if _, err := time.LoadLocation(r.Timezone); err != nil {
 		return fmt.Errorf("invalid recovery timezone: %w", err)
-	}
-	if c.Notifications.MaxRetries < 1 || c.Notifications.MaxRetries > 20 || len(c.Notifications.Recipients) > 20 {
-		return errors.New("invalid notification retry or recipient count")
-	}
-	for _, address := range c.Notifications.Recipients {
-		if strings.ContainsAny(address, "\r\n;") {
-			return errors.New("invalid email address")
-		}
-		if _, err := mail.ParseAddress(address); err != nil {
-			return errors.New("invalid email address")
-		}
-	}
-	if c.Notifications.Enabled && len(c.Notifications.Recipients) == 0 {
-		return errors.New("notifications require recipients")
 	}
 	return nil
 }

@@ -41,8 +41,12 @@ import {
   type NativeChannel,
   type Preview,
 } from '../types'
+import { DiagnosticSettings } from './diagnostic-settings'
 import { LineEditor } from './line-editor'
+import { ModelDirectory } from './model-directory'
 import { BindingEditor, PolicyEditor } from './policy-editor'
+import { QuickOperations } from './quick-operations'
+import { ScopedPolicyEditor } from './scoped-policy-editor'
 
 export function ConfigEditor(props: {
   snapshot: ConfigRevision
@@ -191,13 +195,24 @@ export function ConfigEditor(props: {
           </div>
         )}
         <Tabs defaultValue='routes'>
-          <TabsList>
+          <TabsList className='h-auto max-w-full flex-wrap justify-start'>
+            <TabsTrigger value='quick'>{t('Quick operations')}</TabsTrigger>
+            <TabsTrigger value='directory'>{t('Model directory')}</TabsTrigger>
             <TabsTrigger value='routes'>{t('Lines and models')}</TabsTrigger>
             <TabsTrigger value='bindings'>{t('Bindings')}</TabsTrigger>
             <TabsTrigger value='policies'>
               {t('Health and recovery policies')}
             </TabsTrigger>
           </TabsList>
+          <TabsContent value='quick' className='pt-3'>
+            <QuickOperations
+              channels={props.channels}
+              revision={props.snapshot.revision}
+            />
+          </TabsContent>
+          <TabsContent value='directory' className='pt-3'>
+            <ModelDirectory channels={props.channels} />
+          </TabsContent>
           <TabsContent value='routes' className='pt-3' keepMounted>
             <LineEditor channels={props.channels} />
           </TabsContent>
@@ -206,6 +221,8 @@ export function ConfigEditor(props: {
           </TabsContent>
           <TabsContent value='policies' className='pt-3' keepMounted>
             <PolicyEditor />
+            <ScopedPolicyEditor />
+            <DiagnosticSettings />
           </TabsContent>
         </Tabs>
       </form>

@@ -45,6 +45,7 @@ type testResult struct {
 	context     *gin.Context
 	localErr    error
 	newAPIError *types.NewAPIError
+	probeUsage  *healthkit.Evidence
 }
 
 func normalizeChannelTestEndpoint(channel *model.Channel, endpointType string) string {
@@ -275,6 +276,12 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	}
 
 	request := buildTestRequest(testModel, endpointType, channel, isStream)
+	managedLimits, managedProbe := linemanager.ProbeLimitsFromContext(ctx)
+	if managedProbe {
+		if err := limitManagedProbeRequest(request, managedLimits); err != nil {
+			return testResult{context: c, localErr: err}
+		}
+	}
 
 	info, err := relaycommon.GenRelayInfo(c, relayFormat, request, nil)
 
@@ -461,7 +468,7 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	//	}
 	//}
 
-	if len(info.ParamOverride) > 0 {
+	if len(info.ParamOverride) > 0 && !managedProbe {
 		jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
 		if err != nil {
 			if fixedErr, ok := relaycommon.AsParamOverrideReturnError(err); ok {
@@ -480,7 +487,17 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	}
 
 	requestBody := bytes.NewBuffer(jsonData)
+	if managedProbe {
+		jsonData, err = limitManagedProbeBody(jsonData, managedLimits)
+		if err != nil {
+			return testResult{context: c, localErr: err}
+		}
+		requestBody = bytes.NewBuffer(jsonData)
+	}
 	c.Request.Body = io.NopCloser(bytes.NewBuffer(jsonData))
+	if managedProbe {
+		c.Set("managed_probe_upstream_started", true)
+	}
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
 		return testResult{
@@ -510,6 +527,11 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 				newAPIError: types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError),
 			}
 		}
+	}
+	var probeBody *managedProbeResponseBody
+	if managedProbe && httpResp != nil && httpResp.Body != nil {
+		probeBody = &managedProbeResponseBody{ReadCloser: httpResp.Body}
+		httpResp.Body = probeBody
 	}
 	usageA, respErr := adaptor.DoResponse(c, httpResp, info)
 	if respErr != nil {
@@ -564,13 +586,18 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		Other:            other,
 	})
 	common.SysLog(common.LogText("testing channel #%d, response: \n%s", channel.Id, string(respBody)))
-	return testResult{
+	resultEvidence := testResult{
 		context:     c,
 		localErr:    nil,
 		newAPIError: nil,
 		body:        respBody,
 		usage:       usage,
 	}
+	if probeBody != nil {
+		evidence := probeBody.evidence()
+		resultEvidence.probeUsage = &evidence
+	}
+	return resultEvidence
 }
 
 // ProbeManagedChannel reuses native protocol adapters and native test logging.
@@ -586,9 +613,28 @@ func ProbeManagedChannel(ctx context.Context, channelID int, modelName string) h
 	}
 	result := testChannel(ctx, channel, userID, modelName, "", false)
 	if result.localErr != nil || result.newAPIError != nil {
-		return healthkit.Evidence{Error: "native channel probe failed", Attribution: "upstream", Cancelled: ctx.Err() != nil}
+		attribution := "caller"
+		if result.context != nil && result.context.GetBool("managed_probe_upstream_started") {
+			attribution = "upstream"
+		}
+		message := "native channel probe failed"
+		if result.localErr != nil {
+			message = result.localErr.Error()
+		} else if result.newAPIError != nil {
+			message = result.newAPIError.Error()
+		}
+		return healthkit.Evidence{Error: linemanager.SanitizeDiagnosticMessage(message), Attribution: attribution, Cancelled: ctx.Err() != nil}
 	}
-	return linemanager.EvidenceFromBody(result.body, result.usage)
+	evidence := linemanager.EvidenceFromBody(result.body, result.usage)
+	// Adapter output may contain synthesized fallback usage. Only bytes read
+	// from the original upstream response can release a probe reservation.
+	evidence.InputTokens, evidence.OutputTokens, evidence.UsageSource = nil, nil, "unknown"
+	if result.probeUsage != nil {
+		evidence.InputTokens = result.probeUsage.InputTokens
+		evidence.OutputTokens = result.probeUsage.OutputTokens
+		evidence.UsageSource = result.probeUsage.UsageSource
+	}
+	return evidence
 }
 
 func attachTestBillingRequestInput(info *relaycommon.RelayInfo, request dto.Request) error {

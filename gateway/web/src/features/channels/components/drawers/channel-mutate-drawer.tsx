@@ -175,6 +175,9 @@ import {
   channelFormSchema,
   channelsQueryKeys,
   getAdvancedCustomStats,
+  parseAdvancedCustomConfig,
+  validateAdvancedCustomConfig,
+  hasValidAdvancedCustomModelListRoute,
   transformChannelToFormDefaults,
   type ChannelFormValues,
   deduplicateKeys,
@@ -1344,9 +1347,25 @@ export function ChannelMutateDrawer({
     () => ({ kind: 'saved', channelId: channelId || 0 }),
     [channelId]
   )
+  const discoverySetupMessage = useMemo(() => {
+    if (!previewModels || currentType !== CHANNEL_TYPE_ADVANCED_CUSTOM) {
+      return ''
+    }
+    const config = parseAdvancedCustomConfig(currentAdvancedCustom)
+    if (!config) return t('Configure forwarding routes before fetching models.')
+    const error = validateAdvancedCustomConfig(config)
+    if (error) return t(error.message)
+    if (!hasValidAdvancedCustomModelListRoute(config)) {
+      return t(
+        'Configure the model list route before fetching models. You can also enter model names manually.'
+      )
+    }
+    return ''
+  }, [previewModels, currentType, currentAdvancedCustom, t])
   const discovery = useChannelModelDiscovery({
     enabled:
       open &&
+      !discoverySetupMessage &&
       canDiscoverModels &&
       modelFetchable &&
       (!isEditing || Boolean(channelData?.data)),
@@ -1361,6 +1380,10 @@ export function ChannelMutateDrawer({
   const fetchDiscoveredModels = discovery.fetch
   const handleFetchModels = useCallback(async () => {
     const type = form.getValues('type')
+    if (discoverySetupMessage) {
+      setConfigurationSection('connection')
+      return
+    }
     if (!modelFetchable) {
       toast.error(t('This channel type does not support fetching models'))
       return
@@ -1390,6 +1413,7 @@ export function ChannelMutateDrawer({
     form,
     t,
     fetchDiscoveredModels,
+    discoverySetupMessage,
   ])
 
   // Handle model operations
@@ -3484,6 +3508,24 @@ export function ChannelMutateDrawer({
 
             {modelFetchable && (
               <div aria-live='polite' className='mt-4 space-y-3'>
+                {discoverySetupMessage && (
+                  <EmptyState
+                    className='min-h-0 p-3'
+                    title={t('Model discovery needs configuration')}
+                    description={discoverySetupMessage}
+                    action={
+                      <Button
+                        type='button'
+                        variant='outline'
+                        size='sm'
+                        disabled={!canEditSensitive}
+                        onClick={() => setAdvancedCustomEditorOpen(true)}
+                      >
+                        {t('Configure model discovery')}
+                      </Button>
+                    }
+                  />
+                )}
                 {discovery.status === 'loading' && (
                   <LoadingState
                     className='min-h-0 py-4'

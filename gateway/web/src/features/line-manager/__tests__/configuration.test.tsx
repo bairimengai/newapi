@@ -221,6 +221,17 @@ describe('line configuration editing', () => {
     }
   })
 
+  it('preserves exact upstream model names and rejects surrounding whitespace', () => {
+    const config = configFixture()
+    config.routing.lines[0].pools[0].channels[0].models[0].name = 'Model-A'
+    expect(
+      configSchema.parse(config).routing.lines[0].pools[0].channels[0].models[0]
+        .name
+    ).toBe('Model-A')
+    config.routing.lines[0].pools[0].channels[0].models[0].name = ' Model-A '
+    expect(configSchema.safeParse(config).success).toBe(false)
+  })
+
   it('retains edited values when switching editor tabs and publishes only after preview with its loaded revision', async () => {
     const post = vi.spyOn(api, 'post').mockResolvedValue({
       data: { success: true, data: { impacts: ['daily / a'], warnings: [] } },

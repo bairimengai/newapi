@@ -68,7 +68,7 @@ export function HealthPanel(props: { minSamples?: number }) {
   })
   const states = (query.data ?? []).filter(
     (item) =>
-      `${item.channel_id} ${item.model} ${item.key}`
+      `${item.line_id ?? ''} ${item.alias ?? ''} ${item.channel_id} ${item.model} ${item.key}`
         .toLowerCase()
         .includes(search.toLowerCase()) &&
       (!status || item.status === status)
@@ -101,13 +101,13 @@ export function HealthPanel(props: { minSamples?: number }) {
       <FieldGroup className='grid items-end gap-3 sm:grid-cols-[1fr_1fr_auto]'>
         <Field>
           <FieldLabel htmlFor='health-search'>
-            {t('Channel or model')}
+            {t('Line, alias, channel or model')}
           </FieldLabel>
           <Input
             id='health-search'
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder={t('Search channel ID or model')}
+            placeholder={t('Search line, alias, channel ID or model')}
           />
         </Field>
         <Field>
@@ -151,8 +151,17 @@ export function HealthPanel(props: { minSamples?: number }) {
             cell: (row) => (
               <div>
                 <p className='font-medium'>
-                  #{row.channel_id} / {row.model || t('Whole channel')}
+                  {row.line_id ||
+                    `#${row.channel_id} / ${row.model || t('Whole channel')}`}
                 </p>
+                {row.line_id && (
+                  <p className='text-xs'>
+                    {t(row.scope ?? 'line')}
+                    {row.alias ? ` / ${row.alias}` : ''}
+                    {row.channel_id > 0 ? ` / #${row.channel_id}` : ''}
+                    {row.model ? ` / ${row.model}` : ''}
+                  </p>
+                )}
                 <p className='text-muted-foreground max-w-72 text-xs break-all'>
                   {row.key}
                 </p>
@@ -173,20 +182,32 @@ export function HealthPanel(props: { minSamples?: number }) {
           {
             id: 'rate',
             header: t('Success rate'),
-            cell: (row) => (
-              <div>
-                {row.samples
-                  ? `${formatNumber(row.success_rate * 100, locale)}%`
-                  : t('Insufficient samples')}
-                {row.samples < (props.minSamples ?? 20) && (
-                  <p className='text-muted-foreground mt-1 max-w-44 text-xs'>
-                    {t(
-                      'Below minimum sample count; ratio thresholds are not active yet.'
-                    )}
-                  </p>
-                )}
-              </div>
-            ),
+            cell: (row) => {
+              const minimum =
+                row.effective_min_samples ??
+                (row.scope ? undefined : (props.minSamples ?? 20))
+              return (
+                <div>
+                  {row.samples
+                    ? `${formatNumber(row.success_rate * 100, locale)}%`
+                    : t('Insufficient samples')}
+                  {minimum !== undefined && row.samples < minimum && (
+                    <p className='text-muted-foreground mt-1 max-w-44 text-xs'>
+                      {t(
+                        'Below minimum sample count; ratio thresholds are not active yet.'
+                      )}
+                    </p>
+                  )}
+                  {minimum === undefined && (
+                    <p className='text-muted-foreground mt-1 max-w-44 text-xs'>
+                      {t(
+                        'View the effective published policy for this scoped sample threshold.'
+                      )}
+                    </p>
+                  )}
+                </div>
+              )
+            },
           },
           {
             id: 'reason',

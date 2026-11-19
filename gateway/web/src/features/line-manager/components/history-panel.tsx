@@ -253,7 +253,10 @@ export function IncidentPanel() {
             cell: (row) => (
               <div className='max-w-xs space-y-1 text-xs break-words whitespace-pre-wrap'>
                 <p>
-                  {t(row.delivery)} · {t('Attempts')}: {row.tries}
+                  {row.delivery === 'queued'
+                    ? t('Notifications created')
+                    : t(row.delivery)}{' '}
+                  · {t('Attempts')}: {row.tries}
                 </p>
                 {row.next_attempt > 0 && (
                   <p>

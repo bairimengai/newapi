@@ -1,12 +1,15 @@
 package linemanager
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/schema"
 	"local/newapi/healthkit"
 	"local/newapi/routekit"
@@ -36,19 +39,23 @@ type Version struct {
 	Payload   LargeText `json:"-"`
 }
 type StateRecord struct {
-	Key         string    `gorm:"primaryKey;size:240" json:"key"`
-	ChannelID   int       `gorm:"index" json:"channel_id"`
-	Model       string    `gorm:"size:200" json:"model"`
-	Status      string    `gorm:"size:30" json:"status"`
-	Epoch       uint64    `json:"epoch"`
-	Samples     int       `json:"samples"`
-	Failures    int       `json:"failures"`
-	SuccessRate float64   `json:"success_rate"`
-	UpdatedAt   int64     `json:"updated_at"`
-	Reason      string    `gorm:"type:text" json:"reason"`
-	ForceUntil  int64     `json:"force_until"`
-	Payload     LargeText `json:"-"`
-	NextProbe   int64     `json:"next_probe"`
+	EffectiveMinSamples int       `gorm:"-" json:"effective_min_samples"`
+	Key                 string    `gorm:"primaryKey;size:240" json:"key"`
+	Scope               string    `gorm:"size:30" json:"scope"`
+	LineID              string    `gorm:"size:120" json:"line_id"`
+	Alias               string    `gorm:"size:200" json:"alias"`
+	ChannelID           int       `gorm:"index" json:"channel_id"`
+	Model               string    `gorm:"size:200" json:"model"`
+	Status              string    `gorm:"size:30" json:"status"`
+	Epoch               uint64    `json:"epoch"`
+	Samples             int       `json:"samples"`
+	Failures            int       `json:"failures"`
+	SuccessRate         float64   `json:"success_rate"`
+	UpdatedAt           int64     `json:"updated_at"`
+	Reason              string    `gorm:"type:text" json:"reason"`
+	ForceUntil          int64     `json:"force_until"`
+	Payload             LargeText `json:"-"`
+	NextProbe           int64     `json:"next_probe"`
 }
 type Trace struct {
 	ID              string    `gorm:"primaryKey;size:100" json:"id"`
@@ -58,6 +65,13 @@ type Trace struct {
 	Alias           string    `gorm:"index;size:200" json:"alias"`
 	LineID          string    `gorm:"index;size:120" json:"line_id"`
 	Revision        int64     `json:"revision"`
+	GroupName       string    `gorm:"size:200;index" json:"group_name"`
+	BindingSource   string    `gorm:"size:30" json:"binding_source"`
+	Status          string    `gorm:"size:24;index" json:"status"`
+	Quality         string    `gorm:"size:24" json:"quality"`
+	ActualLineID    string    `gorm:"size:120;index" json:"actual_line_id"`
+	AttemptsIndexed bool      `json:"-"`
+	DetailsExpired  bool      `json:"details_expired"`
 	Success         bool      `gorm:"index" json:"success"`
 	AttemptsCount   int       `json:"attempts_count"`
 	FailuresCount   int       `json:"failures_count"`
@@ -73,25 +87,42 @@ type Trace struct {
 	Attempts        []Attempt `gorm:"-" json:"attempts,omitempty"`
 }
 type Attempt struct {
-	StartedMS       int64  `json:"started_ms"`
-	Number          int    `json:"number"`
-	ChannelID       int    `json:"channel_id"`
-	Model           string `json:"model"`
-	LineID          string `json:"line_id"`
-	Success         bool   `json:"success"`
-	Status          int    `json:"status"`
-	Error           string `json:"error"`
-	ErrorCode       string `json:"error_code"`
-	ElapsedMS       int64  `json:"elapsed_ms"`
-	FirstPacketMS   *int64 `json:"first_packet_ms"`
-	FirstTextMS     *int64 `json:"first_text_ms"`
-	InputTokens     int64  `json:"input_tokens"`
-	OutputTokens    int64  `json:"output_tokens"`
-	UsageSource     string `json:"usage_source"`
-	ResponseWritten bool   `json:"response_written"`
-	Quality         string `json:"quality"`
-	QualityReason   string `json:"quality_reason"`
+	StartedMS         int64               `json:"started_ms"`
+	Number            int                 `json:"number"`
+	ChannelID         int                 `json:"channel_id"`
+	Model             string              `gorm:"size:200;index" json:"model"`
+	LineID            string              `gorm:"size:120;index" json:"line_id"`
+	Alias             string              `gorm:"size:200" json:"alias"`
+	ChannelName       string              `gorm:"type:text" json:"channel_name"`
+	ReturnedModel     string              `gorm:"size:200;index" json:"returned_model"`
+	UpstreamRequestID string              `gorm:"size:200;index" json:"upstream_request_id"`
+	UpstreamStatus    int                 `json:"upstream_status"`
+	SelectionReason   string              `gorm:"size:80" json:"selection_reason"`
+	Success           bool                `json:"success"`
+	Status            int                 `json:"status"`
+	Error             string              `gorm:"type:text" json:"error"`
+	ErrorCode         string              `gorm:"size:120;index" json:"error_code"`
+	ElapsedMS         int64               `json:"elapsed_ms"`
+	FirstPacketMS     *int64              `json:"first_packet_ms"`
+	FirstTextMS       *int64              `json:"first_text_ms"`
+	InputTokens       int64               `json:"input_tokens"`
+	OutputTokens      int64               `json:"output_tokens"`
+	UsageSource       string              `json:"usage_source"`
+	ResponseWritten   bool                `json:"response_written"`
+	Quality           string              `json:"quality"`
+	QualityReason     string              `json:"quality_reason"`
+	Evidence          *healthkit.Evidence `gorm:"-" json:"-"`
 }
+
+type AttemptRecord struct {
+	ID        string `gorm:"primaryKey;size:150" json:"id"`
+	TraceID   string `gorm:"size:100;index" json:"trace_id"`
+	CreatedAt int64  `gorm:"index" json:"created_at"`
+	Attempt   `gorm:"embedded"`
+}
+
+func (AttemptRecord) TableName() string { return "line_manager_attempts" }
+
 type Incident struct {
 	ID          uint64    `gorm:"primaryKey" json:"id"`
 	CreatedAt   int64     `gorm:"index" json:"created_at"`
@@ -113,33 +144,44 @@ func (Trace) TableName() string       { return "line_manager_traces" }
 func (Incident) TableName() string    { return "line_manager_incidents" }
 
 type Manager struct {
-	mu            sync.RWMutex
-	db            *gorm.DB
-	snapshot      Snapshot
-	router        *routekit.Router
-	states        map[string]StateRecord
-	engine        *healthkit.Engine
-	workerRunning bool
-	stop          chan struct{}
+	maintenanceMu  sync.Mutex
+	mu             sync.RWMutex
+	db             *gorm.DB
+	snapshot       Snapshot
+	router         *routekit.Router
+	states         map[string]StateRecord
+	engine         *healthkit.Engine
+	healthEntities map[string]HealthEntity
+	workerRunning  bool
+	stop           chan struct{}
 }
 
 var Default *Manager
 var ErrConflict = errors.New("configuration changed; reload before publishing")
 
 func Migrate(db *gorm.DB) error {
-	if err := db.AutoMigrate(&ConfigHead{}, &Version{}, &StateRecord{}, &Trace{}, &Incident{}); err != nil {
+	models := []any{&ConfigHead{}, &Version{}, &StateRecord{}, &Trace{}, &Incident{}, &AttemptRecord{}, &MaintenanceRun{}}
+	models = append(models, presetModels()...)
+	models = append(models, healthModels()...)
+	models = append(models, notificationModels()...)
+	models = append(models, exportModels()...)
+	if err := db.AutoMigrate(models...); err != nil {
 		return err
 	}
 	// Model names are exact identifiers. MySQL's usual case-insensitive default
 	// would merge model:1:abc with model:1:ABC and corrupt persisted health state.
 	// PostgreSQL and SQLite already compare these text primary keys exactly.
 	if db.Dialector.Name() == "mysql" {
-		var collation string
-		if err := db.Raw("SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?", (StateRecord{}).TableName()).Scan(&collation).Error; err != nil {
-			return err
-		}
-		if collation != "utf8mb4_bin" {
-			return db.Exec("ALTER TABLE line_manager_states CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin").Error
+		for _, table := range []string{"line_manager_states", "line_manager_traces", "line_manager_attempts"} {
+			var collation string
+			if err := db.Raw("SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?", table).Scan(&collation).Error; err != nil {
+				return err
+			}
+			if collation != "utf8mb4_bin" {
+				if err := db.Exec("ALTER TABLE " + table + " CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin").Error; err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -171,6 +213,9 @@ func Open(db *gorm.DB) (*Manager, error) {
 		return nil, err
 	}
 	m := &Manager{db: db, snapshot: Snapshot{Revision: head.Revision, Config: cfg}, router: r, states: map[string]StateRecord{}, stop: make(chan struct{})}
+	if err = m.InitTraceSpool(); err != nil {
+		return nil, err
+	}
 	var states []StateRecord
 	if err = db.Find(&states).Error; err != nil {
 		return nil, err
@@ -179,6 +224,14 @@ func Open(db *gorm.DB) (*Manager, error) {
 		m.states[state.Key] = state
 	}
 	if err = m.initHealth(); err != nil {
+		return nil, err
+	}
+	if err = m.RecoverExports(); err != nil {
+		return nil, err
+	}
+	// Single-instance startup cannot infer outcomes for interrupted requests.
+	// Register uncertainty without replaying inference, billing or health samples.
+	if err = m.db.Model(&Trace{}).Where("status = ?", "running").Updates(map[string]any{"status": "unknown", "error": "process ended before a final diagnostic record"}).Error; err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -226,10 +279,67 @@ func (m *Manager) Publish(expected int64, cfg Config, actor int, note string) (S
 }
 
 func (m *Manager) SaveTrace(trace Trace) error {
+	return m.saveTrace(trace, false)
+}
+func (m *Manager) RestoreFinalTrace(trace Trace) error {
+	return m.saveTrace(trace, true)
+}
+func (m *Manager) saveTrace(trace Trace, recovered bool) error {
 	payload, err := common.Marshal(trace.Attempts)
 	if err != nil {
 		return err
 	}
 	trace.Payload = LargeText(payload)
-	return m.db.Create(&trace).Error
+	trace.AttemptsIndexed = true
+	if trace.Status == "" {
+		trace.Status = "failed"
+		if trace.Success {
+			trace.Status = "success"
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var existing Trace
+		err := tx.Where("id = ?", trace.ID).First(&existing).Error
+		if err == nil {
+			canRecover := recovered && existing.Status == "unknown" && existing.Error == "process ended before a final diagnostic record" && existing.UserID == trace.UserID && existing.TokenID == trace.TokenID && existing.Revision == trace.Revision && existing.Alias == trace.Alias && existing.LineID == trace.LineID
+			if existing.Status != "running" && !canRecover {
+				left, right := existing, trace
+				left.Attempts = nil
+				right.Attempts = nil
+				leftJSON, _ := common.Marshal(left)
+				rightJSON, _ := common.Marshal(right)
+				if string(leftJSON) != string(rightJSON) || existing.Payload != trace.Payload {
+					return errors.New("conflicting final trace already exists")
+				}
+				return nil
+			}
+			result := tx.Model(&Trace{}).Where("id = ? AND status = ?", trace.ID, existing.Status).Select("*").Updates(&trace)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return errors.New("trace finalization changed concurrently")
+			}
+		} else if errors.Is(err, gorm.ErrRecordNotFound) {
+			if err := tx.Create(&trace).Error; err != nil {
+				return err
+			}
+		} else {
+			return err
+		}
+		return saveAttempts(tx, trace)
+	})
+}
+
+func saveAttempts(tx *gorm.DB, trace Trace) error {
+	for i, attempt := range trace.Attempts {
+		attempt.Number = i + 1
+		row := AttemptRecord{ID: fmt.Sprintf("%s:%d", trace.ID, attempt.Number), TraceID: trace.ID, CreatedAt: trace.CreatedAt, Attempt: attempt}
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -56,6 +56,7 @@ MySQL、PostgreSQL 的测试数据库与用户名均为 `newapi_test`。密码�
 .\scripts\test-databases.ps1 `
   -EnvironmentFile C:\private\newapi-test.env `
   -UpstreamDirectory C:\sources\new-api-v1.0.0-rc.51 `
+  -PreviousExtensionDirectory C:\sources\newapi-lines-1 `
   -ModuleCache C:\cache\go\pkg\mod `
   -Network newapi-fixtures_default
 ```
@@ -83,3 +84,29 @@ MySQL、PostgreSQL 的测试数据库与用户名均为 `newapi_test`。密码�
 - 本地依赖镜像实测版本：MySQL `8.4.11`、PostgreSQL `17.12`、Redis `7.4.11`、Mailpit `1.34.0`。
 
 需要修改依赖下载代理时，仅在本次构建进程中配置，保留 `go.sum`、Go 校验数据库与 Bun 锁文件校验，不提交本机代理凭据。
+
+## lines.2 诊断持久化和回滚
+
+Compose 将补偿目录设为 `/data/diagnostic-spool`，随 `gateway_data` 卷持久化。默认容量 256 MiB、单记录预留 1 MiB；最多约 256 个同时在飞的增强请求，还需扣除待写文件。容量不足拒绝新增强请求，不能据此宣称已达到某个生产吞吐量。可通过 `LINE_DIAGNOSTIC_SPOOL_MAX_BYTES` 和 `LINE_DIAGNOSTIC_SPOOL_MAX_RECORD_BYTES` 调整，变更后重新创建网关。未配置目录时状态页明确显示补偿未启用。
+
+迁移新增表和字段，并把 MySQL 的增强状态、请求、尝试表转为精确区分大小写的 `utf8mb4_bin`；大库应安排迁移窗口。只切换旧镜像不是完整数据回滚：启用局部规则后旧程序可能无法解释新状态键，需使用升级前的数据库与配置备份配合旧镜像恢复。
+
+保留策略默认关闭，建议详情 30 天、摘要 90 天；在管理界面预览删除数量后发布启用。原生消费账务不参与删除。异步导出排队或生成期间会暂停清理，失败任务显示原因；完成文件 24 小时后到期。
+
+上一扩展版迁移测试可以准备独立工作树：
+
+```powershell
+git worktree add --detach C:\sources\newapi-lines-1 4751e7ae2f5579ca076e5d1532a05ded5b938608
+```
+
+矩阵默认包含 SQLite/MySQL/PostgreSQL × 新建/官方升级/上一扩展版升级 9 个场景。`-Engines mysql` 可针对 MySQL 重跑，不能将单数据库通过写成全部通过。每次生成的隔离测试库会保留；大量保留的测试 schema 会增加测试 MySQL 内存开销，需监控资源，避免同时运行多套矩阵。本轮本机测试 MySQL 内存上限由 1 GiB 调为 2 GiB，随后串行完成验证；这不是对雨云服务器容量的结论。
+
+只读本机升级核对：
+
+```powershell
+.\scripts\verify-local-readonly.ps1 -LoginFile C:\private\admin-login.json -ArtifactDirectory C:\private\newapi-upgrade-check -Mode Baseline
+# 完成备份及镜像替换后
+.\scripts\verify-local-readonly.ps1 -LoginFile C:\private\admin-login.json -ArtifactDirectory C:\private\newapi-upgrade-check -Mode Compare
+```
+
+该脚本固定访问本机 3001，除管理员登录外仅执行 GET；不修改配置、创建渠道、测试模型或发送邮件。它核对路由、原有策略、渠道摘要、账户余额/用量摘要和版本号，并检查新增管理接口。输出不含密钥、密码和会话。

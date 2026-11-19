@@ -1608,7 +1608,7 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 	if req.AdvancedCustom != nil {
 		rawConfig := strings.TrimSpace(*req.AdvancedCustom)
 		if rawConfig == "" {
-			return nil, fmt.Errorf("advanced_custom is required")
+			return nil, fmt.Errorf("Configure forwarding routes before fetching models.")
 		}
 		var config dto.AdvancedCustomConfig
 		if err := common.UnmarshalJsonStr(rawConfig, &config); err != nil {
@@ -1616,7 +1616,7 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 		}
 		settings.AdvancedCustom = &config
 	} else if req.ChannelID <= 0 {
-		return nil, fmt.Errorf("advanced_custom is required")
+		return nil, fmt.Errorf("Configure forwarding routes before fetching models.")
 	}
 	channel.SetOtherSettings(settings)
 

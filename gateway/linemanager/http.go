@@ -12,7 +12,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 )
 
 // Register is mounted only behind the gateway's AdminAuth and native cookie
@@ -25,6 +24,12 @@ func Register(group *gin.RouterGroup) {
 		}
 		c.Next()
 	})
+	RegisterPresets(group)
+	RegisterHealthPolicies(group)
+	RegisterNotifications(group)
+	RegisterDiagnostics(group)
+	RegisterAnalytics(group)
+	RegisterExports(group)
 	group.GET("/config", func(c *gin.Context) { ok(c, Default.Snapshot()) })
 	group.GET("/status", func(c *gin.Context) {
 		Default.mu.RLock()
@@ -145,9 +150,23 @@ func Register(group *gin.RouterGroup) {
 			fail(c, err)
 			return
 		}
-		ok(c, gin.H{"items": traces, "total": total})
+		coverage, err := traceFilterCoverage(c, Default.db)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		ok(c, gin.H{"items": traces, "total": total, "coverage": coverage})
 	})
 	group.GET("/traces/export", func(c *gin.Context) {
+		coverage, err := traceFilterCoverage(c, Default.db)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		if coverage.AttemptFilterIncomplete {
+			fail(c, errors.New("matching time range contains expired attempt details; narrow the range or remove attempt filters"))
+			return
+		}
 		query, err := traceQuery(c, Default.db)
 		if err != nil {
 			fail(c, err)
@@ -176,16 +195,21 @@ func Register(group *gin.RouterGroup) {
 		writer.Flush()
 	})
 	group.GET("/traces/:id", func(c *gin.Context) {
+		trace, err := Default.TraceDetail(c.Param("id"))
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		ok(c, trace)
+	})
+	group.GET("/traces/:id/billing", func(c *gin.Context) {
 		var trace Trace
 		if err := Default.db.First(&trace, "id = ?", c.Param("id")).Error; err != nil {
 			fail(c, err)
 			return
 		}
-		if err := common.UnmarshalJsonStr(string(trace.Payload), &trace.Attempts); err != nil {
-			fail(c, err)
-			return
-		}
-		ok(c, trace)
+		status, bills := nativeBills(trace)
+		ok(c, gin.H{"status": status, "items": bills})
 	})
 	group.GET("/incidents", func(c *gin.Context) {
 		page, size := pagination(c)
@@ -202,46 +226,6 @@ func Register(group *gin.RouterGroup) {
 		}
 		ok(c, gin.H{"items": incidents, "total": total})
 	})
-}
-func traceQuery(c *gin.Context, db *gorm.DB) (*gorm.DB, error) {
-	query := db.Model(&Trace{})
-	for _, field := range []string{"alias", "line_id"} {
-		if value := c.Query(field); value != "" {
-			query = query.Where(field+" = ?", value)
-		}
-	}
-	if value := c.Query("request_id"); value != "" {
-		query = query.Where("id = ?", value)
-	}
-	if value := c.Query("success"); value == "true" || value == "false" {
-		query = query.Where("success = ?", value == "true")
-	}
-	for _, field := range []string{"user_id", "token_id", "channel_id", "start_time", "end_time"} {
-		value := c.Query(field)
-		if value == "" {
-			continue
-		}
-		number, err := strconv.ParseInt(value, 10, 64)
-		if err != nil || number < 0 {
-			return nil, errors.New("invalid numeric trace filter")
-		}
-		switch field {
-		case "channel_id":
-			query = query.Where("payload LIKE ?", fmt.Sprintf("%%\"channel_id\":%d,%%", number))
-		case "start_time":
-			query = query.Where("created_at >= ?", number)
-		case "end_time":
-			query = query.Where("created_at <= ?", number)
-		default:
-			query = query.Where(field+" = ?", number)
-		}
-	}
-	if value := c.Query("error_code"); value != "" {
-		encoded, _ := common.Marshal(value)
-		literal := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(string(encoded))
-		query = query.Where("payload LIKE ? ESCAPE '!'", "%\"error_code\":"+literal+"%")
-	}
-	return query, nil
 }
 func csvCell(value string) string {
 	trimmed := strings.TrimLeft(value, " \t\r\n")
@@ -266,6 +250,21 @@ func pagination(c *gin.Context) (int, int) {
 
 func (m *Manager) Preview(cfg Config) ([]string, []string) {
 	impacts, warnings := []string{}, []string{}
+	if cfg.Diagnostics.Enabled {
+		p, err := m.RetentionPreview(cfg.Diagnostics, time.Now())
+		if err != nil {
+			warnings = append(warnings, "Diagnostic retention count unavailable; do not enable expiry until this is resolved")
+		} else {
+			impacts = append(impacts, fmt.Sprintf("Diagnostic expiry: %d attempt details and %d request summaries qualify; native bills are preserved", p.Details, p.Summaries))
+		}
+	}
+	m.mu.RLock()
+	for key, e := range m.healthEntities {
+		if m.snapshot.Config.entityPolicyVersion(e) != cfg.entityPolicyVersion(e) {
+			impacts = append(impacts, "New health sample window (existing penalties preserved): "+key)
+		}
+	}
+	m.mu.RUnlock()
 	for _, line := range cfg.Routing.Lines {
 		impacts = append(impacts, fmt.Sprintf("Line %s: %d model pools; new requests use the published version", line.ID, len(line.Pools)))
 		for _, pool := range line.Pools {

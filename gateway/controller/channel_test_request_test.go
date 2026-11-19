@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/linemanager"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/ali"
 	"github.com/QuantumNous/new-api/relay/channel/cloudflare"
@@ -24,6 +25,84 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestManagedProbeLimitsSurviveProtocolConversion(t *testing.T) {
+	limits := linemanager.ProbeLimits{MaxOutputTokens: 64, InputTokenReserve: 4096}
+	for _, tc := range []struct{ name, body, key string }{
+		{"chat", `{"model":"gpt-4o","messages":[{"role":"user","content":"overridden prompt"}],"max_tokens":100000,"n":4,"tools":[{}]}`, "max_tokens"},
+		{"reasoning", `{"model":"o3","messages":[],"max_completion_tokens":100000,"max_tokens":100000}`, "max_completion_tokens"},
+		{"claude", `{"model":"claude-sonnet","messages":[],"max_tokens":100000,"thinking":{"budget_tokens":9999}}`, "max_tokens"},
+		{"responses", `{"model":"gpt-4o","input":"custom","max_output_tokens":99999,"previous_response_id":"prior"}`, "max_output_tokens"},
+		{"gemini", `{"contents":[],"generationConfig":{"maxOutputTokens":99999,"candidateCount":4}}`, "generationConfig"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := limitManagedProbeBody([]byte(tc.body), limits)
+			require.NoError(t, err)
+			var got map[string]any
+			require.NoError(t, common.Unmarshal(body, &got))
+			if tc.key == "generationConfig" {
+				generation := got[tc.key].(map[string]any)
+				assert.Equal(t, float64(64), generation["maxOutputTokens"])
+				assert.Equal(t, float64(1), generation["candidateCount"])
+			} else {
+				assert.Equal(t, float64(64), got[tc.key])
+			}
+			assert.NotContains(t, got, "tools")
+			assert.NotContains(t, got, "thinking")
+			assert.NotContains(t, got, "previous_response_id")
+			assert.Contains(t, string(body), "hi")
+			assert.NotContains(t, string(body), "overridden prompt")
+		})
+	}
+	require.Error(t, limitManagedProbeRequest(&dto.ImageRequest{}, limits))
+	_, err := limitManagedProbeBody([]byte(`{"model":"unknown","query":"hello"}`), limits)
+	require.Error(t, err)
+	limits.InputTokenReserve = 1
+	_, err = limitManagedProbeBody([]byte(`{"model":"m","messages":[]}`), limits)
+	require.Error(t, err)
+}
+
+func TestManagedProbeUsesOriginalUsageBeforeAdapterFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, usage string
+		known       bool
+	}{
+		{"missing upstream usage", "", false},
+		{"reported upstream usage", `,"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"id":"fixture","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]` + tc.usage + `}`
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			capture := &managedProbeResponseBody{ReadCloser: io.NopCloser(strings.NewReader(body))}
+			response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: capture}
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: "gpt-4o"}}
+			info.SetEstimatePromptTokens(5)
+			usage, apiErr := (&openai.Adaptor{}).DoResponse(c, response, info)
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Contains(t, recorder.Body.String(), `"usage"`, "real native adapter synthesizes fallback usage")
+			evidence := capture.evidence()
+			if tc.known {
+				assert.Equal(t, "upstream", evidence.UsageSource)
+				require.NotNil(t, evidence.InputTokens)
+				require.NotNil(t, evidence.OutputTokens)
+				assert.EqualValues(t, 7, *evidence.InputTokens)
+				assert.EqualValues(t, 3, *evidence.OutputTokens)
+			} else {
+				assert.Equal(t, "unknown", evidence.UsageSource)
+				assert.Nil(t, evidence.InputTokens)
+				assert.Nil(t, evidence.OutputTokens)
+			}
+		})
+	}
+	oversized := &managedProbeResponseBody{ReadCloser: io.NopCloser(strings.NewReader(strings.Repeat("x", (1<<20)+1)))}
+	data, err := io.ReadAll(oversized)
+	require.ErrorContains(t, err, "exceeds 1 MiB")
+	assert.Len(t, data, 1<<20)
+	assert.Equal(t, "unknown", oversized.evidence().UsageSource)
+}
 
 func convertChatCompatibilityRequest(t *testing.T, request *dto.GeneralOpenAIRequest, channelType int, mapping map[string]string) []byte {
 	t.Helper()

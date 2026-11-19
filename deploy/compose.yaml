@@ -23,6 +23,9 @@ services:
       ERROR_LOG_ENABLED: "true"
       BATCH_UPDATE_ENABLED: "true"
       NODE_NAME: new-api-lines-1
+      LINE_DIAGNOSTIC_SPOOL_DIR: /data/diagnostic-spool
+      LINE_DIAGNOSTIC_SPOOL_MAX_BYTES: ${LINE_DIAGNOSTIC_SPOOL_MAX_BYTES:-268435456}
+      LINE_DIAGNOSTIC_SPOOL_MAX_RECORD_BYTES: ${LINE_DIAGNOSTIC_SPOOL_MAX_RECORD_BYTES:-1048576}
     volumes:
       - gateway_data:/data
       - gateway_logs:/app/logs

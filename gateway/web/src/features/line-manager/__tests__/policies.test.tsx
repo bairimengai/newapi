@@ -1,0 +1,297 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { api } from '@/lib/api'
+
+import { ConfigEditor } from '../components/config-editor'
+import { HealthPanel } from '../components/health-panel'
+import { configFixture, nativeChannels } from './fixtures'
+
+function upgradedZeroConfig() {
+  const config = configFixture()
+  config.probes = {
+    timezone: '',
+    daily_calls: 0,
+    daily_tokens: 0,
+    daily_cost_micros: 0,
+    target_daily_calls: 0,
+    target_daily_tokens: 0,
+    target_daily_cost_micros: 0,
+    max_output_tokens: 0,
+    input_token_reserve: 0,
+  }
+  config.diagnostics = {
+    enabled: false,
+    detail_days: 0,
+    summary_days: 0,
+    batch_size: 0,
+  }
+  return config
+}
+
+const clients: QueryClient[] = []
+function client() {
+  const value = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  clients.push(value)
+  return value
+}
+afterEach(() => {
+  for (const value of clients) value.clear()
+  clients.length = 0
+})
+
+describe('scoped health policy administration', () => {
+  it('publishes an upgraded zero-valued configuration without rewriting routing or unlimited probe budgets', async () => {
+    const config = upgradedZeroConfig()
+    const saved = vi.fn()
+    vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: { impacts: [], warnings: [] } },
+    })
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({
+        data: { success: true, data: { revision: 4, config } },
+      })
+    render(
+      <QueryClientProvider client={client()}>
+        <ConfigEditor
+          snapshot={{ revision: 3, config }}
+          channels={nativeChannels}
+          onSaved={saved}
+        />
+      </QueryClientProvider>
+    )
+    const user = userEvent.setup()
+    await user.click(
+      screen.getByRole('tab', { name: 'Health and recovery policies' })
+    )
+    for (const label of [
+      'Probe output token cap',
+      'Probe input token reserve',
+      'Detail retention (days)',
+      'Summary retention (days)',
+      'Cleanup batch size',
+    ]) {
+      expect(screen.getByRole('spinbutton', { name: label })).toHaveValue(0)
+      expect(screen.getByRole('spinbutton', { name: label })).toBeValid()
+    }
+    await user.click(
+      screen.getByRole('button', { name: 'Preview and publish' })
+    )
+    await screen.findByRole('dialog', { name: 'Review configuration impact' })
+    await user.type(
+      screen.getByLabelText('Change reason'),
+      'Review upgraded configuration'
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Publish configuration' })
+    )
+    await waitFor(() => expect(saved).toHaveBeenCalledOnce())
+    expect(put).toHaveBeenCalledWith(
+      '/api/line-manager/config',
+      expect.objectContaining({
+        expected_revision: 3,
+        config: expect.objectContaining({
+          routing: config.routing,
+          probes: config.probes,
+          diagnostics: config.diagnostics,
+        }),
+      })
+    )
+  })
+
+  it('materializes safe zero defaults only after clicking initialize and preserves disabled expiry and unlimited budgets', async () => {
+    const config = upgradedZeroConfig()
+    const post = vi
+      .spyOn(api, 'post')
+      .mockResolvedValue({
+        data: { success: true, data: { impacts: [], warnings: [] } },
+      })
+    render(
+      <QueryClientProvider client={client()}>
+        <ConfigEditor
+          snapshot={{ revision: 3, config }}
+          channels={nativeChannels}
+          onSaved={vi.fn()}
+        />
+      </QueryClientProvider>
+    )
+    const user = userEvent.setup()
+    await user.click(
+      screen.getByRole('tab', { name: 'Health and recovery policies' })
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Initialize missing defaults' })
+    )
+    expect(screen.getByLabelText('Budget timezone')).toHaveValue(
+      'Asia/Shanghai'
+    )
+    expect(
+      screen.getByRole('spinbutton', { name: 'Probe output token cap' })
+    ).toHaveValue(64)
+    expect(
+      screen.getByRole('spinbutton', { name: 'Probe input token reserve' })
+    ).toHaveValue(4096)
+    expect(
+      screen.getByRole('spinbutton', { name: 'Detail retention (days)' })
+    ).toHaveValue(30)
+    expect(
+      screen.getByRole('spinbutton', { name: 'Summary retention (days)' })
+    ).toHaveValue(90)
+    expect(
+      screen.getByRole('spinbutton', { name: 'Cleanup batch size' })
+    ).toHaveValue(500)
+    expect(
+      screen.getByRole('spinbutton', { name: 'Daily probe calls' })
+    ).toHaveValue(0)
+    expect(
+      screen.getByRole('spinbutton', { name: 'Daily calls per target' })
+    ).toHaveValue(0)
+    expect(
+      screen.getByRole('checkbox', { name: 'Enable diagnostic expiry' })
+    ).not.toBeChecked()
+    expect(post).not.toHaveBeenCalled()
+    await user.click(
+      screen.getByRole('button', { name: 'Preview and publish' })
+    )
+    await screen.findByRole('dialog', { name: 'Review configuration impact' })
+    expect(post).toHaveBeenCalledWith(
+      '/api/line-manager/preview',
+      expect.objectContaining({
+        config: expect.objectContaining({
+          routing: config.routing,
+          probes: {
+            ...config.probes,
+            timezone: 'Asia/Shanghai',
+            max_output_tokens: 64,
+            input_token_reserve: 4096,
+          },
+          diagnostics: {
+            enabled: false,
+            detail_days: 30,
+            summary_days: 90,
+            batch_size: 500,
+          },
+        }),
+      })
+    )
+  })
+
+  it('shows a line scope and uses its effective sample threshold instead of the global threshold', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: {
+        success: true,
+        data: [
+          {
+            key: 'route_line:opaque-key',
+            scope: 'route_line',
+            line_id: 'long-writing',
+            alias: '',
+            channel_id: 0,
+            model: '',
+            effective_min_samples: 3,
+            status: 'healthy',
+            samples: 5,
+            failures: 1,
+            success_rate: 0.8,
+            epoch: 1,
+            updated_at: 1700000000,
+            reason: '',
+            force_until: 0,
+            next_probe: 0,
+          },
+        ],
+      },
+    })
+    render(
+      <QueryClientProvider client={client()}>
+        <HealthPanel minSamples={20} />
+      </QueryClientProvider>
+    )
+    expect(await screen.findByText('long-writing')).toBeVisible()
+    expect(
+      screen.queryByText(
+        'Below minimum sample count; ratio thresholds are not active yet.'
+      )
+    ).not.toBeInTheDocument()
+    expect(screen.queryByText('#0 / Whole channel')).not.toBeInTheDocument()
+  })
+
+  it('creates a valid shared policy from a legacy configuration and previews rule windows without publishing', async () => {
+    const post = vi.spyOn(api, 'post').mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          new_window_keys: ['route_line:sample'],
+          penalties_preserved: true,
+        },
+      },
+    })
+    const put = vi.spyOn(api, 'put')
+    render(
+      <QueryClientProvider client={client()}>
+        <ConfigEditor
+          snapshot={{ revision: 3, config: configFixture() }}
+          channels={nativeChannels}
+          onSaved={vi.fn()}
+        />
+      </QueryClientProvider>
+    )
+    const user = userEvent.setup()
+    await user.click(
+      screen.getByRole('tab', { name: 'Health and recovery policies' })
+    )
+    const policies = screen.getByRole('region', {
+      name: 'Scoped health policies',
+    })
+    await user.click(within(policies).getByText('Shared channel policy'))
+    await user.click(
+      within(policies).getByRole('button', { name: 'Copy global policy' })
+    )
+    expect(
+      within(policies).getByRole('checkbox', { name: 'Enable scoped policies' })
+    ).toBeChecked()
+    await user.click(
+      within(policies).getByRole('button', { name: 'Preview policy windows' })
+    )
+    await waitFor(() =>
+      expect(within(policies).getByText('route_line:sample')).toBeVisible()
+    )
+    expect(post).toHaveBeenCalledWith(
+      '/api/line-manager/policies/preview',
+      expect.objectContaining({
+        config: expect.objectContaining({
+          policies: expect.objectContaining({
+            enabled: true,
+            shared: expect.objectContaining({
+              health: expect.objectContaining({ min_samples: 20 }),
+            }),
+          }),
+        }),
+      })
+    )
+    expect(put).not.toHaveBeenCalled()
+  })
+})
