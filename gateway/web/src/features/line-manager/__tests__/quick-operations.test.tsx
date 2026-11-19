@@ -46,7 +46,7 @@ import { configSchema } from '../types'
 import { configFixture, nativeChannels } from './fixtures'
 
 const clients: QueryClient[] = []
-async function renderEditor(config = configFixture()) {
+async function renderEditor(config = configFixture(), quickReplace = false) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
@@ -56,7 +56,15 @@ async function renderEditor(config = configFixture()) {
       component: () => (
         <ConfigEditor
           snapshot={{ revision: 7, config }}
-          channels={nativeChannels}
+          quickReplace={quickReplace}
+          channels={
+            quickReplace
+              ? [
+                  ...nativeChannels,
+                  { ...nativeChannels[0], id: 2, name: 'Backup' },
+                ]
+              : nativeChannels
+          }
           onSaved={vi.fn()}
         />
       ),
@@ -77,6 +85,42 @@ afterEach(() => {
 })
 
 describe('routing quick operations', () => {
+  it('replaces only the selected pool slot before impact preview', async () => {
+    const config = configFixture()
+    const original = config.routing.lines[0].pools[0]
+    config.routing.lines[0].pools.push({
+      ...structuredClone(original),
+      alias: 'b',
+    })
+    const preview = vi
+      .spyOn(api, 'post')
+      .mockResolvedValue({
+        data: { success: true, data: { impacts: [], warnings: [] } },
+      })
+    const publish = vi.spyOn(api, 'put')
+    const user = await renderEditor(config, true)
+    await user.selectOptions(
+      screen.getByLabelText('Line / alias / channel'),
+      JSON.stringify(['daily', 'a', 1])
+    )
+    await user.selectOptions(screen.getByLabelText('Replacement channel'), '2')
+    await user.click(screen.getByRole('button', { name: 'Apply to draft' }))
+    expect(publish).not.toHaveBeenCalled()
+    await user.click(
+      screen.getByRole('button', { name: 'Preview and publish' })
+    )
+    await screen.findByRole('dialog', { name: 'Review configuration impact' })
+    const updated = structuredClone(config.routing.lines[0].pools)
+    updated[0].channels[0].id = 2
+    expect(preview).toHaveBeenCalledWith('/api/line-manager/preview', {
+      config: expect.objectContaining({
+        routing: expect.objectContaining({
+          lines: [expect.objectContaining({ pools: updated })],
+        }),
+      }),
+    })
+  })
+
   it('shows a runtime penalty even when the line configuration remains enabled', async () => {
     vi.spyOn(api, 'get').mockImplementation(async (url) => ({
       data: {

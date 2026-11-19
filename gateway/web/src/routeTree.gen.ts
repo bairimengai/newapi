@@ -41,6 +41,7 @@ import { Route as AuthenticatedDashboardSectionRouteImport } from './routes/_aut
 import { Route as AuthenticatedErrorsErrorRouteImport } from './routes/_authenticated/errors/$error'
 import { Route as AuthenticatedKeysIndexRouteImport } from './routes/_authenticated/keys/index'
 import { Route as AuthenticatedLineManagerIndexRouteImport } from './routes/_authenticated/line-manager/index'
+import { Route as AuthenticatedLineMonitorIndexRouteImport } from './routes/_authenticated/line-monitor/index'
 import { Route as AuthenticatedModelsIndexRouteImport } from './routes/_authenticated/models/index'
 import { Route as AuthenticatedModelsSectionRouteImport } from './routes/_authenticated/models/$section'
 import { Route as AuthenticatedPlaygroundIndexRouteImport } from './routes/_authenticated/playground/index'
@@ -238,6 +239,12 @@ const AuthenticatedLineManagerIndexRoute =
   AuthenticatedLineManagerIndexRouteImport.update({
     id: '/line-manager/',
     path: '/line-manager/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedLineMonitorIndexRoute =
+  AuthenticatedLineMonitorIndexRouteImport.update({
+    id: '/line-monitor/',
+    path: '/line-monitor/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedModelsIndexRoute =
@@ -477,6 +484,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/': typeof AuthenticatedDashboardIndexRoute
   '/keys/': typeof AuthenticatedKeysIndexRoute
   '/line-manager/': typeof AuthenticatedLineManagerIndexRoute
+  '/line-monitor/': typeof AuthenticatedLineMonitorIndexRoute
   '/models/': typeof AuthenticatedModelsIndexRoute
   '/playground/': typeof AuthenticatedPlaygroundIndexRoute
   '/profile/': typeof AuthenticatedProfileIndexRoute
@@ -542,6 +550,7 @@ export interface FileRoutesByTo {
   '/dashboard': typeof AuthenticatedDashboardIndexRoute
   '/keys': typeof AuthenticatedKeysIndexRoute
   '/line-manager': typeof AuthenticatedLineManagerIndexRoute
+  '/line-monitor': typeof AuthenticatedLineMonitorIndexRoute
   '/models': typeof AuthenticatedModelsIndexRoute
   '/playground': typeof AuthenticatedPlaygroundIndexRoute
   '/profile': typeof AuthenticatedProfileIndexRoute
@@ -611,6 +620,7 @@ export interface FileRoutesById {
   '/_authenticated/dashboard/': typeof AuthenticatedDashboardIndexRoute
   '/_authenticated/keys/': typeof AuthenticatedKeysIndexRoute
   '/_authenticated/line-manager/': typeof AuthenticatedLineManagerIndexRoute
+  '/_authenticated/line-monitor/': typeof AuthenticatedLineMonitorIndexRoute
   '/_authenticated/models/': typeof AuthenticatedModelsIndexRoute
   '/_authenticated/playground/': typeof AuthenticatedPlaygroundIndexRoute
   '/_authenticated/profile/': typeof AuthenticatedProfileIndexRoute
@@ -679,6 +689,7 @@ export interface FileRouteTypes {
     | '/dashboard/'
     | '/keys/'
     | '/line-manager/'
+    | '/line-monitor/'
     | '/models/'
     | '/playground/'
     | '/profile/'
@@ -744,6 +755,7 @@ export interface FileRouteTypes {
     | '/dashboard'
     | '/keys'
     | '/line-manager'
+    | '/line-monitor'
     | '/models'
     | '/playground'
     | '/profile'
@@ -812,6 +824,7 @@ export interface FileRouteTypes {
     | '/_authenticated/dashboard/'
     | '/_authenticated/keys/'
     | '/_authenticated/line-manager/'
+    | '/_authenticated/line-monitor/'
     | '/_authenticated/models/'
     | '/_authenticated/playground/'
     | '/_authenticated/profile/'
@@ -1088,6 +1101,13 @@ declare module '@tanstack/react-router' {
       path: '/line-manager'
       fullPath: '/line-manager/'
       preLoaderRoute: typeof AuthenticatedLineManagerIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/line-monitor/': {
+      id: '/_authenticated/line-monitor/'
+      path: '/line-monitor'
+      fullPath: '/line-monitor/'
+      preLoaderRoute: typeof AuthenticatedLineMonitorIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/models/': {
@@ -1433,6 +1453,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedDashboardIndexRoute: typeof AuthenticatedDashboardIndexRoute
   AuthenticatedKeysIndexRoute: typeof AuthenticatedKeysIndexRoute
   AuthenticatedLineManagerIndexRoute: typeof AuthenticatedLineManagerIndexRoute
+  AuthenticatedLineMonitorIndexRoute: typeof AuthenticatedLineMonitorIndexRoute
   AuthenticatedModelsIndexRoute: typeof AuthenticatedModelsIndexRoute
   AuthenticatedPlaygroundIndexRoute: typeof AuthenticatedPlaygroundIndexRoute
   AuthenticatedProfileIndexRoute: typeof AuthenticatedProfileIndexRoute
@@ -1462,6 +1483,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedDashboardIndexRoute: AuthenticatedDashboardIndexRoute,
   AuthenticatedKeysIndexRoute: AuthenticatedKeysIndexRoute,
   AuthenticatedLineManagerIndexRoute: AuthenticatedLineManagerIndexRoute,
+  AuthenticatedLineMonitorIndexRoute: AuthenticatedLineMonitorIndexRoute,
   AuthenticatedModelsIndexRoute: AuthenticatedModelsIndexRoute,
   AuthenticatedPlaygroundIndexRoute: AuthenticatedPlaygroundIndexRoute,
   AuthenticatedProfileIndexRoute: AuthenticatedProfileIndexRoute,

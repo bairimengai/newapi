@@ -66,7 +66,7 @@ func (m *Manager) CreateExportJob(actorID int, requestID string, filters map[str
 	if maxRows < 1 || maxRows > 100000 {
 		return item, errors.New("export row limit must be between 1 and 100000")
 	}
-	allowed := []string{"alias", "line_id", "actual_line_id", "group_name", "status", "request_id", "success", "user_id", "token_id", "revision", "channel_id", "start_time", "end_time", "min_first_text_ms", "min_complete_ms", "error_code", "model", "returned_model", "upstream_request_id", "error_keyword"}
+	allowed := []string{"anomalies", "alias", "line_id", "actual_line_id", "group_name", "status", "request_id", "success", "user_id", "token_id", "revision", "channel_id", "start_time", "end_time", "min_first_text_ms", "min_complete_ms", "error_code", "model", "returned_model", "upstream_request_id", "error_keyword"}
 	values := url.Values{}
 	for key, value := range filters {
 		if !slices.Contains(allowed, key) || len(value) > 500 {

@@ -1,5 +1,12 @@
 {
   "translation": {
+    "Channel monitor": "Channel monitor",
+    "Abnormal requests": "Abnormal requests",
+    "Affected channels and models": "Affected channels and models",
+    "Rotation log": "Rotation log",
+    "Replace channel": "Replace channel",
+    "Line / alias / channel": "Line / alias / channel",
+    "Replacement channel": "Replacement channel",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

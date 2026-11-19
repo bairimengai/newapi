@@ -1,5 +1,12 @@
 {
   "translation": {
+    "Channel monitor": "Giám sát kênh",
+    "Abnormal requests": "Yêu cầu bất thường",
+    "Affected channels and models": "Kênh và mô hình bị ảnh hưởng",
+    "Rotation log": "Nhật ký luân phiên",
+    "Replace channel": "Thay kênh",
+    "Line / alias / channel": "Tuyến / bí danh / kênh",
+    "Replacement channel": "Kênh thay thế",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

@@ -69,6 +69,9 @@ export function LineManager() {
     <SectionPageLayout stackActionsOnMobile>
       <SectionPageLayout.Title>{t('Line Manager')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
+        <Button render={<Link to='/line-monitor' />}>
+          {t('Channel monitor')}
+        </Button>
         <Button variant='outline' render={<Link to='/channels' />}>
           {t('Native channels')}
         </Button>

@@ -131,6 +131,24 @@ func TestStartedAttemptWithoutResultFinishesUnknownAndNeverPenalizesChannel(t *t
 	require.Empty(t, m.execution.channels)
 }
 
+func TestMonitorAnomaliesIncludeRecoveredAttempts(t *testing.T) {
+	m := testHealthManager(t)
+	rows := []Trace{
+		{ID: "ok", Status: "success", Success: true},
+		{ID: "recovered", Status: "success", Success: true, FailuresCount: 1},
+		{ID: "rejected", Status: "failed"},
+		{ID: "active", Status: "running"},
+	}
+	require.NoError(t, m.db.Create(&rows).Error)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("GET", "/traces?anomalies=true", nil)
+	q, err := traceQuery(c, m.db)
+	require.NoError(t, err)
+	var ids []string
+	require.NoError(t, q.Pluck("id", &ids).Error)
+	require.ElementsMatch(t, []string{"recovered", "rejected"}, ids)
+}
+
 func TestTraceFiltersIgnoreUnrelatedLegacyRows(t *testing.T) {
 	m := testHealthManager(t)
 	legacy := make([]Trace, 1001)

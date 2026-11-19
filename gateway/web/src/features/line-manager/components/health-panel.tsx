@@ -42,7 +42,10 @@ import { formatNumber, formatTimestamp } from '@/lib/format'
 import { changeState, getStates } from '../api'
 import type { HealthState, StateAction } from '../types'
 
-export function HealthPanel(props: { minSamples?: number }) {
+export function HealthPanel(props: {
+  minSamples?: number
+  anomalies?: boolean
+}) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
@@ -52,6 +55,7 @@ export function HealthPanel(props: { minSamples?: number }) {
   const query = useQuery({
     queryKey: ['line-manager', 'states'],
     queryFn: getStates,
+    refetchInterval: props.anomalies ? 15000 : false,
   })
   const mutation = useMutation({
     mutationFn: changeState,
@@ -71,7 +75,11 @@ export function HealthPanel(props: { minSamples?: number }) {
       `${item.line_id ?? ''} ${item.alias ?? ''} ${item.channel_id} ${item.model} ${item.key}`
         .toLowerCase()
         .includes(search.toLowerCase()) &&
-      (!status || item.status === status)
+      (!status || item.status === status) &&
+      (!props.anomalies ||
+        item.failures > 0 ||
+        item.status === 'disabled' ||
+        item.status === 'deprioritized')
   )
   const actions: { value: StateAction['action']; label: string }[] = [
     { value: 'disable', label: 'Disable' },

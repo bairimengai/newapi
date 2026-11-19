@@ -19,6 +19,9 @@ func traceQuery(c *gin.Context, db *gorm.DB) (*gorm.DB, error) {
 			q = q.Where(f+" = ?", v)
 		}
 	}
+	if c.Query("anomalies") == "true" {
+		q = q.Where("(failures_count > 0 OR status IN ? OR (success = ? AND (status IS NULL OR status = '')))", []string{"failed", "interrupted", "cancelled", "unknown"}, false)
+	}
 	if v := c.Query("request_id"); v != "" {
 		q = q.Where("id = ?", v)
 	}

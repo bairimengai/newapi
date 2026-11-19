@@ -41,6 +41,7 @@ import {
   type NativeChannel,
   type Preview,
 } from '../types'
+import { ReplaceCandidate } from './replace-candidate'
 import { DiagnosticSettings } from './diagnostic-settings'
 import { ExecutionSettings } from './execution-settings'
 import { LineEditor } from './line-editor'
@@ -51,6 +52,7 @@ import { QuickOperations } from './quick-operations'
 import { ScopedPolicyEditor } from './scoped-policy-editor'
 
 export function ConfigEditor(props: {
+  quickReplace?: boolean
   snapshot: ConfigRevision
   channels: NativeChannel[]
   onSaved: (value: ConfigRevision) => void
@@ -205,6 +207,7 @@ export function ConfigEditor(props: {
             </ul>
           </div>
         )}
+        {props.quickReplace && <ReplaceCandidate channels={props.channels} />}
         <Tabs defaultValue='routes'>
           <TabsList className='h-auto max-w-full flex-wrap justify-start'>
             <TabsTrigger value='quick'>{t('Quick operations')}</TabsTrigger>

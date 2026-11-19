@@ -119,7 +119,7 @@ function traceParams(filter: Filters): TraceQuery {
   }
 }
 
-export function TracePanel() {
+export function TracePanel(props: { anomalies?: boolean; live?: boolean } = {}) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [draft, setDraft] = useState(emptyFilters)
@@ -127,8 +127,11 @@ export function TracePanel() {
   const [page, setPage] = useState(1)
   const [selected, setSelected] = useState<string | null>(null)
   const [statistics, setStatistics] = useState(false)
+  const params: TraceQuery = traceParams(filter)
+  if (props.anomalies) params.anomalies = true
   const query = useQuery({
-    queryKey: ['line-manager', 'traces', filter, page],
+    queryKey: ['line-manager', 'traces', params, page],
+    refetchInterval: props.live && page === 1 ? 15000 : false,
     queryFn: () =>
       readManager<
         Page<Trace> & {
@@ -140,11 +143,11 @@ export function TracePanel() {
       >('/traces', {
         page,
         page_size: 20,
-        ...traceParams(filter),
+        ...params,
       }),
   })
   const exportMutation = useMutation({
-    mutationFn: () => exportTraces(traceParams(filter)),
+    mutationFn: () => exportTraces(params),
     onSuccess: (csv) =>
       downloadCsv(
         `line-manager-traces-${new Date().toISOString().replaceAll(':', '-')}.csv`,
@@ -384,7 +387,7 @@ export function TracePanel() {
       </Button>
       {statistics && (
         <AnalyticsPanel
-          filters={traceParams(filter)}
+          filters={params}
           onChannel={(id) => {
             const next = { ...filter, channel_id: String(id) }
             setFilter(next)
@@ -393,7 +396,7 @@ export function TracePanel() {
           }}
         />
       )}
-      <ExportJobsPanel filters={traceParams(filter)} />
+      <ExportJobsPanel filters={params} />
       {query.data?.coverage?.attempt_filter_incomplete && (
         <p role='status' className='text-sm'>
           {t(

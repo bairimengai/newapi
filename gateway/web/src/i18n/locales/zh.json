@@ -1,5 +1,12 @@
 {
   "translation": {
+    "Channel monitor": "渠道监控",
+    "Abnormal requests": "异常请求",
+    "Affected channels and models": "异常渠道与模型",
+    "Rotation log": "轮询日志",
+    "Replace channel": "替换渠道",
+    "Line / alias / channel": "线路 / 模型别名 / 原渠道",
+    "Replacement channel": "替换为渠道",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

@@ -1,5 +1,12 @@
 {
   "translation": {
+    "Channel monitor": "チャネル監視",
+    "Abnormal requests": "異常なリクエスト",
+    "Affected channels and models": "異常のあるチャネルとモデル",
+    "Rotation log": "ローテーションログ",
+    "Replace channel": "チャネルの置き換え",
+    "Line / alias / channel": "回線 / 別名 / チャネル",
+    "Replacement channel": "置き換え先のチャネル",
     "360": "360",
     "1000": "1000",
     "10000": "10000",
