@@ -9,8 +9,11 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
+	"mime/quotedprintable"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"strconv"
 	"strings"
@@ -293,6 +296,32 @@ func TestSendEmailUsesExplicitStartTLSWithInsecureCertificate(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for SMTP DATA")
 	}
+}
+
+func TestSendEmailLongHTMLAlert(t *testing.T) {
+	server := newFakeImplicitTLSSMTPServer(t)
+	defer server.close()
+	withSMTPSettings(t)
+	SMTPServer = server.host
+	SMTPPort = server.port
+	SMTPSSLEnabled = true
+	SMTPInsecureSkipVerify = true
+	SMTPFrom = "sender@example.com"
+	SMTPAccount = ""
+	SMTPToken = ""
+
+	content := "<table>" + strings.Repeat("<tr><td title=\"告警\">渠道已禁用</td></tr>", 100) + "</table>"
+	require.NoError(t, SendEmail("渠道告警", "receiver@example.com", content))
+	wire := <-server.messages
+	for line := range strings.SplitSeq(wire, "\r\n") {
+		require.LessOrEqual(t, len(line), 998)
+	}
+	message, err := mail.ReadMessage(strings.NewReader(wire))
+	require.NoError(t, err)
+	require.Equal(t, "quoted-printable", message.Header.Get("Content-Transfer-Encoding"))
+	decoded, err := io.ReadAll(quotedprintable.NewReader(message.Body))
+	require.NoError(t, err)
+	require.Equal(t, content, strings.TrimSuffix(string(decoded), "\r\n"))
 }
 
 func TestSendEmailExplicitStartTLSRequiresServerSupport(t *testing.T) {
