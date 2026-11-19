@@ -8640,6 +8640,8 @@
     "Other outcomes": "Другие исходы",
     "Show all channels ({{count}})": "Показать все каналы ({{count}})",
     "Failure reasons": "Причины сбоев",
+    "Success {{total}} ({{affected}} failed quality checks)": "Успешно: {{total}} (из них не прошли проверку качества: {{affected}})",
+    "Quality check failed": "Проверка качества не пройдена",
     "first_text_too_slow": "Задержка первого текста превышена",
     "upstream_call_failed": "Ошибка вызова",
     "failure_reason_unrecorded": "Причина не записана",

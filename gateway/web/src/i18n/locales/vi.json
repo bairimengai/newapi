@@ -8640,6 +8640,8 @@
     "Other outcomes": "Kết quả khác",
     "Show all channels ({{count}})": "Xem tất cả {{count}} kênh",
     "Failure reasons": "Nguyên nhân lỗi",
+    "Success {{total}} ({{affected}} failed quality checks)": "Thành công {{total}} (trong đó {{affected}} lần không đạt yêu cầu chất lượng)",
+    "Quality check failed": "Không đạt yêu cầu chất lượng",
     "first_text_too_slow": "Văn bản đầu tiên đến muộn",
     "upstream_call_failed": "Gọi thất bại",
     "failure_reason_unrecorded": "Chưa ghi nguyên nhân",

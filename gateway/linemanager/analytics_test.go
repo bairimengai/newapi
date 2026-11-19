@@ -25,13 +25,17 @@ func verifyAnalyticsDatabaseContract(t *testing.T, m *Manager) {
 		{ID: "analytics-rescued", CreatedAt: now, Status: "success", Success: true, CompleteMS: 40, FirstTextMS: &first, Attempts: []Attempt{{Number: 1, ChannelID: 1, Quality: "failure", QualityReason: "first_text_too_slow", Status: 503, UsageSource: "unknown"}, {Number: 2, ChannelID: 2, Quality: "success", Success: true, Status: 200, UsageSource: "upstream", InputTokens: 3, OutputTokens: 7}}},
 		{ID: "analytics-failed", CreatedAt: now, Status: "failed", CompleteMS: 60, Attempts: []Attempt{{Number: 1, ChannelID: 1, Quality: "failure", Status: 503, UsageSource: "upstream", InputTokens: 2, OutputTokens: 1}}},
 		{ID: "analytics-cancel", CreatedAt: now, Status: "cancelled", CompleteMS: 100, Attempts: []Attempt{{Number: 1, ChannelID: 3, Quality: "cancelled", Status: 499, UsageSource: "unknown"}}},
+		{ID: "analytics-delivered-short", CreatedAt: now, Status: "success", Success: true, Quality: "failure", Attempts: []Attempt{{Number: 1, ChannelID: 4, Phase: "completed", Status: 200, Success: true, Quality: "failure", QualityReason: "output_tokens_below_minimum", ResponseWritten: true}}},
 	}
 	for _, trace := range traces {
 		trace.Alias = "analytics-fixture"
 		require.NoError(t, m.SaveTrace(trace))
 	}
 	t.Cleanup(func() {
-		ids := []string{traces[0].ID, traces[1].ID, traces[2].ID}
+		ids := make([]string, 0, len(traces))
+		for _, trace := range traces {
+			ids = append(ids, trace.ID)
+		}
 		assert.NoError(t, m.db.Where("trace_id IN ?", ids).Delete(&AttemptRecord{}).Error)
 		assert.NoError(t, m.db.Where("id IN ?", ids).Delete(&Trace{}).Error)
 	})
@@ -55,6 +59,8 @@ func verifyAnalyticsDatabaseContract(t *testing.T, m *Manager) {
 	require.Len(t, result.Channels, 2)
 	assert.ElementsMatch(t, []AnalyticsFailureReason{{Reason: "first_text_too_slow", Count: 1}, {Reason: "upstream_call_failed", Count: 1}}, result.Channels[0].FailureReasons)
 	assert.Empty(t, result.Channels[1].FailureReasons)
+	assert.Zero(t, result.Channels[0].DeliveredQualityFailures)
+	assert.Zero(t, result.Channels[1].DeliveredQualityFailures)
 	assert.Equal(t, 1, result.Channels[0].ChannelID)
 	assert.Equal(t, int64(2), result.Channels[0].FirstAssignments)
 	assert.Equal(t, float64(1), result.Channels[0].FirstAssignmentShare)
@@ -71,6 +77,26 @@ func verifyAnalyticsDatabaseContract(t *testing.T, m *Manager) {
 	assert.Equal(t, int64(40), *result.Latencies["complete"].P50MS)
 	assert.Equal(t, int64(60), *result.Latencies["complete"].P99MS)
 	assert.Contains(t, []string{"unavailable", "partial"}, result.Costs["status"])
+
+	// Delivered text that fell below a quality threshold appears in anomaly
+	// results without creating a failed dispatch, HTTP error, or retry.
+	delivered, _ := gin.CreateTestContext(httptest.NewRecorder())
+	delivered.Request = httptest.NewRequest("GET", "/analytics?"+q.Encode(), nil)
+	filter := delivered.Request.URL.Query()
+	filter.Set("channel_id", "4")
+	filter.Set("anomalies", "true")
+	filter.Set("status", "success")
+	delivered.Request.URL.RawQuery = filter.Encode()
+	short, err := m.Analytics(delivered)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, short.Requests)
+	require.Len(t, short.Channels, 1)
+	assert.EqualValues(t, 1, short.Channels[0].SuccessfulAttempts)
+	assert.EqualValues(t, 1, short.Channels[0].DeliveredQualityFailures)
+	assert.Zero(t, short.Channels[0].FailedAttempts)
+	assert.Zero(t, short.RetriedRequests)
+	assert.Empty(t, short.ErrorDistribution)
+	assert.Equal(t, []AnalyticsOutcomeCount{{Outcome: "failure", Count: 1}}, short.AttemptOutcomes)
 	// Cleanup/indexing gaps are explicitly reported, never silently presented as
 	// complete statistics. Request totals survive detail expiry.
 	require.NoError(t, m.db.Model(&Trace{}).Where("id = ?", traces[0].ID).Update("details_expired", true).Error)
@@ -85,7 +111,7 @@ func verifyAnalyticsDatabaseContract(t *testing.T, m *Manager) {
 	c.Request = httptest.NewRequest("GET", "/analytics?"+q.Encode(), nil)
 	result, err = m.Analytics(c)
 	require.NoError(t, err)
-	assert.Equal(t, int64(3), result.Requests)
+	assert.Equal(t, int64(4), result.Requests)
 	assert.False(t, result.Coverage.AttemptsComplete)
 	assert.Equal(t, int64(1), result.Coverage.ExpiredDetails)
 	c, _ = gin.CreateTestContext(httptest.NewRecorder())

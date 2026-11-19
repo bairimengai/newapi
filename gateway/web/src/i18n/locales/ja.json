@@ -8640,6 +8640,8 @@
     "Other outcomes": "その他の結果",
     "Show all channels ({{count}})": "全{{count}}チャネルを表示",
     "Failure reasons": "失敗の理由",
+    "Success {{total}} ({{affected}} failed quality checks)": "成功 {{total}} 件（うち品質チェック不合格 {{affected}} 件）",
+    "Quality check failed": "品質チェック不合格",
     "first_text_too_slow": "最初の文字の遅延超過",
     "upstream_call_failed": "呼び出し失敗",
     "failure_reason_unrecorded": "理由の記録なし",

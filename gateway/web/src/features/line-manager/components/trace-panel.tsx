@@ -462,12 +462,19 @@ export function TracePanel(
                 id: 'result',
                 header: t('Result'),
                 cell: (row) => (
-                  <Badge variant={row.success ? 'outline' : 'destructive'}>
-                    {t(
-                      statuses[row.status ?? ''] ||
-                        (row.success ? 'Request succeeded' : 'Request failed')
+                  <div className='flex flex-wrap gap-1'>
+                    <Badge variant={row.success ? 'outline' : 'destructive'}>
+                      {t(
+                        statuses[row.status ?? ''] ||
+                          (row.success ? 'Request succeeded' : 'Request failed')
+                      )}
+                    </Badge>{' '}
+                    {row.success && row.quality === 'failure' && (
+                      <Badge variant='warning'>
+                        {t('Quality check failed')}
+                      </Badge>
                     )}
-                  </Badge>
+                  </div>
                 ),
               },
               {

@@ -8640,6 +8640,8 @@
     "Other outcomes": "其他結果",
     "Show all channels ({{count}})": "查看全部 {{count}} 個渠道",
     "Failure reasons": "失敗原因",
+    "Success {{total}} ({{affected}} failed quality checks)": "成功 {{total}} 次（其中 {{affected}} 次未通過品質檢查）",
+    "Quality check failed": "品質檢查未通過",
     "first_text_too_slow": "首字耗時超限",
     "upstream_call_failed": "呼叫失敗",
     "failure_reason_unrecorded": "原因未記錄",

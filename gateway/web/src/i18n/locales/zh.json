@@ -8685,6 +8685,8 @@
     "Other outcomes": "其他结果",
     "Show all channels ({{count}})": "查看全部 {{count}} 个渠道",
     "Failure reasons": "失败原因",
+    "Success {{total}} ({{affected}} failed quality checks)": "成功 {{total}} 次（其中 {{affected}} 次未通过质量检查）",
+    "Quality check failed": "质量检查未通过",
     "first_text_too_slow": "首字耗时超限",
     "upstream_call_failed": "调用失败",
     "failure_reason_unrecorded": "原因未记录",

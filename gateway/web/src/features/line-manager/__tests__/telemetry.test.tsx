@@ -121,6 +121,8 @@ describe('routing investigation and actions', () => {
       line_id: 'daily',
       revision: 3,
       success: true,
+      status: 'success',
+      quality: 'failure',
       attempts_count: 2,
       failures_count: 1,
       first_packet_ms: 0,
@@ -166,7 +168,8 @@ describe('routing investigation and actions', () => {
           output_tokens: 5,
           usage_source: 'upstream',
           response_written: true,
-          quality: 'success',
+          quality: 'failure',
+          quality_reason: 'output_tokens_below_minimum',
         },
       ],
     }
@@ -180,10 +183,21 @@ describe('routing investigation and actions', () => {
     }))
     const client = renderQuery(<TracePanel />)
     const user = userEvent.setup()
+    expect(await screen.findByText('Quality check failed')).toBeVisible()
+    expect(
+      screen.getByRole('cell', {
+        name: 'Request succeeded Quality check failed',
+      })
+    ).toBeVisible()
     await user.click(await screen.findByRole('button', { name: 'request-one' }))
     await screen.findByText('provider maintenance')
-    expect(screen.getByText('Channel #1 · Upstream request model · upstream-one')).toBeInTheDocument()
-    expect(screen.getByText('Channel #2 · Upstream request model · upstream-two')).toBeInTheDocument()
+    expect(screen.getByText('output_tokens_below_minimum')).toBeVisible()
+    expect(
+      screen.getByText('Channel #1 · Upstream request model · upstream-one')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('Channel #2 · Upstream request model · upstream-two')
+    ).toBeInTheDocument()
     expect(screen.getAllByText('Not applicable').length).toBeGreaterThan(0)
     expect(screen.getAllByText('0 ms').length).toBeGreaterThan(0)
     expect(screen.queryByText('0 / 0')).not.toBeInTheDocument()

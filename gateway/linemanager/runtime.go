@@ -377,7 +377,8 @@ func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError)
 	if o.assessment.Outcome != "" && (apiErr == nil || qualityRejected) && evidence.Error == "" && !evidence.Cancelled {
 		assessment = o.assessment
 	}
-	entry := Attempt{Number: r.Target.Attempt, ChannelID: r.Target.ChannelID, Model: r.Target.Model, LineID: r.Target.LineID, Success: apiErr == nil && assessment.Outcome != healthkit.Failure, Status: o.Status(), ElapsedMS: time.Since(o.started).Milliseconds(), FirstPacketMS: o.firstPacket, FirstTextMS: o.firstText, InputTokens: o.inputTokens, UsageSource: evidence.UsageSource, ResponseWritten: o.ResponseWriter.Written(), Quality: string(assessment.Outcome), QualityReason: assessment.Primary}
+	success := apiErr == nil && (assessment.Outcome != healthkit.Failure || (o.deliverShortReply && o.ResponseWriter.Written()))
+	entry := Attempt{Number: r.Target.Attempt, ChannelID: r.Target.ChannelID, Model: r.Target.Model, LineID: r.Target.LineID, Success: success, Status: o.Status(), ElapsedMS: time.Since(o.started).Milliseconds(), FirstPacketMS: o.firstPacket, FirstTextMS: o.firstText, InputTokens: o.inputTokens, UsageSource: evidence.UsageSource, ResponseWritten: o.ResponseWriter.Written(), Quality: string(assessment.Outcome), QualityReason: assessment.Primary}
 	entry.StartedMS = o.started.Sub(r.Started).Milliseconds()
 	entry.Alias = r.Alias
 	entry.Evidence = &evidence

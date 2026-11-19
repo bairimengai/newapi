@@ -8640,6 +8640,8 @@
     "Other outcomes": "Autres résultats",
     "Show all channels ({{count}})": "Afficher les {{count}} canaux",
     "Failure reasons": "Causes des échecs",
+    "Success {{total}} ({{affected}} failed quality checks)": "Succès : {{total}} (dont {{affected}} échecs au contrôle qualité)",
+    "Quality check failed": "Échec du contrôle qualité",
     "first_text_too_slow": "Premier texte tardif",
     "upstream_call_failed": "Échec de l’appel",
     "failure_reason_unrecorded": "Cause non enregistrée",

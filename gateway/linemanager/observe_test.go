@@ -94,6 +94,58 @@ func TestProtocolObservationAndUnwrittenQualityBoundary(t *testing.T) {
 	})
 }
 
+func TestShortReplyDeliveryRequiresValidBufferedReplyAndOnlyLengthFailure(t *testing.T) {
+	const text = `{"choices":[{"message":{"content":"十五"}}],"usage":{"completion_tokens":2}}`
+	const empty = `{"choices":[{"message":{"content":" "}}],"usage":{"completion_tokens":2}}`
+	const tools = `{"choices":[{"message":{"tool_calls":[{"function":{"name":"lookup","arguments":"{}"}}]}}],"usage":{"completion_tokens":2}}`
+	const partialTool = `{"choices":[{"message":{"tool_calls":[{"function":{"name":"lookup","arguments":"{"}}]}}],"usage":{"completion_tokens":2}}`
+	const invalid = `{"error":{"message":"upstream failure"},"choices":[{"message":{"content":"十五"}}],"usage":{"completion_tokens":2}}`
+	const converted = `{"content":[{"type":"text","text":"十五"}],"usage":{"output_tokens":2}}`
+	for _, tc := range []struct {
+		name, upstream, outgoing string
+		requireText              bool
+		pass                     bool
+	}{
+		{"chat", text, text, true, true},
+		{"converted-client-format", text, converted, false, true},
+		{"conversion-removed-text", text, empty, false, false},
+		{"tool-only", tools, tools, false, true},
+		{"tool-but-text-required", tools, tools, true, false},
+		{"incoming-tool-but-text-required", tools, text, true, false},
+		{"outgoing-tool-but-text-required", text, tools, true, false},
+		{"invalid-upstream-tool", partialTool, tools, false, false},
+		{"invalid-outgoing-tool", tools, partialTool, false, false},
+		{"empty-and-below-minimum", empty, empty, false, false},
+		{"upstream-error-and-short", invalid, text, false, false},
+		{"no-outgoing-body", text, "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			cfg := DefaultConfig()
+			cfg.Quality.MinOutputTokens = 8
+			cfg.Quality.RequireText = tc.requireText
+			c.Set(requestKey, &Request{Config: cfg})
+			o := StartObservation(c, false)
+			o.readUpstream([]byte(tc.upstream))
+			_, err := o.WriteString(tc.outgoing)
+			require.NoError(t, err)
+			err = CheckQuality(c)
+			require.Equal(t, healthkit.Failure, o.assessment.Outcome)
+			require.False(t, o.ResponseWriter.Written())
+			if !tc.pass {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "output_tokens_below_minimum", o.assessment.Primary)
+			require.NoError(t, o.Commit())
+			require.Equal(t, tc.outgoing, rec.Body.String())
+		})
+	}
+}
+
 func TestNativeNonStreamingFlushKeepsQualityRetryBoundary(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()

@@ -86,6 +86,10 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 			firstHeldBalance.Store(int64(held.Quota))
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if badMode.Load() == 9 {
+			_, _ = io.WriteString(w, `{"id":"short-ok","object":"chat.completion","model":"lm-real","choices":[{"index":0,"message":{"role":"assistant","content":"Short answer."},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)
+			return
+		}
 		if badMode.Load() == 8 {
 			assert.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).Update("status", common.TokenStatusDisabled).Error)
 		}
@@ -243,6 +247,57 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, blocked.Code)
 	assert.Equal(t, int32(1), goodCalls.Load())
 
+	t.Run("short-nonstream-reply-is-delivered-once-and-counts-as-quality-failure", func(t *testing.T) {
+		shortConfig := cfg
+		quality := shortConfig.Quality
+		quality.MinOutputTokens = 500
+		shortConfig.Policies = linemanager.HealthPolicies{Enabled: true, Overrides: []linemanager.PolicyOverride{{
+			Scope: "alias", LineID: "daily", Alias: "lm-alias", Quality: &quality,
+		}}}
+		_, err := manager.Publish(manager.Snapshot().Revision, shortConfig, user.Id, "short reply quality fixture")
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			badMode.Store(0)
+			_, err := manager.Publish(manager.Snapshot().Revision, cfg, user.Id, "restore fixture policy")
+			require.NoError(t, err)
+		})
+		badMode.Store(9)
+		primaryBefore, backupBefore := badCalls.Load(), goodCalls.Load()
+		const id = "short-reply-delivered"
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"lm-alias","messages":[{"role":"user","content":"hello"}]}`))
+		req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Test-Request-Id", id)
+		result := httptest.NewRecorder()
+		engine.ServeHTTP(result, req)
+		require.Equal(t, http.StatusOK, result.Code, result.Body.String())
+		assert.Contains(t, result.Body.String(), "Short answer.")
+		assert.Equal(t, primaryBefore+1, badCalls.Load())
+		assert.Equal(t, backupBefore, goodCalls.Load())
+		var recorded linemanager.Trace
+		require.NoError(t, db.First(&recorded, "id = ?", id).Error)
+		assert.Equal(t, "success", recorded.Status)
+		assert.True(t, recorded.Success)
+		assert.Equal(t, "failure", recorded.Quality)
+		assert.Equal(t, 1, recorded.AttemptsCount)
+		assert.Zero(t, recorded.FailuresCount)
+		var attempts []linemanager.Attempt
+		require.NoError(t, common.UnmarshalJsonStr(string(recorded.Payload), &attempts))
+		require.Len(t, attempts, 1)
+		assert.True(t, attempts[0].Success)
+		assert.Equal(t, "output_tokens_below_minimum", attempts[0].QualityReason)
+		var health linemanager.StateRecord
+		require.NoError(t, db.Where("scope = ? AND alias = ? AND channel_id = ? AND model = ?", "route_candidate", "lm-alias", 7201, "lm-real").First(&health).Error)
+		assert.Equal(t, 1, health.Samples)
+		assert.Equal(t, 1, health.Failures)
+		var bills []model.Log
+		require.Eventually(t, func() bool {
+			return db.Where("request_id = ? AND type = ?", id, model.LogTypeConsume).Find(&bills).Error == nil && len(bills) == 1
+		}, 3*time.Second, 10*time.Millisecond)
+		assert.Equal(t, 7201, bills[0].ChannelId)
+		assert.Equal(t, 2, bills[0].CompletionTokens)
+		assert.Equal(t, 5, bills[0].Quota)
+	})
 	t.Run("image-alias-retries-rejection-and-keeps-one-native-bill", func(t *testing.T) {
 		prices := ratio_setting.ModelPrice2JSONString()
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"lm-alias":0.001}`))

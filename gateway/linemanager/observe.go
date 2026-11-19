@@ -49,6 +49,7 @@ type Observer struct {
 	completed          bool
 	upstreamError      bool
 	assessment         healthkit.Assessment
+	deliverShortReply  bool
 	protocolRecognized bool
 	incompleteTool     bool
 	tools              map[string]*observedTool
@@ -593,12 +594,30 @@ func CheckQuality(c *gin.Context) error {
 		o.inspect(o.upstream.Bytes())
 		o.mu.Unlock()
 	}
-	assessment := healthkit.Assess(ProtocolQualityRule(o, qualityRule(r.Config.PolicyFor(r.Target).Quality)), o.Evidence(true))
+	evidence := o.Evidence(true)
+	rule := ProtocolQualityRule(o, qualityRule(r.Config.PolicyFor(r.Target).Quality))
+	assessment := healthkit.Assess(rule, evidence)
 	o.assessment = assessment
+	o.deliverShortReply = false
 	if assessment.Outcome == healthkit.Failure && !o.ResponseWriter.Written() {
+		if o.protocol.kind == "text" && !o.stream && o.status >= 200 && o.status < 300 &&
+			len(assessment.Reasons) == 1 && assessment.Primary == "output_tokens_below_minimum" && deliverableReply(evidence, rule.RequireText) {
+			// A conversion or reply plugin may have removed text or tool calls.
+			// Keep the original assessment for diagnostics and health sampling.
+			reply := EvidenceFromBody(o.buffer.Bytes(), nil)
+			if deliverableReply(reply, rule.RequireText) {
+				o.deliverShortReply = true
+				return nil
+			}
+		}
 		return &QualityError{Reason: assessment.Primary}
 	}
 	return nil
+}
+
+func deliverableReply(e healthkit.Evidence, requireText bool) bool {
+	return e.Completed && !e.Cancelled && !e.ObservationIncomplete && e.Error == "" &&
+		(e.TextPresent || (!requireText && e.ProtocolValid))
 }
 
 type QualityError struct{ Reason string }

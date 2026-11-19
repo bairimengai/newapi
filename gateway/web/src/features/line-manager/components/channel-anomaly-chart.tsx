@@ -64,6 +64,7 @@ export function ChannelAnomalyChart({
       failed,
       reasons: ch?.failure_reasons ?? [],
       success,
+      deliveredQualityFailures: ch?.delivered_quality_failures ?? 0,
       other: total - failed - success,
       rate: total ? failed / total : 0,
     }
@@ -147,7 +148,18 @@ export function ChannelAnomalyChart({
                       {t('Failure')} {formatNumber(row.failed, locale)}
                     </span>
                     <span>
-                      {t('Success')} {formatNumber(row.success, locale)}
+                      {row.deliveredQualityFailures > 0
+                        ? t(
+                            'Success {{total}} ({{affected}} failed quality checks)',
+                            {
+                              total: formatNumber(row.success, locale),
+                              affected: formatNumber(
+                                row.deliveredQualityFailures,
+                                locale
+                              ),
+                            }
+                          )
+                        : `${t('Success')} ${formatNumber(row.success, locale)}`}
                     </span>
                     {row.other > 0 && (
                       <span>

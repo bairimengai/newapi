@@ -49,6 +49,10 @@ type AnalyticsChannel struct {
 	EstimatedInputTokens  int64                    `json:"estimated_input_tokens"`
 	EstimatedOutputTokens int64                    `json:"estimated_output_tokens"`
 	ReportedTokenShare    *float64                 `gorm:"-" json:"reported_token_share"`
+
+	// A subset of SuccessfulAttempts: the answer reached the caller but
+	// failed its quality check. Adding it to FailedAttempts would double-count.
+	DeliveredQualityFailures int64 `json:"delivered_quality_failures"`
 }
 type AnalyticsCoverage struct {
 	ExpiredDetails          int64 `json:"expired_details"`
@@ -217,13 +221,14 @@ func (m *Manager) Analytics(c *gin.Context) (AnalyticsResult, error) {
 		columns := `channel_id, COUNT(*) AS attempts,
    SUM(CASE WHEN number = 1 THEN 1 ELSE 0 END) AS first_assignments,
    SUM(CASE WHEN success = ? THEN 1 ELSE 0 END) AS successful_attempts,
+   SUM(CASE WHEN success = ? AND quality = 'failure' THEN 1 ELSE 0 END) AS delivered_quality_failures,
    SUM(` + failedAttempt + `) AS failed_attempts,
    SUM(CASE WHEN usage_source IN ('upstream','estimated') THEN 0 ELSE 1 END) AS unknown_usage_attempts,
    SUM(CASE WHEN usage_source = 'upstream' THEN input_tokens ELSE 0 END) AS upstream_input_tokens,
    SUM(CASE WHEN usage_source = 'upstream' THEN output_tokens ELSE 0 END) AS upstream_output_tokens,
    SUM(CASE WHEN usage_source = 'estimated' THEN input_tokens ELSE 0 END) AS estimated_input_tokens,
    SUM(CASE WHEN usage_source = 'estimated' THEN output_tokens ELSE 0 END) AS estimated_output_tokens`
-		if err = a.Session(&gorm.Session{}).Select(columns, true, true).Group("channel_id").Order("channel_id").Limit(10001).Scan(&result.Channels).Error; err != nil {
+		if err = a.Session(&gorm.Session{}).Select(columns, true, true, true).Group("channel_id").Order("channel_id").Limit(10001).Scan(&result.Channels).Error; err != nil {
 			return err
 		}
 		if len(result.Channels) > 10000 {
