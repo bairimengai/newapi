@@ -1,6 +1,7 @@
 package linemanager
 
 import (
+	"github.com/QuantumNous/new-api/model"
 	"net/http/httptest"
 	"strconv"
 	"testing"
@@ -46,6 +47,10 @@ func verifyAnalyticsDatabaseContract(t *testing.T, m *Manager) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), result.Requests)
 	assert.Equal(t, int64(3), result.Attempts)
+	assert.EqualValues(t, 1, result.RetriedRequests)
+	assert.EqualValues(t, 1, result.RescuedRequests)
+	require.NotEmpty(t, result.ErrorDistribution)
+	assert.Equal(t, 503, result.ErrorDistribution[0].Status)
 	assert.Equal(t, int64(2), result.FirstAssignments)
 	require.Len(t, result.Channels, 2)
 	assert.Equal(t, 1, result.Channels[0].ChannelID)
@@ -63,7 +68,7 @@ func verifyAnalyticsDatabaseContract(t *testing.T, m *Manager) {
 	assert.Equal(t, int64(2), result.Latencies["complete"].Samples)
 	assert.Equal(t, int64(40), *result.Latencies["complete"].P50MS)
 	assert.Equal(t, int64(60), *result.Latencies["complete"].P99MS)
-	assert.Equal(t, "unavailable", result.Costs["status"])
+	assert.Contains(t, []string{"unavailable", "partial"}, result.Costs["status"])
 	// Cleanup/indexing gaps are explicitly reported, never silently presented as
 	// complete statistics. Request totals survive detail expiry.
 	require.NoError(t, m.db.Model(&Trace{}).Where("id = ?", traces[0].ID).Update("details_expired", true).Error)
@@ -85,4 +90,36 @@ func verifyAnalyticsDatabaseContract(t *testing.T, m *Manager) {
 	c.Request = httptest.NewRequest("GET", "/analytics?start_time=0&end_time=3000000", nil)
 	_, err = m.Analytics(c)
 	require.Error(t, err)
+}
+
+func TestAnalyticsLinksOnlyAuthoritativeBillsForMatchingOwner(t *testing.T) {
+	m := testHealthManager(t)
+	previous := model.LOG_DB
+	model.LOG_DB = m.db
+	t.Cleanup(func() { model.LOG_DB = previous })
+	require.NoError(t, m.db.AutoMigrate(&model.Log{}))
+	verifyAnalyticsNativeBillingContract(t, m)
+}
+
+func verifyAnalyticsNativeBillingContract(t *testing.T, m *Manager) {
+	t.Helper()
+	now := time.Now().Add(-time.Minute).Unix()
+	for _, id := range []string{"bill-owner-a", "bill-owner-b"} {
+		require.NoError(t, m.SaveTrace(Trace{ID: id, UserID: 87342, Alias: "billing-contract", CreatedAt: now, Status: "success", Success: true, Attempts: []Attempt{{ChannelID: 7, Phase: "completed", Success: true, Quality: "success"}}}))
+	}
+	bills := []model.Log{{RequestId: "bill-owner-a", UserId: 87342, Type: model.LogTypeConsume, Quota: 25, ChannelId: 7}, {RequestId: "bill-owner-a", UserId: 87343, Type: model.LogTypeConsume, Quota: 999, ChannelId: 7}, {RequestId: "bill-owner-b", UserId: 87342, Type: model.LogTypeTopup, Quota: 999, ChannelId: 7}}
+	require.NoError(t, model.LOG_DB.Create(&bills).Error)
+	t.Cleanup(func() {
+		require.NoError(t, model.LOG_DB.Where("request_id IN ?", []string{"bill-owner-a", "bill-owner-b"}).Delete(&model.Log{}).Error)
+		require.NoError(t, m.db.Where("trace_id IN ?", []string{"bill-owner-a", "bill-owner-b"}).Delete(&AttemptRecord{}).Error)
+		require.NoError(t, m.db.Where("alias = ?", "billing-contract").Delete(&Trace{}).Error)
+	})
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("GET", "/analytics?alias=billing-contract&start_time="+strconv.FormatInt(now-1, 10)+"&end_time="+strconv.FormatInt(now+1, 10), nil)
+	result, err := m.Analytics(c)
+	require.NoError(t, err)
+	require.Equal(t, "partial", result.Costs["status"])
+	require.Equal(t, "25", result.Costs["total_quota"])
+	require.Equal(t, "1", result.Costs["unlinked_requests"])
+	require.EqualValues(t, 25, result.Channels[0].NativeQuota)
 }

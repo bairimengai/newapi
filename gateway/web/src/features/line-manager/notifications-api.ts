@@ -46,6 +46,7 @@ export type NotificationDelivery = {
   error: string
 }
 export type NotificationCase = {
+  details_expired?: boolean
   id: string
   entity_key: string
   rule_version: number

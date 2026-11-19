@@ -241,6 +241,9 @@ func (m *Manager) entityLocked(key string) (HealthEntity, error) {
 func (m *Manager) targetHealthKeys(t routekit.Target) []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.targetHealthKeysLocked(t)
+}
+func (m *Manager) targetHealthKeysLocked(t routekit.Target) []string {
 	entities := m.snapshot.Config.HealthEntities(t)
 	result := make([]string, 0, len(entities))
 	for _, e := range entities {
@@ -271,7 +274,7 @@ type HealthWindow struct {
 
 func (HealthWindow) TableName() string { return "line_manager_health_windows" }
 func healthModels() []any {
-	return []any{&HealthWindow{}, &ProbeTask{}, &ProbeAttempt{}, &ProbeBudgetLedger{}}
+	return []any{&HealthWindow{}, &ProbeTask{}, &ProbeAttempt{}, &ProbeBudgetLedger{}, &ProbeBatch{}, &ProbeBatchAction{}}
 }
 
 func RegisterHealthPolicies(group *gin.RouterGroup) {

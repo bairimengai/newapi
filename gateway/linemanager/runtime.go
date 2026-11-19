@@ -22,22 +22,25 @@ const requestKey = "line_manager_request"
 const TargetModelKey = "line_manager_target_model"
 
 type Request struct {
-	Manager     *Manager
-	Session     *routekit.Session
-	Config      Config
-	Revision    int64
-	Alias       string
-	Group       string
-	Target      routekit.Target
-	Pending     bool
-	Started     time.Time
-	Attempts    []Attempt
-	Epochs      map[string]uint64
-	Cancel      context.CancelFunc
-	finished    bool
-	Termination string
-	Channels    map[int]*model.Channel
-	context     context.Context
+	Manager        *Manager
+	Session        *routekit.Session
+	Config         Config
+	Revision       int64
+	Alias          string
+	Group          string
+	Target         routekit.Target
+	Pending        bool
+	Started        time.Time
+	Attempts       []Attempt
+	Epochs         map[string]uint64
+	Cancel         context.CancelFunc
+	finished       bool
+	Termination    string
+	Channels       map[int]*model.Channel
+	context        context.Context
+	execution      *attemptExecution
+	retryDelay     time.Duration
+	pendingAttempt *Attempt
 }
 
 func RequestOf(c *gin.Context) *Request {
@@ -54,7 +57,7 @@ func SupportedPath(path string) bool {
 
 // Begin is called AFTER native token/model and group checks, and only for the
 // four text protocols. Explicitly pinned requests retain native routing.
-func Begin(c *gin.Context, alias string, groups []string) (*model.Channel, error) {
+func Begin(c *gin.Context, alias string, groups []string) (selected *model.Channel, failure error) {
 	if Default == nil || !SupportedPath(c.Request.URL.Path) {
 		return nil, nil
 	}
@@ -74,6 +77,26 @@ func Begin(c *gin.Context, alias string, groups []string) (*model.Channel, error
 	}
 	session, err := m.router.Begin(routekit.Request{TokenID: tokenID, Group: group, Alias: alias, Authorized: true}, nil)
 	m.mu.RUnlock()
+	registered := false
+	started := time.Now()
+	defer func() {
+		if failure == nil || registered || errors.Is(failure, routekit.ErrUnmanaged) {
+			return
+		}
+		line, source := routekit.Resolve(snapshot.Config.Routing.Bindings, tokenID, group)
+		if line == "" {
+			return
+		}
+		id := c.GetString(common.RequestIdKey)
+		if id == "" {
+			id = common.NewRequestId()
+			c.Set(common.RequestIdKey, id)
+		}
+		trace := Trace{ID: id, CreatedAt: started.Unix(), UserID: common.GetContextKeyInt(c, constant.ContextKeyUserId), TokenID: common.GetContextKeyInt(c, constant.ContextKeyTokenId), Alias: alias, LineID: line, GroupName: group, BindingSource: source, Revision: snapshot.Revision, Status: "failed", Quality: "unknown", UsageSource: "unknown", Error: SanitizeError(failure.Error(), c), CompleteMS: time.Since(started).Milliseconds()}
+		if e := m.PersistFinalTrace(trace); e != nil {
+			common.SysError("line admission diagnostic unavailable: " + e.Error())
+		}
+	}()
 	if errors.Is(err, routekit.ErrUnmanaged) {
 		return nil, nil
 	}
@@ -110,6 +133,7 @@ func Begin(c *gin.Context, alias string, groups []string) (*model.Channel, error
 		m.ReleaseTraceSpool(c.GetString(common.RequestIdKey))
 		return nil, errors.New("line request registration unavailable")
 	}
+	registered = true
 	defer func() {
 		if !bound {
 			if r.Termination == "" {
@@ -244,6 +268,7 @@ func MapPassthrough(c *gin.Context, storage common.BodyStorage) (common.BodyStor
 	return common.CreateBodyStorage(mapped)
 }
 func (r *Request) Next(c *gin.Context) (*model.Channel, error) {
+	defer r.Manager.recordSelection(time.Now())
 	if !r.Pending {
 		target, err := r.Session.Next(c.Request.Context())
 		if err != nil {
@@ -297,13 +322,15 @@ func (r *Request) selectedChannel(id int) (*model.Channel, error) {
 }
 
 func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError) bool {
+	attemptCause := context.Cause(c.Request.Context())
+	attemptTimedOut := r.execution != nil && r.context.Err() == nil && attemptCause != nil && !errors.Is(attemptCause, context.Canceled) && !errors.Is(attemptCause, context.DeadlineExceeded)
 	var qualityError *QualityError
 	qualityRejected := apiErr != nil && errors.As(apiErr, &qualityError)
 	evidence := o.Evidence(apiErr == nil || qualityRejected)
-	if errors.Is(c.Request.Context().Err(), context.Canceled) {
+	if errors.Is(r.context.Err(), context.Canceled) {
 		evidence.Cancelled = true
 	}
-	if errors.Is(c.Request.Context().Err(), context.DeadlineExceeded) {
+	if errors.Is(r.context.Err(), context.DeadlineExceeded) {
 		evidence.Error = "upstream request exceeded the line deadline"
 		evidence.Attribution = "upstream"
 	}
@@ -313,12 +340,17 @@ func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError)
 	}
 	if apiErr != nil && !qualityRejected {
 		evidence.Error = "upstream request failed"
-		if errors.Is(c.Request.Context().Err(), context.Canceled) {
+		if errors.Is(r.context.Err(), context.Canceled) {
 			evidence.Cancelled = true
 		}
 		if apiErr.StatusCode == 400 && apiErr.GetErrorCode() == types.ErrorCodeInvalidRequest {
 			evidence.Attribution = "caller"
 		}
+	}
+	if attemptTimedOut {
+		evidence.Cancelled = false
+		evidence.Error = attemptCause.Error()
+		evidence.Attribution = "upstream"
 	}
 	assessment := healthkit.Assess(qualityRule(r.Config.PolicyFor(r.Target).Quality), evidence)
 	if o.assessment.Outcome != "" && (apiErr == nil || qualityRejected) && evidence.Error == "" && !evidence.Cancelled {
@@ -363,10 +395,24 @@ func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError)
 		entry.Error = SanitizeError(apiErr.Error(), c)
 		entry.ErrorCode = string(apiErr.GetErrorCode())
 	}
+	entry.Phase = "completed"
 	r.Attempts = append(r.Attempts, entry)
+	r.pendingAttempt = nil
+	// Each completed attempt survives a crash during a later retry. If progress
+	// cannot be committed, stop retrying; Finish still spools the final evidence.
+	progressErr := r.Manager.SaveTrace(r.progressTrace(c))
+	if progressErr != nil {
+		common.SysError("line attempt progress persistence failed: " + progressErr.Error())
+	}
 	// Retrying is allowed only before any downstream bytes/headers/flush. A
 	// caller cancellation and explicit non-retryable errors terminate the session.
-	retryable := apiErr != nil && !types.IsSkipRetryError(apiErr) && c.Request.Context().Err() == nil && !entry.ResponseWritten && evidence.Attribution != "caller"
+	if r.execution != nil {
+		r.execution.close()
+		r.execution = nil
+		c.Request = c.Request.WithContext(r.context)
+	}
+	r.retryDelay = retryDelay(r.Config.Execution, len(r.Attempts), o.retryAfter)
+	retryable := progressErr == nil && apiErr != nil && (!types.IsSkipRetryError(apiErr) || attemptTimedOut) && r.context.Err() == nil && !entry.ResponseWritten && evidence.Attribution != "caller"
 	_ = r.Session.Record(routekit.Result{Attempt: r.Target.Attempt, Success: apiErr == nil, Retryable: retryable, ResponseWritten: entry.ResponseWritten})
 	if len(r.Attempts) > 1 {
 		previous := r.Attempts[len(r.Attempts)-2]
@@ -383,6 +429,23 @@ func (r *Request) Finish(c *gin.Context) {
 		return
 	}
 	r.finished = true
+	unfinished := r.pendingAttempt != nil
+	if unfinished {
+		pending := *r.pendingAttempt
+		if pending.Phase == "running" {
+			pending.Phase = "unknown"
+			pending.Error = "attempt ended before its outcome was recorded"
+		}
+		pending.Quality = "unknown"
+		pending.ElapsedMS = max(0, time.Since(r.Started).Milliseconds()-pending.StartedMS)
+		r.Attempts = append(r.Attempts, pending)
+		r.pendingAttempt = nil
+	}
+	if r.execution != nil {
+		r.execution.close()
+		r.execution = nil
+		c.Request = c.Request.WithContext(r.context)
+	}
 	contextError := c.Request.Context().Err()
 	if r.Cancel != nil {
 		r.Cancel()
@@ -394,7 +457,7 @@ func (r *Request) Finish(c *gin.Context) {
 	trace.ResponseWritten = c.Writer.Written()
 	trace.UsageSource = "unknown"
 	for _, attempt := range r.Attempts {
-		if !attempt.Success {
+		if !attempt.Success && attempt.Phase != "unknown" && attempt.Phase != "running" && attempt.Phase != "not_dispatched" {
 			trace.FailuresCount++
 		}
 	}
@@ -430,13 +493,23 @@ func (r *Request) Finish(c *gin.Context) {
 		trace.Status = "success"
 	} else if errors.Is(contextError, context.Canceled) {
 		trace.Status = "cancelled"
-	} else if trace.ResponseWritten {
+	} else if unfinished && trace.Attempts[len(trace.Attempts)-1].Phase == "unknown" {
+		trace.Status = "unknown"
+	} else if len(trace.Attempts) > 0 && trace.Attempts[len(trace.Attempts)-1].ResponseWritten {
+		// A final gateway JSON error also writes a response. Only a committed
+		// upstream attempt proves that a failed answer was interrupted.
 		trace.Status = "interrupted"
 	}
 	if err := r.Manager.PersistFinalTrace(trace); err != nil {
 		common.SysError(fmt.Sprintf("line trace persistence failed request=%s: %v", trace.ID, err))
 	}
-	r.Manager.ObserveRequest(trace.ID, r.Attempts, r.Epochs, r.Config)
+	observed := make([]Attempt, 0, len(r.Attempts))
+	for _, a := range r.Attempts {
+		if a.Phase == "completed" || a.Phase == "" {
+			observed = append(observed, a)
+		}
+	}
+	r.Manager.ObserveRequest(trace.ID, observed, r.Epochs, r.Config)
 }
 
 func (r *Request) traceBase(c *gin.Context) Trace {
@@ -451,6 +524,22 @@ func (r *Request) incidentContext(a Attempt) (string, uint64, int64) {
 		return "", 0, r.Revision
 	}
 	e := entities[len(entities)-1]
+	// A scope disabled by the policy cannot be the incident owner. In legacy
+	// channel/both mode the channel is the shared fault boundary; layered local
+	// policies retain their candidate-specific incident rather than guessing an
+	// ancestor that may be rescued by another candidate in this same request.
+	for i := len(entities) - 1; i >= 0; i-- {
+		candidate := entities[i]
+		policy := r.Config.policyForEntity(candidate)
+		if !r.Config.observesEntity(candidate) || (candidate.Scope == "channel" && policy.Health.Scope == "model") || (candidate.Scope == "model" && policy.Health.Scope == "channel") {
+			continue
+		}
+		e = candidate
+		break
+	}
+	if !r.Config.Policies.Enabled && r.Config.Health.Scope != "model" {
+		e = HealthEntity{Scope: "channel", ChannelID: a.ChannelID}
+	}
 	key := e.Key()
 	return key, r.Epochs[key], r.Config.entityPolicyVersion(e)
 }

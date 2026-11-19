@@ -32,6 +32,9 @@ type HealthConfig struct {
 	Scope            string  `json:"scope"`
 }
 type RecoveryConfig struct {
+	CoverageMode    string `json:"coverage_mode"`
+	CooldownSeconds *int   `json:"cooldown_seconds,omitempty"`
+	ProbeIntervalMS int    `json:"probe_interval_ms"`
 	Enabled         bool   `json:"enabled"`
 	IntervalSeconds int    `json:"interval_seconds"`
 	Attempts        int    `json:"attempts"`
@@ -60,6 +63,7 @@ type Config struct {
 	Policies      HealthPolicies      `json:"policies"`
 	Probes        ProbeConfig         `json:"probes"`
 	Diagnostics   DiagnosticsConfig   `json:"diagnostics"`
+	Execution     ExecutionConfig     `json:"execution"`
 }
 type Snapshot struct {
 	Revision int64  `json:"revision"`
@@ -75,6 +79,7 @@ func DefaultConfig() Config {
 		Notifications: NotificationsConfig{Recipients: []string{}, MaxRetries: 5, Groups: []NotificationGroup{}, Events: []string{}, MergeWindowSeconds: 300, MaxPerMinute: 10},
 		Probes:        DefaultProbeConfig(),
 		Diagnostics:   DefaultDiagnostics(),
+		Execution:     DefaultExecution(),
 	}
 }
 
@@ -127,11 +132,20 @@ func (c Config) Validate() error {
 	if err := c.Diagnostics.Validate(); err != nil {
 		return err
 	}
+	if err := c.Execution.Validate(); err != nil {
+		return err
+	}
 	return validateNotifications(c.Notifications)
 }
 
 func validatePolicy(p EffectivePolicy) error {
 	q, h, r := p.Quality, p.Health, p.Recovery
+	if r.CoverageMode != "" && r.CoverageMode != "per_alias" && r.CoverageMode != "all" {
+		return errors.New("recovery coverage_mode must be per_alias or all")
+	}
+	if (r.CooldownSeconds != nil && (*r.CooldownSeconds < 0 || *r.CooldownSeconds > 604800)) || r.ProbeIntervalMS < 0 || r.ProbeIntervalMS > 60000 {
+		return errors.New("invalid recovery cooldown or probe interval")
+	}
 	if h.MaxSamples < 0 || h.MaxSamples > 100000 || (h.MaxSamples > 0 && h.MaxSamples < h.MinSamples) {
 		return errors.New("max_samples must be at least min_samples and at most 100000")
 	}
@@ -156,7 +170,7 @@ func validatePolicy(p EffectivePolicy) error {
 	if h.Scope != "channel" && h.Scope != "model" && h.Scope != "both" {
 		return errors.New("invalid health scope")
 	}
-	if r.IntervalSeconds < 10 || r.Attempts < 1 || r.Attempts > 100 || r.Successes < 1 || r.Successes > r.Attempts || r.TimeoutSeconds < 1 || r.TimeoutSeconds > 300 || r.StartHour < 0 || r.StartHour > 23 || r.EndHour < 0 || r.EndHour > 24 {
+	if r.IntervalSeconds < 10 || r.IntervalSeconds > 604800 || r.Attempts < 1 || r.Attempts > 100 || r.Successes < 1 || r.Successes > r.Attempts || r.TimeoutSeconds < 1 || r.TimeoutSeconds > 300 || r.StartHour < 0 || r.StartHour > 23 || r.EndHour < 0 || r.EndHour > 24 {
 		return errors.New("invalid recovery schedule or success count")
 	}
 	if _, err := time.LoadLocation(r.Timezone); err != nil {

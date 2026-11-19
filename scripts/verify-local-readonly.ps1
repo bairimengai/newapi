@@ -57,6 +57,56 @@ function Assert-ResponseFields {
     }
 }
 
+function Get-LegacyRecoveryProjection {
+    param($Recovery)
+    # lines.3 adds coverage/cooldown/spacing. Those defaults must not hide a
+    # change to any recovery setting that already existed in lines.2.
+    Assert-ResponseFields $Recovery @('enabled', 'interval_seconds', 'attempts', 'successes', 'consecutive', 'timezone', 'start_hour', 'end_hour', 'timeout_seconds') 'protected recovery configuration'
+    return [ordered]@{
+        enabled = $Recovery.enabled
+        interval_seconds = $Recovery.interval_seconds
+        attempts = $Recovery.attempts
+        successes = $Recovery.successes
+        consecutive = $Recovery.consecutive
+        timezone = $Recovery.timezone
+        start_hour = $Recovery.start_hour
+        end_hour = $Recovery.end_hour
+        timeout_seconds = $Recovery.timeout_seconds
+    }
+}
+
+function Assert-PagedResponse {
+    param($Value, [string]$Label, [string]$ItemsField = 'items', [switch]$RequirePage)
+    Assert-ResponseFields $Value @($ItemsField, 'total') $Label
+    if ($null -ne $Value.$ItemsField -and $Value.$ItemsField -isnot [array]) { throw "Expected an array at $Label.$ItemsField" }
+    if ($Value.total -isnot [ValueType] -or $Value.total -lt 0 -or [Math]::Truncate([double]$Value.total) -ne [double]$Value.total) { throw "Expected a nonnegative integer total at $Label" }
+    if ($RequirePage) {
+        Assert-ResponseFields $Value @('page', 'page_size') $Label
+        if ($Value.page -lt 1 -or $Value.page_size -lt 1) { throw "Invalid pagination at $Label" }
+    }
+}
+
+function Get-ProbeTaskPage {
+    param($Response)
+    Assert-ResponseFields $Response @('data') '/probes/tasks envelope'
+    # Accept the previous array, the current array + outer meta, and an
+    # items/total page. Never mistake the current page length for its total.
+    if ($null -eq $Response.data -or $Response.data -is [array]) {
+        $items = @()
+        if ($null -ne $Response.data) { $items = $Response.data }
+        $total = $items.Count
+        if ('meta' -in $Response.PSObject.Properties.Name) {
+            Assert-ResponseFields $Response.meta @('total', 'page', 'page_size') '/probes/tasks meta'
+            $page = [pscustomobject]@{ items = $items; total = $Response.meta.total; page = $Response.meta.page; page_size = $Response.meta.page_size }
+            Assert-PagedResponse $page '/probes/tasks' -RequirePage
+            $total = $Response.meta.total
+        }
+        return [pscustomobject]@{ items = $items; total = $total }
+    }
+    Assert-PagedResponse $Response.data '/probes/tasks'
+    return $Response.data
+}
+
 $newapiReceipt = [ordered]@{
     mode = $Mode
     started = [DateTimeOffset]::UtcNow.ToString('o')
@@ -125,7 +175,7 @@ $newapiLegacy = [ordered]@{
     routing = $newapiConfig.config.routing
     quality = $newapiConfig.config.quality
     health = $newapiConfig.config.health
-    recovery = $newapiConfig.config.recovery
+    recovery = Get-LegacyRecoveryProjection $newapiConfig.config.recovery
     notifications = [ordered]@{
         enabled = $newapiConfig.config.notifications.enabled
         recipients = $newapiConfig.config.notifications.recipients
@@ -156,24 +206,55 @@ if ($Mode -eq 'Compare') {
     }
     $newapiReceipt.comparison = [ordered]@{ unchanged = ($newapiDifferences.Count -eq 0); differences = $newapiDifferences.ToArray(); baseline_version = $newapiBaseline.version; current_version = $newapiStatus.version }
     $newapiDiagnostics = (Invoke-LocalRead '/api/line-manager/diagnostics').data
-    Assert-ResponseFields $newapiDiagnostics @('pending_backfill', 'retention', 'runs', 'spool') '/diagnostics'
+    Assert-ResponseFields $newapiDiagnostics @('database_available', 'pending_backfill', 'retention', 'runs', 'spool', 'execution') '/diagnostics'
+    if (-not $newapiDiagnostics.database_available) { throw 'Database-backed diagnostics are unavailable after deployment; spool data alone is insufficient for acceptance.' }
+    Assert-ResponseFields $newapiDiagnostics.spool @('enabled', 'ready', 'pending', 'quarantined', 'quarantined_bytes', 'quarantine_total', 'counter_persistence_error') '/diagnostics spool'
+    Assert-ResponseFields $newapiDiagnostics.execution @('single_instance', 'counter_scope', 'limited_channel_inflight', 'channel_queued', 'admission_rejections', 'selections') '/diagnostics execution'
     $newapiUntil = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $newapiSince = $newapiUntil - 86400
     $newapiAnalytics = (Invoke-LocalRead "/api/line-manager/analytics?start_time=$newapiSince&end_time=$newapiUntil").data
-    Assert-ResponseFields $newapiAnalytics @('requests', 'request_statuses', 'attempts', 'channels', 'latencies', 'coverage', 'costs') '/analytics'
+    Assert-ResponseFields $newapiAnalytics @('requests', 'request_statuses', 'attempts', 'channels', 'latencies', 'coverage', 'costs', 'error_distribution', 'retry_distribution', 'switch_reasons', 'retried_requests', 'rescued_requests') '/analytics'
     # Native billing statistics contain numeric metadata, not conversation or
     # error-log bodies. No individual bill or raw log content is requested.
     $newapiNativeBills = (Invoke-LocalRead "/api/log/stat?type=2&start_timestamp=$newapiSince&end_timestamp=$newapiUntil").data
     Assert-ResponseFields $newapiNativeBills @('quota', 'rpm', 'tpm') 'native billing statistics metadata'
-    $newapiProbeTasks = (Invoke-LocalRead '/api/line-manager/probes/tasks').data
-    if ($newapiProbeTasks -isnot [array]) { throw 'Probe tasks must be an array.' }
-    $newapiBudgets = (Invoke-LocalRead '/api/line-manager/probes/budgets').data
-    Assert-ResponseFields $newapiBudgets @('config', 'ledgers', 'strict_cost_supported') '/probes/budgets'
+    $newapiProbeTasks = Get-ProbeTaskPage (Invoke-LocalRead '/api/line-manager/probes/tasks?page=1&page_size=1')
+    $newapiProbeBatches = (Invoke-LocalRead '/api/line-manager/probes/batches?page=1&page_size=1').data
+    Assert-PagedResponse $newapiProbeBatches '/probes/batches' -RequirePage
+    $newapiProbeAttempts = (Invoke-LocalRead '/api/line-manager/probes/attempts?page=1&page_size=1').data
+    Assert-PagedResponse $newapiProbeAttempts '/probes/attempts' -RequirePage
+    $newapiUnknownAttempts = (Invoke-LocalRead '/api/line-manager/probes/attempts?page=1&page_size=1&status=unknown_usage').data
+    Assert-PagedResponse $newapiUnknownAttempts '/probes/attempts unknown usage' -RequirePage
+    $newapiBudgets = (Invoke-LocalRead '/api/line-manager/probes/budgets?page=1&page_size=1').data
+    Assert-ResponseFields $newapiBudgets @('config', 'ledgers', 'strict_cost_supported', 'day') '/probes/budgets'
+    Assert-PagedResponse $newapiBudgets '/probes/budgets' -ItemsField 'ledgers' -RequirePage
+    $newapiQuarantine = (Invoke-LocalRead '/api/line-manager/diagnostics/spool/quarantine?page=1&page_size=1').data
+    Assert-ResponseFields $newapiQuarantine @('repair_policy') '/diagnostics/spool/quarantine'
+    Assert-PagedResponse $newapiQuarantine '/diagnostics/spool/quarantine'
+    # Prometheus is an authenticated text response, not a JSON envelope. Only
+    # validate its content type and numeric samples; never persist raw output.
+    $newapiMetricsPath = '/api/line-manager/metrics'
+    try {
+        $newapiMetrics = Invoke-WebRequest -Uri ($newapiBase + $newapiMetricsPath) -Method Get -Headers $newapiHeaders -WebSession $newapiSession -TimeoutSec 20
+    } catch { throw 'Read-only metrics request failed; response details suppressed.' }
+    if ([string]$newapiMetrics.Headers['Content-Type'] -notmatch '^text/plain') { throw 'Metrics did not return Prometheus text.' }
+    $newapiMetricsText = [string]$newapiMetrics.Content
+    if ($newapiMetricsText -notmatch '(?m)^# TYPE newapi_line_selection_seconds histogram\r?$') { throw 'Missing Prometheus selection histogram declaration.' }
+    foreach ($name in @('newapi_line_selection_seconds_count', 'newapi_line_selection_seconds_sum', 'newapi_line_channel_inflight', 'newapi_line_channel_queued', 'newapi_line_admission_rejections_total', 'newapi_line_spool_pending', 'newapi_line_spool_bytes', 'newapi_line_spool_lost_total')) {
+        if ($newapiMetricsText -notmatch ('(?m)^' + [regex]::Escape($name) + ' [0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\r?$')) { throw "Missing or invalid numeric metric: $name" }
+    }
+    $newapiMetrics = $null
+    $newapiMetricsText = $null
+    $newapiReceipt.checks.Add([ordered]@{ path = $newapiMetricsPath; result = 'authenticated Prometheus content type and numeric samples validated; raw output excluded' })
     $newapiNotifications = (Invoke-LocalRead '/api/line-manager/notifications?page=1&page_size=1').data
     Assert-ResponseFields $newapiNotifications @('items', 'total') '/notifications'
+    $newapiNotificationCases = (Invoke-LocalRead '/api/line-manager/notifications/cases?page=1&page_size=1').data
+    Assert-PagedResponse $newapiNotificationCases '/notifications/cases'
+    $newapiNotificationStatus = (Invoke-LocalRead '/api/line-manager/notifications/status').data
+    Assert-ResponseFields $newapiNotificationStatus @('enabled', 'pending', 'sending', 'failed', 'unknown_last_hour', 'worker_running') '/notifications/status'
     $newapiExports = (Invoke-LocalRead '/api/line-manager/exports?page=1&page_size=1').data
     Assert-ResponseFields $newapiExports @('items', 'total') '/exports'
-    $newapiReceipt.new_api_counts = [ordered]@{ analytics_requests_24h = $newapiAnalytics.requests; probe_tasks = $newapiProbeTasks.Count; notifications = $newapiNotifications.total; exports = $newapiExports.total; pending_backfill = $newapiDiagnostics.pending_backfill }
+    $newapiReceipt.new_api_counts = [ordered]@{ analytics_requests_24h = $newapiAnalytics.requests; probe_tasks = $newapiProbeTasks.total; probe_batches = $newapiProbeBatches.total; probe_attempts = $newapiProbeAttempts.total; unknown_probe_attempts = $newapiUnknownAttempts.total; quarantine_records = $newapiQuarantine.total; budget_ledgers = $newapiBudgets.total; notifications = $newapiNotifications.total; notification_cases = $newapiNotificationCases.total; exports = $newapiExports.total; pending_backfill = $newapiDiagnostics.pending_backfill }
     $newapiSnapshot | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath (Join-Path $newapiArtifactRoot 'after.json') -Encoding utf8
 } else {
     $newapiSnapshot | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $newapiBaselinePath -Encoding utf8

@@ -21,11 +21,16 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { createServerError } from '@/lib/server-error-message'
 
 import { fetchModels, fetchUpstreamModels } from '../api'
+import {
+  classifyModelDiscoveryError,
+  type DiscoveryDiagnostic,
+} from '../lib/model-discovery-diagnostics'
 
 type DiscoveryState = {
   status: 'idle' | 'loading' | 'success' | 'error' | 'stale'
   models: string[]
   error?: unknown
+  diagnostic?: DiscoveryDiagnostic
 }
 
 export type ChannelModelDiscoveryRequest =
@@ -76,6 +81,7 @@ export function useChannelModelDiscovery(props: ChannelModelDiscoveryProps) {
         status: 'error',
         models: previous.models,
         error,
+        diagnostic: classifyModelDiscoveryError(error),
       }))
     }
   }, [props.enabled, props.request])

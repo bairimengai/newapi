@@ -42,6 +42,7 @@ export function ConfigInput(props: {
   max?: number
   step?: string
   placeholder?: string
+  optional?: boolean
 }) {
   const { t } = useTranslation()
   const form = useFormContext<Config>()
@@ -59,7 +60,14 @@ export function ConfigInput(props: {
         placeholder={props.placeholder}
         aria-invalid={!!error}
         aria-describedby={props.help ? `${id}-help` : undefined}
-        {...form.register(props.name, { valueAsNumber: props.numeric })}
+        {...form.register(props.name, {
+          valueAsNumber: props.numeric && !props.optional,
+          setValueAs:
+            props.numeric && props.optional
+              ? (value) =>
+                  value === '' || value == null ? undefined : Number(value)
+              : undefined,
+        })}
       />
       {props.help && (
         <FieldDescription id={`${id}-help`}>{t(props.help)}</FieldDescription>

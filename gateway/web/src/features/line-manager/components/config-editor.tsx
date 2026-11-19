@@ -42,6 +42,7 @@ import {
   type Preview,
 } from '../types'
 import { DiagnosticSettings } from './diagnostic-settings'
+import { ExecutionSettings } from './execution-settings'
 import { LineEditor } from './line-editor'
 import { ModelDirectory } from './model-directory'
 import { BindingEditor, PolicyEditor } from './policy-editor'
@@ -221,6 +222,7 @@ export function ConfigEditor(props: {
           </TabsContent>
           <TabsContent value='policies' className='pt-3' keepMounted>
             <PolicyEditor />
+            <ExecutionSettings />
             <ScopedPolicyEditor />
             <DiagnosticSettings />
           </TabsContent>

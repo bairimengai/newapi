@@ -84,6 +84,9 @@ func healthRule(cfg Config, revision int64) healthkit.Rule {
 	r.RecoveryAttempts = cfg.Recovery.Attempts
 	r.RecoverySuccesses = cfg.Recovery.Successes
 	r.Consecutive = cfg.Recovery.Consecutive
+	if cfg.Recovery.CooldownSeconds != nil {
+		r.CooldownSeconds = *cfg.Recovery.CooldownSeconds
+	}
 	return r
 }
 
@@ -548,24 +551,31 @@ func (m *Manager) ObserveRequest(requestID string, attempts []Attempt, epochs ma
 // Restore uses the native compare-and-swap other_info helper, so a concurrent
 // manual operation replacing its reason cannot be overwritten by recovery.
 func (m *Manager) syncNativeHealth(state healthkit.State, allowManualEnable bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	current, ok := m.states[state.Key]
-	if !ok || current.Epoch != state.Epoch || current.Status != string(state.Phase) {
-		return
-	}
 	id, name, err := parseHealthKey(state.Key)
 	if err != nil || name != "" {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	if state.Phase == healthkit.Deprioritized {
 		return
 	}
 	// Match the native status API's per-channel lock through DB, abilities and
 	// cache updates, so a concurrent native manual operation cannot be reordered.
 	pollingLock := model.GetChannelPollingLock(id)
-	pollingLock.Lock()
+	if err := model.LockChannelMutexContext(ctx, pollingLock); err != nil {
+		common.SysError("line manager native status lock: " + err.Error())
+		return
+	}
 	defer pollingLock.Unlock()
+	// Keep the epoch stable through CAS. All SQL and both native locks share
+	// the same deadline, so a stalled native database cannot pin this lock forever.
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	current, ok := m.states[state.Key]
+	if !ok || current.Epoch != state.Epoch || current.Status != string(state.Phase) {
+		return
+	}
 	desired := common.ChannelStatusEnabled
 	if state.Phase == healthkit.Disabled {
 		desired = common.ChannelStatusAutoDisabled
@@ -574,10 +584,15 @@ func (m *Manager) syncNativeHealth(state healthkit.State, allowManualEnable bool
 		}
 	}
 	alreadyOwned := false
-	written, err := model.UpdateChannelOtherInfo(id, func(channel *model.Channel) (map[string]any, error) {
+	written, err := model.UpdateChannelOtherInfoContext(ctx, id, func(channel *model.Channel) (map[string]any, error) {
 		info := channel.GetOtherInfo()
 		reason, _ := info["status_reason"].(string)
 		owned := strings.HasPrefix(reason, nativeHealthOwner+state.Key+":")
+		// A native operator can change only status, leaving our previous owner
+		// marker intact. Ownership never overrides a newer manual stop.
+		if channel.Status == common.ChannelStatusManuallyDisabled && !state.Manual && !allowManualEnable {
+			return nil, nil
+		}
 		if desired == common.ChannelStatusEnabled {
 			if !owned {
 				return nil, nil
@@ -624,14 +639,12 @@ func (m *Manager) syncNativeHealth(state healthkit.State, allowManualEnable bool
 		return
 	}
 	if written || alreadyOwned {
-		if err := model.UpdateAbilityStatus(id, desired == common.ChannelStatusEnabled); err != nil {
+		if err := model.SyncChannelHealthContext(ctx, id, desired == common.ChannelStatusEnabled, written); err != nil {
 			common.SysError("line manager native abilities: " + err.Error())
+			return
 		}
 		if common.MemoryCacheEnabled {
 			model.CacheUpdateChannelStatus(id, desired)
-		}
-		if written {
-			model.BumpSyncTopic(model.SyncTopicChannels)
 		}
 	}
 }

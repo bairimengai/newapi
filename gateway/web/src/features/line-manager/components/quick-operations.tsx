@@ -36,6 +36,7 @@ import {
 } from '../quick-config'
 import { configSchema, type Config, type NativeChannel } from '../types'
 import { PresetPanel } from './preset-panel'
+import { RuntimeHealth } from './runtime-health'
 
 export function QuickOperations(props: {
   channels: NativeChannel[]
@@ -178,6 +179,7 @@ export function QuickOperations(props: {
       <div className='grid gap-3 lg:grid-cols-2'>
         {lines.map((line) => (
           <article key={line.id} className='space-y-3 rounded-lg border p-4'>
+            <RuntimeHealth line={line} config={form.getValues()} />
             <div className='flex flex-wrap items-center gap-2'>
               <h4 className='font-medium break-all'>{line.id}</h4>
               <Badge variant={line.enabled ? 'secondary' : 'destructive'}>

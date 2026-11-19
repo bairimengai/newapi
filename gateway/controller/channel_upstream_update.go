@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -289,6 +291,7 @@ func sanitizeFetchModelsError(err error, key string) error {
 		return nil
 	}
 
+	original := err
 	// net/http includes the complete request URL in url.Error. Discovery routes
 	// may put the API key in a custom query name or value, so never return that
 	// wrapper to an API client.
@@ -304,7 +307,7 @@ func sanitizeFetchModelsError(err error, key string) error {
 		message = strings.ReplaceAll(message, url.QueryEscape(key), "[REDACTED]")
 		message = strings.ReplaceAll(message, url.PathEscape(key), "[REDACTED]")
 	}
-	return errors.New(message)
+	return discoveryErrorMessage(original, message)
 }
 
 func sanitizeAdvancedCustomRequestError(err error, key string, requestURL string) error {
@@ -332,7 +335,7 @@ func sanitizeAdvancedCustomRequestError(err error, key string, requestURL string
 		message = strings.ReplaceAll(message, url.QueryEscape(key), "[REDACTED]")
 		message = strings.ReplaceAll(message, url.PathEscape(key), "[REDACTED]")
 	}
-	return errors.New(message)
+	return discoveryErrorMessage(err, message)
 }
 
 func getFetchModelsResponseBody(method string, requestURL string, channel *model.Channel, headers http.Header) ([]byte, error) {
@@ -346,9 +349,19 @@ func getFetchModelsResponseBody(method string, requestURL string, channel *model
 
 func readFetchModelsResponse(response *http.Response) ([]byte, error) {
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("status code: %d", response.StatusCode)
+		category := "unknown"
+		switch response.StatusCode {
+		case 401, 403:
+			category = "authentication"
+		case 404:
+			category = "path"
+		case 405, 501:
+			category = "unsupported"
+		}
+		return nil, discoveryError(fmt.Errorf("status code: %d", response.StatusCode), category, "upstream", response.StatusCode)
 	}
-	return io.ReadAll(response.Body)
+	body, err := io.ReadAll(response.Body)
+	return body, discoveryError(err, "connection", "transport", response.StatusCode)
 }
 
 // sendFetchModelsRequest sends a model list request through the channel's
@@ -356,7 +369,7 @@ func readFetchModelsResponse(response *http.Response) ([]byte, error) {
 func sendFetchModelsRequest(method string, requestURL string, channel *model.Channel, headers http.Header) (*http.Response, error) {
 	request, err := http.NewRequest(method, requestURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, discoveryError(sanitizeFetchModelsError(err, channel.Key), "configuration", "local_configuration", 0)
 	}
 	for name, values := range headers {
 		for _, value := range values {
@@ -369,9 +382,23 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 	setting := channel.GetSetting()
 	client, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
 	if err != nil {
-		return nil, err
+		return nil, discoveryError(err, "configuration", "local_configuration", 0)
 	}
-	return client.Do(request)
+	response, err := client.Do(request)
+	if err == nil {
+		return response, nil
+	}
+	category := "connection"
+	var certificate *tls.CertificateVerificationError
+	var authority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	var record tls.RecordHeaderError
+	if errors.As(err, &certificate) || errors.As(err, &authority) || errors.As(err, &hostname) || errors.As(err, &invalid) || errors.As(err, &record) {
+		category = "tls"
+	}
+	safe := sanitizeAdvancedCustomRequestError(err, channel.Key, requestURL)
+	return response, discoveryError(safe, category, "transport", 0)
 }
 
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
@@ -459,7 +486,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 
 	headers, err := buildFetchModelsHeaders(channel, key)
 	if err != nil {
-		return nil, sanitizeFetchModelsError(err, key)
+		return nil, discoveryError(sanitizeFetchModelsError(err, key), "configuration", "local_configuration", 0)
 	}
 
 	body, err := getFetchModelsResponseBody(http.MethodGet, url, channel, headers)
@@ -469,7 +496,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 
 	var result OpenAIModelsResponse
 	if err := common.Unmarshal(body, &result); err != nil {
-		return nil, err
+		return nil, discoveryError(err, "format", "upstream", http.StatusOK)
 	}
 	ids := lo.Map(result.Data, func(item OpenAIModel, _ int) string {
 		if channel.Type == constant.ChannelTypeGemini {
@@ -502,17 +529,18 @@ func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string)
 	adaptor := &advancedcustom.Adaptor{}
 	url, headers, err := adaptor.BuildModelListRequest(info)
 	if err != nil {
-		return nil, sanitizeFetchModelsError(err, key)
+		return nil, discoveryError(sanitizeFetchModelsError(err, key), "configuration", "local_configuration", 0)
 	}
 	if err := applyFetchModelsHeaderOverrides(channel, key, headers); err != nil {
-		return nil, sanitizeFetchModelsError(err, key)
+		return nil, discoveryError(sanitizeFetchModelsError(err, key), "configuration", "local_configuration", 0)
 	}
 
 	body, err := getFetchModelsResponseBody(http.MethodGet, url, channel, headers)
 	if err != nil {
 		return nil, sanitizeFetchModelsError(err, key)
 	}
-	return parseOpenAIModelIDs(body)
+	ids, err := parseOpenAIModelIDs(body)
+	return ids, discoveryError(err, "format", "upstream", http.StatusOK)
 }
 
 // fetchProviderPluginUpstreamModelIDs lists the models of a channel through

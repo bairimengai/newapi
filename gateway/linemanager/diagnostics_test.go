@@ -1,6 +1,7 @@
 package linemanager
 
 import (
+	"context"
 	"fmt"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -14,6 +15,120 @@ import (
 )
 
 func TestDiagnosticLifecycleAndQueries(t *testing.T) { verifyDiagnostics(t, testHealthManager(t)) }
+
+func TestExtendedRetentionProtectsPendingSpendAndNotifications(t *testing.T) {
+	verifyExtendedRetentionContract(t, testHealthManager(t))
+}
+
+func verifyExtendedRetentionContract(t *testing.T, m *Manager) {
+	t.Helper()
+	now := time.Now()
+	old := now.Add(-60 * 24 * time.Hour).Unix()
+	tasks := []ProbeTask{{ID: "retention-known", CreatedAt: old, FinishedAt: old, Status: "completed"}, {ID: "retention-unknown", CreatedAt: old, FinishedAt: old, Status: "completed"}}
+	require.NoError(t, m.db.Create(&tasks).Error)
+	probes := []ProbeAttempt{{ID: "retention-attempt-known", TaskID: tasks[0].ID, CreatedAt: old, Status: "completed"}, {ID: "retention-attempt-unknown", TaskID: tasks[1].ID, CreatedAt: old, Status: "unknown_usage"}}
+	require.NoError(t, m.db.Create(&probes).Error)
+	cases := []NotificationCase{{ID: "retention-resolved", CreatedAt: old, UpdatedAt: old, Status: "resolved"}, {ID: "retention-pending", CreatedAt: old, UpdatedAt: old, Status: "resolved"}}
+	require.NoError(t, m.db.Create(&cases).Error)
+	notifications := []Notification{{CaseID: cases[0].ID, CreatedAt: old, Status: "smtp_accepted"}, {CaseID: cases[1].ID, CreatedAt: old, Status: "pending"}}
+	require.NoError(t, m.db.Create(&notifications).Error)
+	require.NoError(t, m.db.Create(&NotificationDelivery{NotificationID: notifications[0].ID, StartedAt: old, Status: "smtp_accepted"}).Error)
+	window := HealthWindow{ID: "retention-window", ArchivedAt: old, Payload: "{}"}
+	require.NoError(t, m.db.Create(&window).Error)
+	maintenance := MaintenanceRun{CreatedAt: old, Kind: "retention-test"}
+	require.NoError(t, m.db.Create(&maintenance).Error)
+	cfg := DefaultDiagnostics()
+	cfg.Enabled = true
+	cfg.ProbeDays = 30
+	cfg.NotificationDays = 30
+	cfg.HealthWindowDays = 30
+	cfg.MaintenanceDays = 30
+	cfg.BatchSize = 1
+	preview, err := m.RetentionPreview(cfg, now)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, preview.ProbeTasks)
+	require.EqualValues(t, 1, preview.NotificationCases)
+	for range 10 {
+		_, err := m.cleanArchives(m.db, cfg, now)
+		require.NoError(t, err)
+	}
+	var count int64
+	require.NoError(t, m.db.Model(&ProbeTask{}).Where("id = ?", tasks[0].ID).Count(&count).Error)
+	require.Zero(t, count)
+	require.NoError(t, m.db.Model(&ProbeAttempt{}).Where("id = ?", probes[1].ID).Count(&count).Error)
+	require.EqualValues(t, 1, count)
+	require.NoError(t, m.db.Model(&NotificationCase{}).Where("id = ?", cases[0].ID).Count(&count).Error)
+	require.Zero(t, count)
+	require.NoError(t, m.db.Model(&Notification{}).Where("id = ?", notifications[1].ID).Count(&count).Error)
+	require.EqualValues(t, 1, count)
+	require.NoError(t, m.db.Where("id IN ?", []string{tasks[0].ID, tasks[1].ID}).Delete(&ProbeTask{}).Error)
+	require.NoError(t, m.db.Where("id IN ?", []string{probes[0].ID, probes[1].ID}).Delete(&ProbeAttempt{}).Error)
+	require.NoError(t, m.db.Where("id IN ?", []string{cases[0].ID, cases[1].ID}).Delete(&NotificationCase{}).Error)
+	require.NoError(t, m.db.Where("id IN ?", []uint64{notifications[0].ID, notifications[1].ID}).Delete(&Notification{}).Error)
+}
+
+func TestAttemptProgressSurvivesRestartWithoutInventingOutcome(t *testing.T) {
+	m := testHealthManager(t)
+	trace := Trace{ID: "progress-crash", CreatedAt: time.Now().Unix(), UserID: 7, Alias: "a", Status: "running"}
+	require.NoError(t, m.StartTrace(trace))
+	trace.Attempts = []Attempt{{Phase: "completed", Number: 1, ChannelID: 1, Model: "m", Quality: "failure", ErrorCode: "rate", Status: 429, UsageSource: "unknown"}, {Phase: "running", Number: 2, ChannelID: 2, Model: "n", Quality: "unknown", UsageSource: "unknown"}}
+	trace.AttemptsCount = 2
+	require.NoError(t, m.SaveTrace(trace))
+	restarted, err := Open(m.db)
+	require.NoError(t, err)
+	detail, err := restarted.TraceDetail(trace.ID)
+	require.NoError(t, err)
+	require.Equal(t, "unknown", detail.Status)
+	require.Len(t, detail.Attempts, 2)
+	require.Equal(t, "completed", detail.Attempts[0].Phase)
+	require.Equal(t, 429, detail.Attempts[0].Status)
+	require.Equal(t, "unknown", detail.Attempts[1].Phase)
+	require.False(t, detail.Attempts[1].Success)
+	trace.Status = "success"
+	trace.Success = true
+	trace.Attempts[1] = Attempt{Phase: "completed", Number: 2, ChannelID: 2, Model: "n", Quality: "success", Success: true, Status: 200, UsageSource: "upstream", OutputTokens: 4}
+	require.NoError(t, restarted.RestoreFinalTrace(trace))
+	detail, err = restarted.TraceDetail(trace.ID)
+	require.NoError(t, err)
+	require.Equal(t, "completed", detail.Attempts[1].Phase)
+	require.EqualValues(t, 4, detail.Attempts[1].OutputTokens)
+}
+
+func TestStartedAttemptWithoutResultFinishesUnknownAndNeverPenalizesChannel(t *testing.T) {
+	m := testHealthManager(t)
+	previousDB := model.DB
+	model.DB = m.db
+	t.Cleanup(func() { model.DB = previousDB })
+	require.NoError(t, m.db.AutoMigrate(&model.Channel{}))
+	channel := &model.Channel{Id: 1, Status: common.ChannelStatusEnabled, Key: "fixture-key", Group: "default"}
+	require.NoError(t, m.db.Create(channel).Error)
+	cfg := m.Snapshot().Config
+	cfg.Routing = routekit.Config{Bindings: routekit.Bindings{Global: "daily"}, Lines: []routekit.Line{{ID: "daily", Enabled: true, Pools: []routekit.Pool{{Alias: "a", Mode: "sequential", Channels: []routekit.Channel{{ID: 1, Enabled: true, ModelMode: routekit.Priority, Models: []routekit.Model{{Name: "m", Enabled: true}}}}}}}}}
+	_, err := m.Publish(m.Snapshot().Revision, cfg, 1, "unfinished fixture")
+	require.NoError(t, err)
+	session, err := m.router.Begin(routekit.Request{Alias: "a", Group: "default", Authorized: true}, nil)
+	require.NoError(t, err)
+	target, err := session.Next(context.Background())
+	require.NoError(t, err)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	c.Set(common.RequestIdKey, "unfinished-attempt")
+	r := &Request{Manager: m, Session: session, Config: cfg, Target: target, Started: time.Now(), Alias: "a", Group: "default", Channels: map[int]*model.Channel{1: channel}, context: c.Request.Context(), Epochs: m.Epochs(target)}
+	require.NoError(t, m.StartTrace(r.traceBase(c)))
+	require.NoError(t, r.StartAttempt(c))
+	r.Finish(c)
+	detail, err := m.TraceDetail("unfinished-attempt")
+	require.NoError(t, err)
+	require.Equal(t, "unknown", detail.Status)
+	require.Equal(t, 1, detail.AttemptsCount)
+	require.Zero(t, detail.FailuresCount)
+	require.Len(t, detail.Attempts, 1)
+	require.Equal(t, "unknown", detail.Attempts[0].Phase)
+	for _, state := range m.States() {
+		require.NotEqual(t, "disabled", state.Status)
+	}
+	require.Empty(t, m.execution.channels)
+}
 
 func TestTraceFiltersIgnoreUnrelatedLegacyRows(t *testing.T) {
 	m := testHealthManager(t)

@@ -18,6 +18,19 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
+import {
+  normalizeNotificationEvent,
+  notificationEventLabels,
+} from './notification-events'
+
+const notificationEventSchema = z
+  .string()
+  .transform(normalizeNotificationEvent)
+  .refine(
+    (value) => Object.hasOwn(notificationEventLabels, value),
+    'Select a supported notification event'
+  )
+
 const positive = z.number().int().min(1)
 const ratio = z.number().min(0).max(1)
 export const modelSchema = z.object({
@@ -84,8 +97,11 @@ export const healthSchema = z.object({
 })
 
 export const recoverySchema = z.object({
+  coverage_mode: z.enum(['', 'per_alias', 'all']).optional(),
+  cooldown_seconds: z.number().int().min(0).max(604800).optional(),
+  probe_interval_ms: z.number().int().min(0).max(60000).optional(),
   enabled: z.boolean(),
-  interval_seconds: z.number().int().min(10),
+  interval_seconds: z.number().int().min(10).max(604800),
   attempts: positive.max(100),
   successes: positive.max(100),
   consecutive: z.boolean(),
@@ -112,10 +128,7 @@ export const configSchema = z
       enabled: z.boolean(),
       recipients: z.array(z.email()).max(20),
       max_retries: positive.max(20),
-      events: z
-        .array(z.string().regex(/^[a-z_]{1,40}$/))
-        .max(50)
-        .nullish(),
+      events: z.array(notificationEventSchema).max(50).nullish(),
       merge_window_seconds: z.number().int().min(0).max(86400).optional(),
       max_per_minute: z.number().int().min(0).max(120).optional(),
       groups: z
@@ -131,10 +144,7 @@ export const configSchema = z
             name: z.string().max(120),
             enabled: z.boolean(),
             recipients: z.array(z.email()).max(20),
-            events: z
-              .array(z.string().regex(/^[a-z_]{1,40}$/))
-              .max(50)
-              .nullish(),
+            events: z.array(notificationEventSchema).max(50).nullish(),
           })
         )
         .max(20)
@@ -182,14 +192,48 @@ export const configSchema = z
       .optional(),
     diagnostics: z
       .object({
+        probe_days: z.number().int().min(0).max(3650).optional(),
+        notification_days: z.number().int().min(0).max(3650).optional(),
+        health_window_days: z.number().int().min(0).max(3650).optional(),
+        maintenance_days: z.number().int().min(0).max(3650).optional(),
         enabled: z.boolean(),
         detail_days: z.number().int().min(0).max(3650),
         summary_days: z.number().int().min(0).max(3650),
         batch_size: z.number().int().min(0).max(2000),
       })
       .optional(),
+    execution: z
+      .object({
+        retry_base_ms: z.number().int().min(0).max(3600000).optional(),
+        retry_max_ms: z.number().int().min(0).max(3600000).optional(),
+        disable_backoff: z.boolean().optional(),
+        max_inflight_per_channel: z.number().int().min(0).max(10000).optional(),
+        max_queued_per_channel: z.number().int().min(0).max(10000).optional(),
+        queue_timeout_ms: z.number().int().min(0).max(3600000).optional(),
+        attempt_timeout_ms: z.number().int().min(0).max(3600000).optional(),
+        first_response_timeout_ms: z
+          .number()
+          .int()
+          .min(0)
+          .max(3600000)
+          .optional(),
+        stream_idle_timeout_ms: z.number().int().min(0).max(3600000).optional(),
+      })
+      .optional(),
   })
   .superRefine((config, ctx) => {
+    if (
+      config.execution &&
+      (config.execution.retry_max_ms || 2000) <
+        (config.execution.retry_base_ms || 100)
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['execution', 'retry_max_ms'],
+        message:
+          'Maximum retry delay must not be shorter than the initial delay',
+      })
+    }
     const notificationIDs = new Set<string>()
     for (const [index, group] of (
       config.notifications.groups ?? []
@@ -329,6 +373,7 @@ export type Status = {
 }
 export type Page<T> = { items: T[]; total: number }
 export type Attempt = {
+  phase?: string
   channel_name?: string
   returned_model?: string
   upstream_request_id?: string

@@ -94,6 +94,21 @@ func (e *Engine) Restore(states []State) error {
 		if state.Phase != Available && state.Phase != Deprioritized && state.Phase != Disabled && state.Phase != Forced {
 			return fmt.Errorf("invalid restored phase")
 		}
+		if state.Recovery.CoverageMode != "" && state.Recovery.CoverageMode != "all" && state.Recovery.CoverageMode != "per_alias" {
+			return fmt.Errorf("invalid restored recovery coverage")
+		}
+		for name, progress := range state.Recovery.Targets {
+			if progress == nil {
+				return fmt.Errorf("invalid restored recovery target")
+			}
+			if requirement, ok := state.Recovery.Requirements[name]; ok {
+				if requirement.Attempts < 1 || requirement.Attempts > 10000 || requirement.Successes < 1 || requirement.Successes > requirement.Attempts || (state.Recovery.CoverageMode == "per_alias" && requirement.Group == "") {
+					return fmt.Errorf("invalid restored recovery requirement")
+				}
+			} else if state.Recovery.CoverageMode == "per_alias" {
+				return fmt.Errorf("missing restored recovery requirement")
+			}
+		}
 		for _, sample := range state.Samples {
 			if sample.RequestID == "" || !validOutcome(sample.Outcome) {
 				return fmt.Errorf("invalid restored sample")
@@ -333,6 +348,18 @@ func (e *Engine) Recover(key string, probe Probe) (State, *Event, error) {
 	if key == "" || probe.RoundID == "" || probe.RequestID == "" || !validOutcome(probe.Outcome) {
 		return State{}, nil, fmt.Errorf("entity, round, request ID and valid outcome required")
 	}
+	if probe.CoverageMode != "" && probe.CoverageMode != "all" && probe.CoverageMode != "per_alias" {
+		return State{}, nil, fmt.Errorf("invalid recovery coverage mode")
+	}
+	for _, target := range probe.CoverageTargets {
+		if requirement, ok := probe.Requirements[target]; ok {
+			if requirement.Attempts < 1 || requirement.Attempts > 10000 || requirement.Successes < 1 || requirement.Successes > requirement.Attempts || (probe.CoverageMode == "per_alias" && requirement.Group == "") {
+				return State{}, nil, fmt.Errorf("invalid recovery coverage requirement")
+			}
+		} else if probe.CoverageMode == "per_alias" {
+			return State{}, nil, fmt.Errorf("grouped recovery requires every target requirement")
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	probe.At = nowOr(probe.At)
@@ -352,6 +379,11 @@ func (e *Engine) Recover(key string, probe Probe) (State, *Event, error) {
 	}
 	if s.Recovery.RoundID != probe.RoundID {
 		s.Recovery = RecoveryState{RoundID: probe.RoundID, Seen: map[string]bool{}, Targets: map[string]*RecoveryState{}}
+		s.Recovery.CoverageMode = probe.CoverageMode
+		s.Recovery.Requirements = make(map[string]RecoveryRequirement, len(probe.Requirements))
+		for target, requirement := range probe.Requirements {
+			s.Recovery.Requirements[target] = requirement
+		}
 		for _, target := range probe.CoverageTargets {
 			if target != "" {
 				s.Recovery.Targets[target] = &RecoveryState{RoundID: probe.RoundID, Seen: map[string]bool{}}
@@ -371,7 +403,11 @@ func (e *Engine) Recover(key string, probe Probe) (State, *Event, error) {
 	} else if probe.CoverageTarget != "" {
 		return clone(*s), nil, fmt.Errorf("coverage targets required")
 	}
-	if progress.Attempts >= s.Rule.RecoveryAttempts {
+	attemptLimit := s.Rule.RecoveryAttempts
+	if requirement, ok := s.Recovery.Requirements[probe.CoverageTarget]; ok {
+		attemptLimit = requirement.Attempts
+	}
+	if progress.Attempts >= attemptLimit {
 		return clone(*s), nil, ErrProbeBudget
 	}
 	s.Recovery.Seen[probe.RequestID] = true
@@ -386,16 +422,32 @@ func (e *Engine) Recover(key string, probe Probe) (State, *Event, error) {
 	} else {
 		progress.Streak = 0
 	}
-	passed := func(p *RecoveryState) bool {
+	passed := func(target string, p *RecoveryState) bool {
+		successes, consecutive := s.Rule.RecoverySuccesses, s.Rule.Consecutive
+		if requirement, ok := s.Recovery.Requirements[target]; ok {
+			successes, consecutive = requirement.Successes, requirement.Consecutive
+		}
 		count := p.Successes
-		if s.Rule.Consecutive {
+		if consecutive {
 			count = p.Streak
 		}
-		return count >= s.Rule.RecoverySuccesses
+		return count >= successes
 	}
-	ready := passed(progress)
-	for _, target := range s.Recovery.Targets {
-		ready = ready && passed(target)
+	ready := passed(probe.CoverageTarget, progress)
+	if s.Recovery.CoverageMode == "per_alias" {
+		groups := map[string]bool{}
+		for name, target := range s.Recovery.Targets {
+			group := s.Recovery.Requirements[name].Group
+			groups[group] = groups[group] || passed(name, target)
+		}
+		ready = len(groups) > 0
+		for _, groupPassed := range groups {
+			ready = ready && groupPassed
+		}
+	} else {
+		for name, target := range s.Recovery.Targets {
+			ready = ready && passed(name, target)
+		}
 	}
 	if ready && s.Complete {
 		before := s.Phase

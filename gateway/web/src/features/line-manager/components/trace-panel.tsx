@@ -37,6 +37,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber, formatTimestamp } from '@/lib/format'
 
 import { exportTraces, readManager, type TraceQuery } from '../api'
+import { diagnosticSummary, hasKnownUsage } from '../trace-diagnostics'
 import type { Page, Trace } from '../types'
 import { AnalyticsPanel } from './analytics-panel'
 import { ExportJobsPanel } from './export-jobs-panel'
@@ -477,7 +478,7 @@ export function TracePanel() {
                 cell: (row) => (
                   <div>
                     <p>
-                      {row.usage_source === 'unknown'
+                      {!hasKnownUsage(row.usage_source)
                         ? t('Unknown')
                         : `${formatNumber(row.input_tokens, locale)} / ${formatNumber(row.output_tokens, locale)}`}
                     </p>
@@ -562,9 +563,19 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
       )}
       {trace && (
         <div className='space-y-4'>
-          <div className='flex items-start justify-between gap-3'>
-            <p className='font-mono text-sm break-all'>{trace.id}</p>
+          <div className='flex flex-wrap items-start justify-between gap-3'>
+            <p className='min-w-0 flex-1 font-mono text-sm break-all'>
+              {trace.id}
+            </p>
             <CopyButton value={trace.id} aria-label={t('Copy request ID')} />
+            <CopyButton
+              value={diagnosticSummary(trace)}
+              aria-label={t('Copy diagnostic summary')}
+              size='sm'
+              variant='outline'
+            >
+              {t('Copy diagnostic summary')}
+            </CopyButton>
           </div>
           <div className='bg-muted/40 grid gap-3 rounded-lg p-4 text-sm sm:grid-cols-3'>
             <p>
@@ -595,8 +606,9 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
             </p>
             <p>
               {t('Input / output tokens')}:{' '}
-              {formatNumber(trace.input_tokens, locale)} /{' '}
-              {formatNumber(trace.output_tokens, locale)}
+              {hasKnownUsage(trace.usage_source)
+                ? `${formatNumber(trace.input_tokens, locale)} / ${formatNumber(trace.output_tokens, locale)}`
+                : t('Unknown')}
             </p>
             <p>
               {t('Response started')}:{' '}
@@ -627,6 +639,9 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
               >
                 <div className='flex flex-wrap items-center gap-2'>
                   <Badge variant='secondary'>#{attempt.number}</Badge>
+                  <Badge variant='outline'>
+                    {t(attempt.phase || 'unknown')}
+                  </Badge>
                   <span className='font-medium'>
                     {t('Channel')} #{attempt.channel_id} → {attempt.model}
                   </span>
@@ -687,8 +702,9 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
                       {t('Input / output tokens')}
                     </dt>
                     <dd>
-                      {formatNumber(attempt.input_tokens, locale)} /{' '}
-                      {formatNumber(attempt.output_tokens, locale)}
+                      {hasKnownUsage(attempt.usage_source)
+                        ? `${formatNumber(attempt.input_tokens, locale)} / ${formatNumber(attempt.output_tokens, locale)}`
+                        : t('Unknown')}
                     </dd>
                   </div>
                   <div>

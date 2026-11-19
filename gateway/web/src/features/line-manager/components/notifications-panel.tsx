@@ -450,7 +450,21 @@ function NotificationCasesPanel(props: { onSelect: (id: string) => void }) {
               </div>
             ),
           },
-          { id: 'status', header: t('Status'), cell: (row) => t(row.status) },
+          {
+            id: 'status',
+            header: t('Status'),
+            cell: (row) => (
+              <span>
+                {t(row.status)}
+                {row.details_expired && (
+                  <span>
+                    {' '}
+                    · {t('Incident details expired; resend unavailable')}
+                  </span>
+                )}
+              </span>
+            ),
+          },
           {
             id: 'count',
             header: t('Events'),

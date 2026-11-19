@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -536,6 +537,18 @@ func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
+type managedContextBody struct {
+	io.ReadCloser
+	release func()
+	once    sync.Once
+}
+
+func (b *managedContextBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(b.release)
+	return err
+}
+
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
 	if err != nil {
@@ -568,8 +581,26 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 
 	common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
+	// Managed attempts must cancel the transport as well as the relay loop.
+	// Preserve an adaptor's own context and keep the combined context alive
+	// until the response body is closed, including streaming responses.
+	var releaseContext func()
+	_, managedProbe := linemanager.ProbeLimitsFromContext(c.Request.Context())
+	if linemanager.RequestOf(c) != nil || managedProbe {
+		attemptContext := c.Request.Context()
+		requestContext, cancel := context.WithCancelCause(req.Context())
+		stop := context.AfterFunc(attemptContext, func() { cancel(context.Cause(attemptContext)) })
+		if cause := context.Cause(attemptContext); cause != nil {
+			cancel(cause)
+		}
+		releaseContext = func() { stop(); cancel(context.Canceled) }
+		req = req.WithContext(requestContext)
+	}
 	resp, err := relayClient.Do(req)
 	if err != nil {
+		if releaseContext != nil {
+			releaseContext()
+		}
 		// A url.Error quotes the request URL, whose query may carry a
 		// credential: log its operation, the host and the cause only.
 		reason := err.Error()
@@ -581,7 +612,17 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}
 	if resp == nil {
+		if releaseContext != nil {
+			releaseContext()
+		}
 		return nil, errors.New("resp is nil")
+	}
+	if releaseContext != nil {
+		if resp.Body == nil {
+			releaseContext()
+		} else {
+			resp.Body = &managedContextBody{ReadCloser: resp.Body, release: releaseContext}
+		}
 	}
 	linemanager.ObserveUpstream(c, resp)
 	if common2.DebugEnabled {

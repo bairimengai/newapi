@@ -1,11 +1,14 @@
 package controller
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -19,12 +22,87 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestManagedProbeDeadlineCancelsNativeTransport(t *testing.T) {
+	service.InitHttpClient()
+	db := modelManagementDB(t, "sqlite", "")
+	require.NoError(t, db.AutoMigrate(&model.Log{}))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-4o":1}`))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"gpt-4o":1}`))
+	user := model.User{Id: 7301, Username: "managed-probe-root", Role: common.RoleRootUser, Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&user).Error)
+	for _, tc := range []struct {
+		name         string
+		partialBody  bool
+		callerCancel bool
+	}{
+		{name: "waiting-for-headers"},
+		{name: "waiting-for-complete-body", partialBody: true},
+		{name: "caller-cancellation", callerCancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started, cancelled := make(chan struct{}), make(chan struct{})
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				calls.Add(1)
+				if tc.partialBody {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"id":"incomplete","choices":[`)
+					w.(http.Flusher).Flush()
+				}
+				close(started)
+				select {
+				case <-r.Context().Done():
+					close(cancelled)
+				case <-time.After(4 * time.Second):
+				}
+			}))
+			defer upstream.Close()
+			channel := model.Channel{Id: 7302, Name: "managed-probe-deadline", Type: constant.ChannelTypeOpenAI, Key: "test-only-upstream-key", Models: "gpt-4o", Group: "default", Status: common.ChannelStatusEnabled, BaseURL: &upstream.URL}
+			require.NoError(t, db.Save(&channel).Error)
+			ctx := linemanager.ContextWithProbeLimits(context.Background(), linemanager.ProbeLimits{MaxOutputTokens: 64, InputTokenReserve: 4096})
+			ctx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			if tc.callerCancel {
+				go func() {
+					select {
+					case <-started:
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+			}
+			evidence := ProbeManagedChannel(ctx, channel.Id, "gpt-4o")
+			select {
+			case <-started:
+			default:
+				t.Fatalf("probe failed before reaching the local upstream: %s", evidence.Error)
+			}
+			select {
+			case <-cancelled:
+			case <-time.After(time.Second):
+				t.Fatal("managed probe deadline did not cancel its actual upstream connection")
+			}
+			assert.Equal(t, int32(1), calls.Load())
+			assert.Equal(t, tc.callerCancel, evidence.Cancelled, "a probe deadline is a failure; only caller cancellation is excluded from health samples")
+			assert.Equal(t, "upstream", evidence.Attribution)
+			assert.NotEmpty(t, evidence.Error)
+			assert.NotContains(t, evidence.Error, channel.Key)
+			assert.Nil(t, evidence.InputTokens, "an interrupted probe must retain the unknown budget reservation")
+			assert.Nil(t, evidence.OutputTokens)
+			assert.NotEqual(t, "upstream", evidence.UsageSource, "incomplete response cannot prove usage")
+		})
+	}
+}
 
 func TestManagedProbeLimitsSurviveProtocolConversion(t *testing.T) {
 	limits := linemanager.ProbeLimits{MaxOutputTokens: 64, InputTokenReserve: 4096}

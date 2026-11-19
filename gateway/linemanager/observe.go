@@ -41,6 +41,8 @@ type Observer struct {
 	returnedModel      string
 	upstreamRequestID  string
 	upstreamStatus     int
+	retryAfter         time.Duration
+	execution          *attemptExecution
 	outputTokens       *int64
 	estimated          bool
 	truncated          bool
@@ -226,6 +228,9 @@ func (b *observedBody) Read(data []byte) (int, error) {
 		b.o.readUpstream(data[:n])
 	}
 	if err == io.EOF {
+		if b.o.execution != nil {
+			b.o.execution.upstreamDone()
+		}
 		b.o.mu.Lock()
 		if !b.o.stream {
 			b.o.inspect(b.o.upstream.Bytes())
@@ -234,10 +239,17 @@ func (b *observedBody) Read(data []byte) (int, error) {
 	}
 	return n, err
 }
+func (b *observedBody) Close() error {
+	if b.o.execution != nil {
+		b.o.execution.upstreamDone()
+	}
+	return b.ReadCloser.Close()
+}
 func ObserveUpstream(c *gin.Context, response *http.Response) {
 	if o := observation(c); o != nil && response != nil && response.Body != nil {
 		o.mu.Lock()
 		o.upstreamStatus = response.StatusCode
+		o.retryAfter = parseRetryAfter(response.Header.Get("Retry-After"), time.Now())
 		for _, key := range []string{"X-Request-Id", "Request-Id", "X-Amzn-Requestid"} {
 			if value := response.Header.Get(key); value != "" {
 				o.upstreamRequestID = boundedIdentifier(value)
@@ -250,10 +262,17 @@ func ObserveUpstream(c *gin.Context, response *http.Response) {
 			o.stream = true
 			o.mu.Unlock()
 		}
+		if request := RequestOf(c); request != nil && request.execution != nil {
+			o.execution = request.execution
+			o.execution.receivedHeader(o.stream)
+		}
 		response.Body = &observedBody{ReadCloser: response.Body, o: o}
 	}
 }
 func (o *Observer) readUpstream(data []byte) {
+	if o.execution != nil {
+		o.execution.read()
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.firstPacket == nil {

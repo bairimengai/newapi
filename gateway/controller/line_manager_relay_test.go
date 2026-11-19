@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,12 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	service.InitHttpClient()
 	db := modelManagementDB(t, "sqlite", "")
+	connection, err := db.DB()
+	require.NoError(t, err)
+	// Native asynchronous refunds and trace writes share SQLite in this
+	// request-behavior fixture. Cross-connection database contention is covered
+	// by the dedicated persistence/spool contracts.
+	connection.SetMaxOpenConns(1)
 	require.NoError(t, db.AutoMigrate(&model.Token{}, &model.Log{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}, &model.SystemInstance{}, &model.SystemTaskLock{}, &model.UserAccessToken{}))
 	previousManager := linemanager.Default
 	previousCount := constant.CountToken
@@ -67,21 +74,52 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 	var badCalls, goodCalls atomic.Int32
 	var badMode, goodMode atomic.Int32
 	var firstHeldBalance, secondHeldBalance atomic.Int64
+	var upstreamCancelled atomic.Bool
+	var holdStarted, holdRelease chan struct{}
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
 		badCalls.Add(1)
 		var held model.User
 		if assert.NoError(t, db.First(&held, user.Id).Error) {
 			firstHeldBalance.Store(int64(held.Quota))
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if badMode.Load() == 3 {
+			select {
+			case <-r.Context().Done():
+				upstreamCancelled.Store(true)
+			case <-time.After(3 * time.Second):
+			}
+			return
+		}
+		if badMode.Load() == 6 {
+			holdStarted <- struct{}{}
+			<-holdRelease
+		}
+		if badMode.Load() == 5 {
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"retry later"}}`)
+			return
+		}
 		if badMode.Load() == 1 {
 			_, _ = io.WriteString(w, `{"id":"empty","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":" "},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}`)
 			return
 		}
-		if badMode.Load() == 2 {
+		if badMode.Load() == 2 || badMode.Load() == 4 {
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, "data: {\"id\":\"partial\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n")
+			if badMode.Load() == 4 {
+				_, _ = io.WriteString(w, "data: {\"id\":\"partial\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" output\"}}]}\n\n")
+			}
 			w.(http.Flusher).Flush()
+			if badMode.Load() == 4 {
+				select {
+				case <-r.Context().Done():
+					upstreamCancelled.Store(true)
+				case <-time.After(3 * time.Second):
+				}
+			}
 			return
 		}
 		w.WriteHeader(502)
@@ -111,6 +149,9 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 	require.NoError(t, db.Create(&channels).Error)
 	cfg := linemanager.DefaultConfig()
 	cfg.Routing = routekit.Config{Bindings: routekit.Bindings{Global: "daily"}, Lines: []routekit.Line{{ID: "daily", Enabled: true, Budget: routekit.Budget{Candidate: 1, Channel: 1, Line: 2, Total: 2}, Pools: []routekit.Pool{{Alias: "lm-alias", Mode: routekit.Sequential, Channels: []routekit.Channel{{ID: 7201, Enabled: true, Weight: 1, ModelMode: routekit.Rotate, Models: []routekit.Model{{Name: "lm-real", Enabled: true}}}, {ID: 7202, Enabled: true, Weight: 1, ModelMode: routekit.Rotate, Models: []routekit.Model{{Name: "lm-real", Enabled: true}}}}}}}}}
+	// Each independent request must start with the same failing upstream;
+	// equal-priority sequential channels would intentionally rotate first choice.
+	cfg.Routing.Lines[0].Pools[0].Channels[0].Priority = 1
 	_, err = manager.Publish(0, cfg, user.Id, "test")
 	require.NoError(t, err)
 	engine := gin.New()
@@ -171,15 +212,20 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		bad, good       int32
 		stream, success bool
 		attempts        int
+		execution       linemanager.ExecutionConfig
 	}{
-		{"empty-retries", 1, 0, false, true, 2},
-		{"written-stream-stops", 2, 0, true, false, 1},
-		{"exhausted-refunds", 0, 1, false, false, 2},
+		{"empty-retries", 1, 0, false, true, 2, linemanager.ExecutionConfig{}},
+		{"written-stream-stops", 2, 0, true, false, 1, linemanager.ExecutionConfig{}},
+		{"exhausted-refunds", 0, 1, false, false, 2, linemanager.ExecutionConfig{}},
+		{"first-response-timeout-retries", 3, 0, false, true, 2, linemanager.ExecutionConfig{FirstResponseTimeoutMS: 200, DisableBackoff: true}},
+		{"written-stream-idle-stops", 4, 0, true, false, 1, linemanager.ExecutionConfig{StreamIdleTimeoutMS: 200, DisableBackoff: true}},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			badMode.Store(scenario.bad)
+			upstreamCancelled.Store(false)
 			goodMode.Store(scenario.good)
 			badBefore, goodBefore := badCalls.Load(), goodCalls.Load()
+			cfg.Execution = scenario.execution
 			_, err := manager.Publish(manager.Snapshot().Revision, cfg, user.Id, scenario.name)
 			require.NoError(t, err)
 			var userBefore model.User
@@ -200,6 +246,34 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 			require.NoError(t, db.First(&stored, "id = ?", scenario.name).Error)
 			assert.Equal(t, scenario.success, stored.Success, response.Body.String())
 			assert.Equal(t, scenario.attempts, stored.AttemptsCount)
+			if scenario.success {
+				assert.Equal(t, "success", stored.Status)
+			} else if scenario.stream {
+				assert.Equal(t, "interrupted", stored.Status)
+			} else {
+				assert.Equal(t, "failed", stored.Status)
+			}
+			if scenario.bad == 3 || scenario.bad == 4 {
+				assert.True(t, upstreamCancelled.Load(), "attempt deadline must cancel the real upstream HTTP request")
+			}
+			if scenario.name == "first-response-timeout-retries" {
+				var attempts []linemanager.Attempt
+				require.NoError(t, common.UnmarshalJsonStr(string(stored.Payload), &attempts))
+				require.Len(t, attempts, 2)
+				assert.Equal(t, "failure", attempts[0].Quality)
+				assert.Equal(t, "success", attempts[1].Quality)
+				var consumption []model.Log
+				require.Eventually(t, func() bool {
+					_ = db.Where("request_id = ? AND type = ?", scenario.name, model.LogTypeConsume).Find(&consumption).Error
+					return len(consumption) == 1
+				}, 3*time.Second, 10*time.Millisecond)
+				var u model.User
+				var k model.Token
+				require.NoError(t, db.First(&u, user.Id).Error)
+				require.NoError(t, db.First(&k, token.Id).Error)
+				assert.Equal(t, userBefore.Quota-consumption[0].Quota, u.Quota)
+				assert.Equal(t, tokenBefore.RemainQuota-consumption[0].Quota, k.RemainQuota)
+			}
 			if scenario.name == "empty-retries" {
 				var attempts []linemanager.Attempt
 				require.NoError(t, common.UnmarshalJsonStr(string(stored.Payload), &attempts))
@@ -237,4 +311,188 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 			}
 		})
 	}
+	t.Run("retry-after-wait-cancel-refunds", func(t *testing.T) {
+		cfg.Execution = linemanager.ExecutionConfig{DisableBackoff: true}
+		_, err := manager.Publish(manager.Snapshot().Revision, cfg, user.Id, "retry-after cancellation")
+		require.NoError(t, err)
+		badMode.Store(5)
+		goodMode.Store(0)
+		badBefore, goodBefore := badCalls.Load(), goodCalls.Load()
+		var before model.User
+		var beforeToken model.Token
+		require.NoError(t, db.First(&before, user.Id).Error)
+		require.NoError(t, db.First(&beforeToken, token.Id).Error)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"lm-alias","messages":[{"role":"user","content":"hello"}],"max_tokens":8}`)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+		req.Header.Set("X-Test-Request-Id", "retry-after-cancel")
+		response := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() { engine.ServeHTTP(response, req); close(done) }()
+		require.Eventually(t, func() bool {
+			var trace linemanager.Trace
+			if db.First(&trace, "id = ?", "retry-after-cancel").Error != nil || trace.Status != "running" || trace.AttemptsCount != 1 {
+				return false
+			}
+			var attempts []linemanager.Attempt
+			return common.UnmarshalJsonStr(string(trace.Payload), &attempts) == nil && len(attempts) == 1 && attempts[0].Phase == "completed" && attempts[0].Status == http.StatusTooManyRequests
+		}, 3*time.Second, 10*time.Millisecond, "first attempt must be recorded while Retry-After prevents the next dispatch")
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("retry wait did not stop on caller cancellation")
+		}
+		assert.Equal(t, int32(1), badCalls.Load()-badBefore)
+		assert.Equal(t, goodBefore, goodCalls.Load())
+		var trace linemanager.Trace
+		require.NoError(t, db.First(&trace, "id = ?", "retry-after-cancel").Error)
+		assert.Equal(t, "cancelled", trace.Status)
+		require.Eventually(t, func() bool {
+			var after model.User
+			var afterToken model.Token
+			_ = db.First(&after, user.Id).Error
+			_ = db.First(&afterToken, token.Id).Error
+			return after.Quota == before.Quota && afterToken.RemainQuota == beforeToken.RemainQuota
+		}, 3*time.Second, 10*time.Millisecond)
+		var consumed int64
+		require.NoError(t, db.Model(&model.Log{}).Where("request_id = ? AND type = ?", "retry-after-cancel", model.LogTypeConsume).Count(&consumed).Error)
+		assert.Zero(t, consumed)
+	})
+	t.Run("channel-admission-rejection-refunds", func(t *testing.T) {
+		cfg.Execution = linemanager.ExecutionConfig{MaxInflightPerChannel: 1, DisableBackoff: true}
+		_, err := manager.Publish(manager.Snapshot().Revision, cfg, user.Id, "admission fixture")
+		require.NoError(t, err)
+		badMode.Store(6)
+		goodMode.Store(0)
+		holdStarted = make(chan struct{}, 2)
+		holdRelease = make(chan struct{})
+		released := false
+		defer func() {
+			if !released {
+				close(holdRelease)
+			}
+		}()
+		makeRequest := func(id string) *http.Request {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"lm-alias","messages":[{"role":"user","content":"hello"}],"max_tokens":8}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+			req.Header.Set("X-Test-Request-Id", id)
+			return req
+		}
+		badBefore, goodBefore := badCalls.Load(), goodCalls.Load()
+		first := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() { engine.ServeHTTP(first, makeRequest("admission-first")); close(done) }()
+		select {
+		case <-holdStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("first upstream dispatch did not start")
+		}
+		var beforeUser model.User
+		var beforeToken model.Token
+		require.NoError(t, db.First(&beforeUser, user.Id).Error)
+		require.NoError(t, db.First(&beforeToken, token.Id).Error)
+		second := httptest.NewRecorder()
+		engine.ServeHTTP(second, makeRequest("admission-rejected"))
+		assert.Equal(t, http.StatusServiceUnavailable, second.Code, second.Body.String())
+		assert.Equal(t, int32(1), badCalls.Load()-badBefore)
+		assert.Equal(t, goodBefore, goodCalls.Load())
+		require.Eventually(t, func() bool {
+			var u model.User
+			var k model.Token
+			_ = db.First(&u, user.Id).Error
+			_ = db.First(&k, token.Id).Error
+			return u.Quota == beforeUser.Quota && k.RemainQuota == beforeToken.RemainQuota
+		}, 3*time.Second, 10*time.Millisecond, "admission rejection must refund only its own reservation")
+		var consumption int64
+		require.NoError(t, db.Model(&model.Log{}).Where("request_id = ? AND type = ?", "admission-rejected", model.LogTypeConsume).Count(&consumption).Error)
+		assert.Zero(t, consumption)
+		var rejected linemanager.Trace
+		require.NoError(t, db.First(&rejected, "id = ?", "admission-rejected").Error)
+		assert.Zero(t, rejected.AttemptsCount)
+		assert.Equal(t, "failed", rejected.Status)
+		close(holdRelease)
+		released = true
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("admitted request did not finish")
+		}
+		assert.Equal(t, http.StatusOK, first.Code, first.Body.String())
+		assert.Equal(t, int32(1), goodCalls.Load()-goodBefore)
+	})
+	t.Run("queued-channel-manual-stop-prevents-dispatch", func(t *testing.T) {
+		cfg.Execution = linemanager.ExecutionConfig{MaxInflightPerChannel: 1, MaxQueuedPerChannel: 1, QueueTimeoutMS: 3000, DisableBackoff: true}
+		_, err := manager.Publish(manager.Snapshot().Revision, cfg, user.Id, "queue revalidation fixture")
+		require.NoError(t, err)
+		badMode.Store(6)
+		goodMode.Store(0)
+		holdStarted = make(chan struct{}, 2)
+		holdRelease = make(chan struct{})
+		released := false
+		defer func() {
+			if !released {
+				close(holdRelease)
+			}
+		}()
+		makeRequest := func(id string) *http.Request {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"lm-alias","messages":[{"role":"user","content":"hello"}],"max_tokens":8}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+			req.Header.Set("X-Test-Request-Id", id)
+			return req
+		}
+		var before model.User
+		var beforeToken model.Token
+		require.NoError(t, db.First(&before, user.Id).Error)
+		require.NoError(t, db.First(&beforeToken, token.Id).Error)
+		badBefore, goodBefore := badCalls.Load(), goodCalls.Load()
+		first, second := httptest.NewRecorder(), httptest.NewRecorder()
+		firstDone, secondDone := make(chan struct{}), make(chan struct{})
+		go func() { engine.ServeHTTP(first, makeRequest("queue-first")); close(firstDone) }()
+		select {
+		case <-holdStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("first upstream did not start")
+		}
+		go func() { engine.ServeHTTP(second, makeRequest("queue-stopped")); close(secondDone) }()
+		require.Eventually(t, func() bool { return manager.ExecutionStatus()["channel_queued"].(int) == 1 }, 3*time.Second, 10*time.Millisecond)
+		require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 7201).Update("status", common.ChannelStatusManuallyDisabled).Error)
+		close(holdRelease)
+		released = true
+		select {
+		case <-secondDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("queued request did not finish after manual stop")
+		}
+		select {
+		case <-firstDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("first request did not finish")
+		}
+		assert.Equal(t, http.StatusServiceUnavailable, second.Code, second.Body.String())
+		assert.Equal(t, http.StatusOK, first.Code, first.Body.String())
+		assert.Equal(t, int32(1), badCalls.Load()-badBefore, "queued request must not call the manually stopped upstream")
+		assert.Equal(t, int32(1), goodCalls.Load()-goodBefore)
+		var stopped linemanager.Trace
+		require.NoError(t, db.First(&stopped, "id = ?", "queue-stopped").Error)
+		assert.Zero(t, stopped.AttemptsCount)
+		assert.Equal(t, "failed", stopped.Status)
+		var consumed []model.Log
+		require.Eventually(t, func() bool {
+			_ = db.Where("request_id IN ? AND type = ?", []string{"queue-first", "queue-stopped"}, model.LogTypeConsume).Find(&consumed).Error
+			return len(consumed) == 1
+		}, 3*time.Second, 10*time.Millisecond)
+		assert.Equal(t, "queue-first", consumed[0].RequestId)
+		var after model.User
+		var afterToken model.Token
+		require.NoError(t, db.First(&after, user.Id).Error)
+		require.NoError(t, db.First(&afterToken, token.Id).Error)
+		assert.Equal(t, before.Quota-consumed[0].Quota, after.Quota)
+		assert.Equal(t, beforeToken.RemainQuota-consumed[0].Quota, afterToken.RemainQuota)
+		require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 7201).Update("status", common.ChannelStatusEnabled).Error)
+	})
 }

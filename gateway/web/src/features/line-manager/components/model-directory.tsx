@@ -28,6 +28,7 @@ import { Input } from '@/components/ui/input'
 import { formatNumber } from '@/lib/format'
 
 import type { Config, NativeChannel } from '../types'
+import { RuntimeHealth } from './runtime-health'
 
 export function ModelDirectory(props: { channels: NativeChannel[] }) {
   const { t } = useTranslation()
@@ -134,6 +135,12 @@ export function ModelDirectory(props: { channels: NativeChannel[] }) {
                         )
                         .join(' → ')}
                     </p>
+                    <RuntimeHealth
+                      line={line}
+                      config={form.getValues()}
+                      channelID={channel.id}
+                      alias={pool.alias}
+                    />
                     <p className='text-muted-foreground mt-1 text-xs'>
                       {channel.model_mode === 'rotate'
                         ? t('Rotate upstream models')

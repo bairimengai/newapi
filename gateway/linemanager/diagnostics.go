@@ -14,10 +14,14 @@ import (
 // Disabled by default on upgrades; administrators preview the affected range
 // before enabling expiry. Native bills, versions and health state are excluded.
 type DiagnosticsConfig struct {
-	Enabled     bool `json:"enabled"`
-	DetailDays  int  `json:"detail_days"`
-	SummaryDays int  `json:"summary_days"`
-	BatchSize   int  `json:"batch_size"`
+	Enabled          bool `json:"enabled"`
+	DetailDays       int  `json:"detail_days"`
+	SummaryDays      int  `json:"summary_days"`
+	BatchSize        int  `json:"batch_size"`
+	ProbeDays        int  `json:"probe_days"`
+	NotificationDays int  `json:"notification_days"`
+	HealthWindowDays int  `json:"health_window_days"`
+	MaintenanceDays  int  `json:"maintenance_days"`
 }
 
 func DefaultDiagnostics() DiagnosticsConfig {
@@ -36,6 +40,11 @@ func (d DiagnosticsConfig) effective() DiagnosticsConfig {
 	return d
 }
 func (d DiagnosticsConfig) Validate() error {
+	for _, days := range []int{d.ProbeDays, d.NotificationDays, d.HealthWindowDays, d.MaintenanceDays} {
+		if days < 0 || days > 3650 {
+			return errors.New("archive retention must be zero (retain) or up to 3650 days")
+		}
+	}
 	d = d.effective()
 	if d.DetailDays < 1 || d.DetailDays > 3650 || d.SummaryDays < d.DetailDays || d.SummaryDays > 3650 || d.BatchSize < 1 || d.BatchSize > 2000 {
 		return errors.New("invalid diagnostic retention or batch size")
@@ -104,10 +113,14 @@ func (m *Manager) BackfillAttempts(limit int) (int, error) {
 }
 
 type RetentionPreview struct {
-	DetailBefore  int64 `json:"detail_before"`
-	SummaryBefore int64 `json:"summary_before"`
-	Details       int64 `json:"details"`
-	Summaries     int64 `json:"summaries"`
+	ProbeTasks        int64 `json:"probe_tasks"`
+	NotificationCases int64 `json:"notification_cases"`
+	HealthWindows     int64 `json:"health_windows"`
+	MaintenanceRuns   int64 `json:"maintenance_runs"`
+	DetailBefore      int64 `json:"detail_before"`
+	SummaryBefore     int64 `json:"summary_before"`
+	Details           int64 `json:"details"`
+	Summaries         int64 `json:"summaries"`
 }
 
 func (m *Manager) RetentionPreview(d DiagnosticsConfig, now time.Time) (RetentionPreview, error) {
@@ -122,7 +135,21 @@ func (m *Manager) RetentionPreview(d DiagnosticsConfig, now time.Time) (Retentio
 	if err := q.Session(&gorm.Session{}).Where("created_at < ? AND (details_expired = ? OR details_expired IS NULL)", p.DetailBefore, false).Count(&p.Details).Error; err != nil {
 		return p, err
 	}
-	return p, q.Where("created_at < ?", p.SummaryBefore).Count(&p.Summaries).Error
+	if err := q.Where("created_at < ?", p.SummaryBefore).Count(&p.Summaries).Error; err != nil {
+		return p, err
+	}
+	for _, item := range []struct {
+		kind  string
+		days  int
+		count *int64
+	}{{"probes", d.ProbeDays, &p.ProbeTasks}, {"notifications", d.NotificationDays, &p.NotificationCases}, {"windows", d.HealthWindowDays, &p.HealthWindows}, {"maintenance", d.MaintenanceDays, &p.MaintenanceRuns}} {
+		if item.days > 0 {
+			if err := archiveQuery(m.db.WithContext(ctx), item.kind, now.Add(-time.Duration(item.days)*24*time.Hour).Unix()).Count(item.count).Error; err != nil {
+				return p, err
+			}
+		}
+	}
+	return p, nil
 }
 
 func (m *Manager) CleanDiagnostics(d DiagnosticsConfig, now time.Time) (int, error) {
@@ -170,7 +197,11 @@ func (m *Manager) CleanDiagnostics(d DiagnosticsConfig, now time.Time) (int, err
 		}
 		return nil
 	})
-	return len(rows), err
+	if err != nil {
+		return 0, err
+	}
+	archived, err := m.cleanArchives(db, d, now)
+	return len(rows) + archived, err
 }
 
 func (m *Manager) RunDiagnosticMaintenance() {
@@ -189,29 +220,38 @@ func (m *Manager) RunDiagnosticMaintenance() {
 		run.Error = "diagnostic maintenance failed; inspect server logs"
 		common.SysError("line diagnostics maintenance: " + err.Error())
 	}
-	if e := m.db.Create(&run).Error; e != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if e := m.db.WithContext(ctx).Create(&run).Error; e != nil {
 		common.SysError("line maintenance audit write failed: " + e.Error())
 	}
 }
 
 func RegisterDiagnostics(group *gin.RouterGroup) {
 	group.GET("/diagnostics", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		defer cancel()
+		db := Default.db.WithContext(ctx)
+		// Disk compensation is still observable during a database outage.
+		degraded := func() {
+			ok(c, gin.H{"database_available": false, "pending_backfill": nil, "retention": nil, "runs": []MaintenanceRun{}, "spool": Default.SpoolStatus(), "execution": Default.ExecutionStatus()})
+		}
 		var pending int64
-		if err := Default.db.Model(&Trace{}).Where("attempts_indexed = ? OR attempts_indexed IS NULL", false).Count(&pending).Error; err != nil {
-			fail(c, err)
+		if err := db.Model(&Trace{}).Where("attempts_indexed = ? OR attempts_indexed IS NULL", false).Count(&pending).Error; err != nil {
+			degraded()
 			return
 		}
 		var runs []MaintenanceRun
-		if err := Default.db.Order("id DESC").Limit(100).Find(&runs).Error; err != nil {
-			fail(c, err)
+		if err := db.Order("id DESC").Limit(100).Find(&runs).Error; err != nil {
+			degraded()
 			return
 		}
 		preview, err := Default.RetentionPreview(Default.Snapshot().Config.Diagnostics, time.Now())
 		if err != nil {
-			fail(c, err)
+			degraded()
 			return
 		}
-		ok(c, gin.H{"pending_backfill": pending, "retention": preview, "runs": runs, "spool": Default.SpoolStatus()})
+		ok(c, gin.H{"database_available": true, "pending_backfill": pending, "retention": preview, "runs": runs, "spool": Default.SpoolStatus(), "execution": Default.ExecutionStatus()})
 	})
 	group.POST("/diagnostics/preview", func(c *gin.Context) {
 		var d DiagnosticsConfig

@@ -77,6 +77,31 @@ afterEach(() => {
 })
 
 describe('routing quick operations', () => {
+  it('shows a runtime penalty even when the line configuration remains enabled', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+      data: {
+        success: true,
+        data: String(url).endsWith('/states')
+          ? [
+              {
+                key: 'model:1:model-one',
+                scope: 'model',
+                channel_id: 1,
+                model: 'model-one',
+                status: 'disabled',
+                reason: 'output_tokens_below_minimum',
+              },
+            ]
+          : { items: [], total: 0 },
+      },
+    }))
+    const user = await renderEditor()
+    await user.click(screen.getByRole('tab', { name: 'Quick operations' }))
+    expect(await screen.findByText('Runtime health')).toBeInTheDocument()
+    expect(
+      await screen.findByText('output_tokens_below_minimum')
+    ).toBeInTheDocument()
+  })
   it('copies an independent line without copying bindings or changing original models', () => {
     const original = configFixture()
     const copy = copyLine(original, 'daily')
@@ -195,7 +220,7 @@ describe('routing quick operations', () => {
           name: 'Ops',
           enabled: true,
           recipients: ['ops@example.com'],
-          events: ['disabled'],
+          events: ['automatic_penalty'],
         },
       ],
       events: [],

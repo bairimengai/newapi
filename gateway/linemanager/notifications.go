@@ -1,6 +1,7 @@
 package linemanager
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -33,16 +34,17 @@ type NotificationGroup struct {
 // Incident remains the immutable state/switch evidence. Cases, logical messages,
 // and SMTP attempts are separate so mail aggregation never removes evidence.
 type NotificationCase struct {
-	ID          string `gorm:"primaryKey;size:64" json:"id"`
-	Identity    string `gorm:"index;size:64" json:"-"`
-	EntityKey   string `gorm:"type:text" json:"entity_key"`
-	RuleVersion int64  `json:"rule_version"`
-	ActiveEpoch uint64 `json:"active_epoch"`
-	Status      string `gorm:"size:30" json:"status"`
-	CreatedAt   int64  `json:"created_at"`
-	UpdatedAt   int64  `json:"updated_at"`
-	LastEventID uint64 `json:"last_event_id"`
-	EventCount  int64  `json:"event_count"`
+	ID             string `gorm:"primaryKey;size:64" json:"id"`
+	Identity       string `gorm:"index;size:64" json:"-"`
+	EntityKey      string `gorm:"type:text" json:"entity_key"`
+	RuleVersion    int64  `json:"rule_version"`
+	ActiveEpoch    uint64 `json:"active_epoch"`
+	Status         string `gorm:"size:30" json:"status"`
+	CreatedAt      int64  `json:"created_at"`
+	UpdatedAt      int64  `json:"updated_at"`
+	LastEventID    uint64 `json:"last_event_id"`
+	EventCount     int64  `json:"event_count"`
+	DetailsExpired bool   `json:"details_expired"`
 }
 type NotificationCaseEvent struct {
 	IncidentID uint64 `gorm:"primaryKey;autoIncrement:false" json:"incident_id"`
@@ -88,6 +90,21 @@ type NotificationResend struct {
 	NotificationID uint64
 }
 
+// A durable event ID makes an uncertain DB commit and subsequent disk replay
+// idempotent without conflating separate attempts within the same request.
+type IncidentReceipt struct {
+	ID          string `gorm:"primaryKey;size:64"`
+	IncidentID  uint64
+	Fingerprint string `gorm:"size:64"`
+}
+type NotificationCaseEpoch struct {
+	ID     string `gorm:"primaryKey;size:64"`
+	CaseID string `gorm:"index;size:64"`
+}
+
+func (IncidentReceipt) TableName() string       { return "line_manager_incident_receipts" }
+func (NotificationCaseEpoch) TableName() string { return "line_manager_notification_case_epochs" }
+
 func (NotificationCase) TableName() string      { return "line_manager_notification_cases" }
 func (NotificationCaseEvent) TableName() string { return "line_manager_notification_case_events" }
 func (Notification) TableName() string          { return "line_manager_notifications" }
@@ -96,7 +113,50 @@ func (NotificationDelivery) TableName() string  { return "line_manager_notificat
 func (NotificationCursor) TableName() string    { return "line_manager_notification_cursors" }
 func (NotificationResend) TableName() string    { return "line_manager_notification_resends" }
 func notificationModels() []any {
-	return []any{&NotificationCase{}, &NotificationCaseEvent{}, &Notification{}, &NotificationEvent{}, &NotificationDelivery{}, &NotificationCursor{}, &NotificationResend{}}
+	return []any{&NotificationCase{}, &NotificationCaseEvent{}, &Notification{}, &NotificationEvent{}, &NotificationDelivery{}, &NotificationCursor{}, &NotificationResend{}, &IncidentReceipt{}, &NotificationCaseEpoch{}}
+}
+
+var notificationEventKinds = []string{"automatic_penalty", "request_switch", "no_backup", "recovered", "force_enabled", "force_cancelled", "force_expired", "manual_disable", "manual_enable", "statistics_restarted", "probe_requested"}
+
+func canonicalNotificationEvent(kind string) string {
+	switch kind {
+	case "disabled":
+		return "automatic_penalty"
+	case "fault_switch":
+		return "request_switch"
+	default:
+		return kind
+	}
+}
+
+// NormalizeNotificationSubscriptions migrates the two historical UI aliases.
+// Unknown names are kept so validation can report them, never silently removed.
+func NormalizeNotificationSubscriptions(cfg *Config) {
+	normalize := func(events []string) []string {
+		result := make([]string, 0, len(events))
+		for _, event := range events {
+			event = canonicalNotificationEvent(event)
+			if !slices.Contains(result, event) {
+				result = append(result, event)
+			}
+		}
+		return result
+	}
+	cfg.Notifications.Events = normalize(cfg.Notifications.Events)
+	for i := range cfg.Notifications.Groups {
+		cfg.Notifications.Groups[i].Events = normalize(cfg.Notifications.Groups[i].Events)
+	}
+}
+func notificationSubscribed(events []string, kind string) bool {
+	if len(events) == 0 {
+		return true
+	}
+	for _, event := range events {
+		if canonicalNotificationEvent(event) == kind {
+			return true
+		}
+	}
+	return false
 }
 
 func validateNotifications(cfg NotificationsConfig) error {
@@ -112,8 +172,8 @@ func validateNotifications(cfg NotificationsConfig) error {
 		}
 		seen[group.ID] = true
 		for _, event := range group.Events {
-			if !regexp.MustCompile(`^[a-z_]{1,40}$`).MatchString(event) {
-				return errors.New("invalid notification event subscription")
+			if !slices.Contains(notificationEventKinds, canonicalNotificationEvent(event)) {
+				return fmt.Errorf("unknown notification event subscription: %s", safeIncidentText(event))
 			}
 		}
 		for _, address := range group.Recipients {
@@ -136,7 +196,7 @@ func notificationGroups(cfg NotificationsConfig, kind string) []NotificationGrou
 	}
 	all := append([]NotificationGroup{{ID: "default", Name: "default", Enabled: true, Recipients: cfg.Recipients, Events: cfg.Events}}, cfg.Groups...)
 	for _, g := range all {
-		if g.Enabled && len(g.Recipients) > 0 && (len(g.Events) == 0 || slices.Contains(g.Events, kind)) {
+		if g.Enabled && len(g.Recipients) > 0 && notificationSubscribed(g.Events, kind) {
 			groups = append(groups, g)
 		}
 	}
@@ -250,15 +310,14 @@ func (m *Manager) RecordSwitchWithContext(requestID string, previous, current At
 		Epoch       uint64  `json:"epoch"`
 		RuleVersion int64   `json:"rule_version"`
 	}{previous, current, "同一请求发生实际候选切换；本次尝试结果单独列出，不代表之后的最终请求结果。", entityKey, epoch, revision})
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	cfg := m.snapshot.Config.Notifications
-	incident := Incident{CreatedAt: time.Now().Unix(), Kind: "request_switch", Key: fmt.Sprintf("channel:%d", previous.ChannelID), RequestID: requestID, Detail: LargeText(detail), Delivery: "disabled", NextAttempt: time.Now().Unix()}
+	cfg := m.Snapshot().Config.Notifications
+	incident := Incident{CreatedAt: time.Now().Unix(), Kind: "request_switch", Key: entityKey, RequestID: requestID, Detail: LargeText(detail), Delivery: "disabled", NextAttempt: time.Now().Unix()}
 	if err := prepareIncident(&incident, cfg); err != nil {
 		common.SysError("line manager switch notification: " + err.Error())
 		return
 	}
-	if err := m.db.Create(&incident).Error; err != nil {
+	eventID := notificationHash(fmt.Sprintf("switch:%s:%d:%d:%s:%s:%d:%d:%s:%s", requestID, previous.Number, previous.ChannelID, previous.LineID, previous.Model, current.Number, current.ChannelID, current.LineID, current.Model))
+	if err := m.persistIncident(eventID, incident); err != nil {
 		common.SysError("line manager switch incident: " + err.Error())
 	}
 }
@@ -284,9 +343,46 @@ func (m *Manager) RecordNoBackupWithContext(requestID, key, reason string, epoch
 		common.SysError("line manager no-backup notification: " + err.Error())
 		return
 	}
-	if err := m.db.Create(&incident).Error; err != nil {
+	eventID := notificationHash("no_backup:" + requestID)
+	if err := m.persistIncident(eventID, incident); err != nil {
 		common.SysError("line manager no-backup event: " + err.Error())
 	}
+}
+
+func (m *Manager) restoreIncident(eventID string, incident Incident) error {
+	if len(eventID) != 64 || !slices.Contains(notificationEventKinds, incident.Kind) || incident.RequestID == "" {
+		return fmt.Errorf("%w: invalid durable incident identity", ErrDiagnosticConflict)
+	}
+	fingerprint := notificationHash(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s", incident.Kind, incident.Key, incident.RequestID, incident.Detail, incident.Recipients))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		receipt := IncidentReceipt{ID: eventID, Fingerprint: fingerprint}
+		claim := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&receipt)
+		if claim.Error != nil {
+			return claim.Error
+		}
+		if claim.RowsAffected == 0 {
+			if err := tx.First(&receipt, "id = ?", eventID).Error; err != nil {
+				return err
+			}
+			if receipt.Fingerprint != fingerprint {
+				return fmt.Errorf("%w: durable incident identity already has different evidence", ErrDiagnosticConflict)
+			}
+			return nil
+		}
+		incident.ID = 0
+		if err := tx.Create(&incident).Error; err != nil {
+			return err
+		}
+		return tx.Model(&IncidentReceipt{}).Where("id = ?", eventID).Update("incident_id", incident.ID).Error
+	})
+}
+func (m *Manager) persistIncident(eventID string, incident Incident) error {
+	if err := m.restoreIncident(eventID, incident); err == nil {
+		return nil
+	}
+	return m.enqueueSpool(traceSpoolEnvelope{Version: 2, Kind: "incident", EventID: eventID, CreatedAt: time.Now().Unix(), Incident: &incident, Recipients: incident.Recipients}, "")
 }
 
 func incidentMail(incident Incident) (string, string) {
@@ -368,7 +464,20 @@ func associateNotificationCase(tx *gorm.DB, event Incident) (NotificationCase, e
 	var item NotificationCase
 	err := gorm.ErrRecordNotFound
 	if detail.Epoch > 0 && version > 0 {
-		err = tx.Where("identity = ? AND active_epoch IN ? AND status <> ?", identity, epochs, "resolved").Order("last_event_id DESC").First(&item).Error
+		err = tx.Where("identity = ? AND active_epoch IN ? AND status <> ? AND (details_expired = ? OR details_expired IS NULL)", identity, epochs, "resolved", false).Order("last_event_id DESC").First(&item).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			var link NotificationCaseEpoch
+			err = tx.First(&link, "id = ?", notificationHash(fmt.Sprintf("%s:%d", identity, detail.Epoch))).Error
+			if err == nil {
+				err = tx.First(&item, "id = ? AND (details_expired = ? OR details_expired IS NULL)", link.CaseID, false).Error
+			}
+			// A switch after recovery belongs to a new incident even when the
+			// health epoch has not advanced again. Earlier-epoch delayed evidence
+			// can still join its original resolved incident.
+			if err == nil && item.Status == "resolved" && detail.Epoch >= item.ActiveEpoch && (event.Kind == "request_switch" || event.Kind == "no_backup") {
+				err = gorm.ErrRecordNotFound
+			}
+		}
 	}
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return item, err
@@ -376,20 +485,29 @@ func associateNotificationCase(tx *gorm.DB, event Incident) (NotificationCase, e
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		item = NotificationCase{ID: notificationHash(fmt.Sprintf("%s:%d:%d", identity, detail.Epoch, event.ID)), Identity: identity, EntityKey: entity, RuleVersion: version, CreatedAt: event.CreatedAt, Status: "open"}
 	}
-	item.ActiveEpoch = detail.Epoch
-	item.UpdatedAt = event.CreatedAt
+	late := detail.Epoch < item.ActiveEpoch
+	item.ActiveEpoch = max(item.ActiveEpoch, detail.Epoch)
+	item.UpdatedAt = max(item.UpdatedAt, event.CreatedAt)
 	item.LastEventID = event.ID
 	item.EventCount++
-	switch detail.After {
-	case healthkit.Available:
-		if detail.Before != healthkit.Available && detail.Before != "" {
-			item.Status = "resolved"
+	if !late {
+		switch detail.After {
+		case healthkit.Available:
+			if detail.Before != healthkit.Available && detail.Before != "" {
+				item.Status = "resolved"
+			}
+		case healthkit.Forced:
+			item.Status = "forced"
 		}
-	case healthkit.Forced:
-		item.Status = "forced"
 	}
 	if err := tx.Save(&item).Error; err != nil {
 		return item, err
+	}
+	if detail.Epoch > 0 && version > 0 {
+		link := NotificationCaseEpoch{ID: notificationHash(fmt.Sprintf("%s:%d", identity, detail.Epoch)), CaseID: item.ID}
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&link).Error; err != nil {
+			return item, err
+		}
 	}
 	return item, tx.Create(&NotificationCaseEvent{IncidentID: event.ID, CaseID: item.ID}).Error
 }
@@ -397,102 +515,130 @@ func associateNotificationCase(tx *gorm.DB, event Incident) (NotificationCase, e
 // Bounded ingestion decouples state transactions from message rendering/SMTP.
 // Cursor and all derived records commit together, so restart cannot skip events.
 func (m *Manager) queueNotifications(now time.Time) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return m.queueNotificationsContext(ctx, now)
+}
+
+// Each event and cursor advance commits independently. A slow batch cannot
+// repeatedly roll back earlier events when the per-tick budget expires.
+func (m *Manager) queueNotificationsContext(ctx context.Context, now time.Time) error {
+	m.maintenanceMu.Lock()
+	defer m.maintenanceMu.Unlock()
+	db := m.db.WithContext(ctx)
 	cfg := m.Snapshot().Config.Notifications
 	window := cfg.MergeWindowSeconds
 	if window == 0 {
 		window = 300
 	}
-	return m.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&NotificationCursor{ID: 1}).Error; err != nil {
-			return err
-		}
-		var cursor NotificationCursor
-		if err := tx.First(&cursor, 1).Error; err != nil {
-			return err
-		}
-		var events []Incident
-		if err := tx.Where("id > ?", cursor.LastID).Order("id ASC").Limit(100).Find(&events).Error; err != nil {
-			return err
-		}
-		if len(events) == 0 {
-			return nil
-		}
-		for _, event := range events {
-			item, err := associateNotificationCase(tx, event)
-			if err != nil {
+	for processed := 0; processed < 100; processed++ {
+		empty := false
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&NotificationCursor{ID: 1}).Error; err != nil {
 				return err
 			}
-			// Already sent v1.4 records are evidence, never silently replayed.
-			if event.Delivery != "pending" && event.Delivery != "sending" {
-				continue
+			var cursor NotificationCursor
+			if err := tx.First(&cursor, 1).Error; err != nil {
+				return err
 			}
-			groups, err := decodeIncidentGroups(event.Recipients)
-			if err != nil {
-				if err = tx.Model(&Incident{}).Where("id = ?", event.ID).Updates(map[string]any{"delivery": "failed", "last_error": "invalid recipient snapshot"}).Error; err != nil {
-					return err
-				}
-				continue
+			var events []Incident
+			if err := tx.Where("id > ?", cursor.LastID).Order("id ASC").Limit(1).Find(&events).Error; err != nil {
+				return err
 			}
-			for _, group := range groups {
-				recipients := slices.Clone(group.Recipients)
-				slices.Sort(recipients)
-				recipients = slices.Compact(recipients)
-				encoded, err := common.Marshal(recipients)
+			if len(events) == 0 {
+				empty = true
+				return nil
+			}
+			for _, event := range events {
+				item, err := associateNotificationCase(tx, event)
 				if err != nil {
 					return err
 				}
-				var notification Notification
-				err = gorm.ErrRecordNotFound
-				if event.Kind != "no_backup" && event.Tries == 0 {
-					err = tx.Where("case_id = ? AND group_id = ? AND status = ? AND tries = 0 AND due_at > ? AND recipients = ? AND resend_of = 0", item.ID, group.ID, "pending", now.Unix(), string(encoded)).Order("id DESC").First(&notification).Error
+				// Already sent v1.4 records are evidence, never silently replayed.
+				if event.Delivery != "pending" && event.Delivery != "sending" {
+					continue
 				}
-				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-					return err
-				}
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					var previous int64
-					if err = tx.Model(&Notification{}).Where("case_id = ? AND group_id = ?", item.ID, group.ID).Count(&previous).Error; err != nil {
+				groups, err := decodeIncidentGroups(event.Recipients)
+				if err != nil {
+					if err = tx.Model(&Incident{}).Where("id = ?", event.ID).Updates(map[string]any{"delivery": "failed", "last_error": "invalid recipient snapshot"}).Error; err != nil {
 						return err
 					}
-					due := now.Unix()
-					if previous > 0 && event.Kind != "no_backup" {
-						due = now.Add(time.Duration(window) * time.Second).Unix()
-					}
-					// Preserve the old outbox's retry budget and cooldown on upgrade.
-					// Its pre-upgrade attempts have no invented per-attempt history.
-					if event.Tries > 0 || event.Delivery == "sending" {
-						due = max(due, event.NextAttempt)
-					}
-					notification = Notification{CaseID: item.ID, GroupID: group.ID, CreatedAt: now.Unix(), DueAt: due, Status: "pending", Recipients: LargeText(encoded), Tries: event.Tries, LastError: event.LastError}
+					continue
 				}
-				notification.EventCount++
-				if err = tx.Save(&notification).Error; err != nil {
-					return err
+				for _, group := range groups {
+					recipients := slices.Clone(group.Recipients)
+					slices.Sort(recipients)
+					recipients = slices.Compact(recipients)
+					encoded, err := common.Marshal(recipients)
+					if err != nil {
+						return err
+					}
+					var notification Notification
+					err = gorm.ErrRecordNotFound
+					if event.Kind != "no_backup" && event.Tries == 0 {
+						err = tx.Where("case_id = ? AND group_id = ? AND status = ? AND tries = 0 AND due_at > ? AND recipients = ? AND resend_of = 0", item.ID, group.ID, "pending", now.Unix(), string(encoded)).Order("id DESC").First(&notification).Error
+					}
+					if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+						return err
+					}
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						var previous int64
+						if err = tx.Model(&Notification{}).Where("case_id = ? AND group_id = ?", item.ID, group.ID).Count(&previous).Error; err != nil {
+							return err
+						}
+						due := now.Unix()
+						if previous > 0 && event.Kind != "no_backup" {
+							due = now.Add(time.Duration(window) * time.Second).Unix()
+						}
+						// Preserve the old outbox's retry budget and cooldown on upgrade.
+						// Its pre-upgrade attempts have no invented per-attempt history.
+						if event.Tries > 0 || event.Delivery == "sending" {
+							due = max(due, event.NextAttempt)
+						}
+						notification = Notification{CaseID: item.ID, GroupID: group.ID, CreatedAt: now.Unix(), DueAt: due, Status: "pending", Recipients: LargeText(encoded), Tries: event.Tries, LastError: event.LastError}
+					}
+					notification.EventCount++
+					if err = tx.Save(&notification).Error; err != nil {
+						return err
+					}
+					link := NotificationEvent{ID: notificationHash(fmt.Sprintf("%d:%s", event.ID, group.ID)), IncidentID: event.ID, NotificationID: notification.ID}
+					if err = tx.Create(&link).Error; err != nil {
+						return err
+					}
 				}
-				link := NotificationEvent{ID: notificationHash(fmt.Sprintf("%d:%s", event.ID, group.ID)), IncidentID: event.ID, NotificationID: notification.ID}
-				if err = tx.Create(&link).Error; err != nil {
+				if err = tx.Model(&Incident{}).Where("id = ?", event.ID).Update("delivery", "queued").Error; err != nil {
 					return err
 				}
 			}
-			if err = tx.Model(&Incident{}).Where("id = ?", event.ID).Update("delivery", "queued").Error; err != nil {
-				return err
+			result := tx.Model(&NotificationCursor{}).Where("id = ? AND last_id = ?", 1, cursor.LastID).Update("last_id", events[len(events)-1].ID)
+			if result.Error != nil {
+				return result.Error
 			}
+			if result.RowsAffected != 1 {
+				return ErrConflict
+			}
+			return nil
+		})
+		if err != nil {
+			if ctx.Err() != nil && processed > 0 {
+				return nil
+			}
+			return err
 		}
-		result := tx.Model(&NotificationCursor{}).Where("id = ? AND last_id = ?", 1, cursor.LastID).Update("last_id", events[len(events)-1].ID)
-		if result.Error != nil {
-			return result.Error
+		if empty {
+			return nil
 		}
-		if result.RowsAffected != 1 {
-			return ErrConflict
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func (m *Manager) notificationEvents(id uint64) ([]Incident, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := m.db.WithContext(ctx)
 	var events []Incident
-	ids := m.db.Model(&NotificationEvent{}).Select("incident_id").Where("notification_id = ?", id)
-	err := m.db.Where("id IN (?)", ids).Order("id ASC").Find(&events).Error
+	ids := db.Model(&NotificationEvent{}).Select("incident_id").Where("notification_id = ?", id)
+	err := db.Where("id IN (?)", ids).Order("id ASC").Find(&events).Error
 	return events, err
 }
 
@@ -520,7 +666,7 @@ func activeNotificationRecipients(cfg NotificationsConfig, notification Notifica
 	}
 	selected := []Incident{}
 	for _, event := range events {
-		if len(group.Events) == 0 || slices.Contains(group.Events, event.Kind) {
+		if notificationSubscribed(group.Events, event.Kind) {
 			selected = append(selected, event)
 		}
 	}
@@ -579,11 +725,14 @@ func (m *Manager) deliverOneIncident() {
 }
 
 func (m *Manager) deliverNotification(now time.Time, send func(string, string, string) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := m.db.WithContext(ctx)
 	cfg := m.Snapshot().Config.Notifications
 	if !cfg.Enabled {
 		return nil
 	}
-	if err := m.db.Transaction(func(tx *gorm.DB) error {
+	if err := db.Transaction(func(tx *gorm.DB) error {
 		var expired []Notification
 		if err := tx.Where("status = ? AND due_at <= ?", "sending", now.Unix()).Limit(100).Find(&expired).Error; err != nil {
 			return err
@@ -605,7 +754,7 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 		return err
 	}
 	var recent int64
-	if err := m.db.Model(&NotificationDelivery{}).Where("started_at > ?", now.Add(-time.Minute).Unix()).Count(&recent).Error; err != nil {
+	if err := db.Model(&NotificationDelivery{}).Where("started_at > ?", now.Add(-time.Minute).Unix()).Count(&recent).Error; err != nil {
 		return err
 	}
 	limit := cfg.MaxPerMinute
@@ -616,14 +765,14 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 		return nil
 	}
 	var item Notification
-	if err := m.db.Where("status = ? AND due_at <= ?", "pending", now.Unix()).Order("due_at ASC, id ASC").First(&item).Error; err != nil {
+	if err := db.Where("status = ? AND due_at <= ?", "pending", now.Unix()).Order("due_at ASC, id ASC").First(&item).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}
 		return err
 	}
 	if item.Tries >= cfg.MaxRetries {
-		return m.db.Model(&Notification{}).Where("id = ? AND status = ?", item.ID, "pending").Updates(map[string]any{"status": "failed", "last_error": "maximum delivery attempts exhausted"}).Error
+		return db.Model(&Notification{}).Where("id = ? AND status = ?", item.ID, "pending").Updates(map[string]any{"status": "failed", "last_error": "maximum delivery attempts exhausted"}).Error
 	}
 	events, err := m.notificationEvents(item.ID)
 	if err != nil {
@@ -634,14 +783,14 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 		return err
 	}
 	if len(recipients) == 0 || len(events) == 0 {
-		return m.db.Model(&Notification{}).Where("id = ? AND status = ?", item.ID, "pending").Updates(map[string]any{"status": "cancelled", "last_error": "recipient group or event subscription revoked"}).Error
+		return db.Model(&Notification{}).Where("id = ? AND status = ?", item.ID, "pending").Updates(map[string]any{"status": "cancelled", "last_error": "recipient group or event subscription revoked"}).Error
 	}
 	encoded, err := common.Marshal(recipients)
 	if err != nil {
 		return err
 	}
 	delivery := NotificationDelivery{NotificationID: item.ID, TryNumber: item.Tries + 1, StartedAt: now.Unix(), Status: "sending", Recipients: LargeText(encoded)}
-	err = m.db.Transaction(func(tx *gorm.DB) error {
+	err = db.Transaction(func(tx *gorm.DB) error {
 		claimed := tx.Model(&Notification{}).Where("id = ? AND status = ? AND tries = ?", item.ID, "pending", item.Tries).Updates(map[string]any{"status": "sending", "due_at": now.Add(5 * time.Minute).Unix(), "tries": item.Tries + 1})
 		if claimed.Error != nil {
 			return claimed.Error
@@ -655,6 +804,7 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 		return err
 	}
 	subject, body := notificationMail(item, events)
+	cancel()
 	sendErr := send(subject, strings.Join(recipients, ";"), body)
 	status, lastError, deliveryStatus := "smtp_accepted", "", "smtp_accepted"
 	due := now.Unix()
@@ -667,7 +817,9 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 		}
 		due = now.Add(time.Duration(1<<uint(min(item.Tries, 8))) * 30 * time.Second).Unix()
 	}
-	return m.db.Transaction(func(tx *gorm.DB) error {
+	completionCtx, completionCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer completionCancel()
+	return m.db.WithContext(completionCtx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&NotificationDelivery{}).Where("id = ? AND status = ?", delivery.ID, "sending").Updates(map[string]any{"status": deliveryStatus, "finished_at": time.Now().Unix(), "error": lastError}).Error; err != nil {
 			return err
 		}
@@ -676,12 +828,17 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 }
 
 func (m *Manager) ResendNotification(id uint64, actorID int, requestID, note string) (Notification, error) {
+	m.maintenanceMu.Lock()
+	defer m.maintenanceMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := m.db.WithContext(ctx)
 	var result Notification
 	if requestID == "" || len(requestID) > 100 || len(note) > 500 {
 		return result, errors.New("invalid resend request ID or note")
 	}
 	idempotency := notificationHash(fmt.Sprintf("%d:%s", actorID, requestID))
-	err := m.db.Transaction(func(tx *gorm.DB) error {
+	err := db.Transaction(func(tx *gorm.DB) error {
 		var existing NotificationResend
 		err := tx.First(&existing, "id = ?", idempotency).Error
 		if err == nil {
@@ -696,6 +853,13 @@ func (m *Manager) ResendNotification(id uint64, actorID int, requestID, note str
 		var source Notification
 		if err = tx.First(&source, id).Error; err != nil {
 			return err
+		}
+		var parent NotificationCase
+		if err = tx.First(&parent, "id = ?", source.CaseID).Error; err != nil {
+			return errors.New("notification evidence expired or is unavailable")
+		}
+		if parent.DetailsExpired {
+			return errors.New("notification evidence expired; cannot resend")
 		}
 		if source.Status == "pending" || source.Status == "sending" {
 			return errors.New("notification is already queued or sending")
@@ -737,6 +901,9 @@ type NotificationStatus struct {
 }
 
 func (m *Manager) NotificationStatus(now time.Time) (NotificationStatus, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := m.db.WithContext(ctx)
 	m.mu.RLock()
 	status := NotificationStatus{Enabled: m.snapshot.Config.Notifications.Enabled, WorkerRunning: m.workerRunning, SingleInstance: true, DeliverySemantics: "at_least_once_smtp_accepted"}
 	m.mu.RUnlock()
@@ -744,28 +911,28 @@ func (m *Manager) NotificationStatus(now time.Time) (NotificationStatus, error) 
 		value string
 		count *int64
 	}{{"pending", &status.Pending}, {"sending", &status.Sending}, {"failed", &status.Failed}} {
-		if err := m.db.Model(&Notification{}).Where("status = ?", item.value).Count(item.count).Error; err != nil {
+		if err := db.Model(&Notification{}).Where("status = ?", item.value).Count(item.count).Error; err != nil {
 			return status, err
 		}
 	}
 	var oldest Notification
-	if err := m.db.Where("status IN ?", []string{"pending", "sending"}).Order("created_at ASC").First(&oldest).Error; err == nil {
+	if err := db.Where("status IN ?", []string{"pending", "sending"}).Order("created_at ASC").First(&oldest).Error; err == nil {
 		status.OldestPendingSeconds = max(0, now.Unix()-oldest.CreatedAt)
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return status, err
 	}
 	var cursor NotificationCursor
-	if err := m.db.First(&cursor, 1).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := db.First(&cursor, 1).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return status, err
 	}
-	if err := m.db.Model(&Incident{}).Where("id > ?", cursor.LastID).Count(&status.UnbatchedEvents).Error; err != nil {
+	if err := db.Model(&Incident{}).Where("id > ?", cursor.LastID).Count(&status.UnbatchedEvents).Error; err != nil {
 		return status, err
 	}
 	for _, item := range []struct {
 		value string
 		count *int64
 	}{{"", &status.AttemptsLastHour}, {"smtp_accepted", &status.AcceptedLastHour}, {"failed", &status.FailedLastHour}, {"unknown", &status.UnknownLastHour}} {
-		query := m.db.Model(&NotificationDelivery{}).Where("started_at >= ?", now.Add(-time.Hour).Unix())
+		query := db.Model(&NotificationDelivery{}).Where("started_at >= ?", now.Add(-time.Hour).Unix())
 		if item.value != "" {
 			query = query.Where("status = ?", item.value)
 		}
@@ -788,10 +955,13 @@ func RegisterNotifications(group *gin.RouterGroup) {
 		ok(c, status)
 	})
 	group.GET("/notifications/cases", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		defer cancel()
+		db := Default.db.WithContext(ctx)
 		page, size := pagination(c)
 		var items []NotificationCase
 		var total int64
-		query := Default.db.Model(&NotificationCase{})
+		query := db.Model(&NotificationCase{})
 		if err := query.Count(&total).Error; err != nil {
 			fail(c, err)
 			return
@@ -803,10 +973,13 @@ func RegisterNotifications(group *gin.RouterGroup) {
 		ok(c, gin.H{"items": items, "total": total})
 	})
 	group.GET("/notifications", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		defer cancel()
+		db := Default.db.WithContext(ctx)
 		page, size := pagination(c)
 		var items []Notification
 		var total int64
-		query := Default.db.Model(&Notification{})
+		query := db.Model(&Notification{})
 		for _, field := range []string{"status", "case_id"} {
 			if value := c.Query(field); value != "" {
 				query = query.Where(field+" = ?", value)
@@ -823,13 +996,16 @@ func RegisterNotifications(group *gin.RouterGroup) {
 		ok(c, gin.H{"items": items, "total": total})
 	})
 	group.GET("/notifications/:id", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		defer cancel()
+		db := Default.db.WithContext(ctx)
 		id, err := strconv.ParseUint(c.Param("id"), 10, 64)
 		if err != nil || id == 0 {
 			fail(c, errors.New("invalid notification ID"))
 			return
 		}
 		var item Notification
-		if err = Default.db.First(&item, id).Error; err != nil {
+		if err = db.First(&item, id).Error; err != nil {
 			fail(c, err)
 			return
 		}
@@ -839,7 +1015,7 @@ func RegisterNotifications(group *gin.RouterGroup) {
 			return
 		}
 		var deliveries []NotificationDelivery
-		if err = Default.db.Where("notification_id = ?", id).Order("id ASC").Find(&deliveries).Error; err != nil {
+		if err = db.Where("notification_id = ?", id).Order("id ASC").Find(&deliveries).Error; err != nil {
 			fail(c, err)
 			return
 		}

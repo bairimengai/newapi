@@ -19,16 +19,24 @@ For commercial licensing, please contact support@quantumnous.com
 import { Controller, useFieldArray, useFormContext } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
+import { MultiSelect } from '@/components/multi-select'
 import { Button } from '@/components/ui/button'
 import { Field, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 
+import {
+  normalizeNotificationEvent,
+  notificationEventLabels,
+} from '../notification-events'
 import type { Config } from '../types'
 import { ConfigInput, ConfigToggle, StringListInput } from './config-fields'
 
 export function NotificationSettings() {
   const { t } = useTranslation()
   const form = useFormContext<Config>()
+  const eventOptions = Object.entries(notificationEventLabels).map(
+    ([value, label]) => ({ value, label: t(label) })
+  )
   const groups = useFieldArray({
     control: form.control,
     name: 'notifications.groups',
@@ -84,16 +92,20 @@ export function NotificationSettings() {
             <FieldLabel htmlFor='notification-events'>
               {t('Default group event subscriptions')}
             </FieldLabel>
-            <StringListInput
+            <MultiSelect
               id='notification-events'
-              value={field.value ?? []}
+              options={eventOptions}
+              selected={(field.value ?? []).map(normalizeNotificationEvent)}
               onChange={field.onChange}
-              placeholder='disabled, fault_switch, no_backup, recovered'
+              placeholder={t('Default group event subscriptions')}
             />
           </Field>
         )}
       />
       <p className='text-muted-foreground text-sm'>
+        {t(
+          'Email uses the existing native SMTP settings. Saving subscriptions does not send a test email.'
+        )}{' '}
         {t(
           'Empty subscriptions include all events. The first alert is immediate; later events are merged without deleting evidence. Zero merge window or rate uses the server defaults (300 seconds / 10 per minute).'
         )}
@@ -162,11 +174,12 @@ export function NotificationSettings() {
                 <FieldLabel htmlFor={`notification-group-${index}-events`}>
                   {t('Group event subscriptions')}
                 </FieldLabel>
-                <StringListInput
+                <MultiSelect
                   id={`notification-group-${index}-events`}
-                  value={field.value ?? []}
+                  options={eventOptions}
+                  selected={(field.value ?? []).map(normalizeNotificationEvent)}
                   onChange={field.onChange}
-                  placeholder='disabled, fault_switch, no_backup, recovered'
+                  placeholder={t('Group event subscriptions')}
                 />
               </Field>
             )}

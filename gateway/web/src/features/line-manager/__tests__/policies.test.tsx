@@ -63,17 +63,52 @@ afterEach(() => {
 })
 
 describe('scoped health policy administration', () => {
+  it('preserves partial execution defaults when opening the policy form and previewing an existing configuration', async () => {
+    const config = configFixture()
+    config.execution = { retry_base_ms: 0 }
+    const post = vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: { impacts: [], warnings: [] } },
+    })
+    render(
+      <QueryClientProvider client={client()}>
+        <ConfigEditor
+          snapshot={{ revision: 3, config }}
+          channels={nativeChannels}
+          onSaved={vi.fn()}
+        />
+      </QueryClientProvider>
+    )
+    const user = userEvent.setup()
+    await user.click(
+      screen.getByRole('tab', { name: 'Health and recovery policies' })
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Preview and publish' })
+    )
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith(
+        '/api/line-manager/preview',
+        expect.objectContaining({
+          config: expect.objectContaining({
+            execution: expect.objectContaining({ retry_base_ms: 0 }),
+          }),
+        })
+      )
+    )
+    const sent = post.mock.calls.find(
+      (call) => call[0] === '/api/line-manager/preview'
+    )?.[1] as { config: { execution: { retry_max_ms?: number } } }
+    expect(sent.config.execution.retry_max_ms).toBeUndefined()
+  })
   it('publishes an upgraded zero-valued configuration without rewriting routing or unlimited probe budgets', async () => {
     const config = upgradedZeroConfig()
     const saved = vi.fn()
     vi.spyOn(api, 'post').mockResolvedValue({
       data: { success: true, data: { impacts: [], warnings: [] } },
     })
-    const put = vi
-      .spyOn(api, 'put')
-      .mockResolvedValue({
-        data: { success: true, data: { revision: 4, config } },
-      })
+    const put = vi.spyOn(api, 'put').mockResolvedValue({
+      data: { success: true, data: { revision: 4, config } },
+    })
     render(
       <QueryClientProvider client={client()}>
         <ConfigEditor
@@ -124,11 +159,9 @@ describe('scoped health policy administration', () => {
 
   it('materializes safe zero defaults only after clicking initialize and preserves disabled expiry and unlimited budgets', async () => {
     const config = upgradedZeroConfig()
-    const post = vi
-      .spyOn(api, 'post')
-      .mockResolvedValue({
-        data: { success: true, data: { impacts: [], warnings: [] } },
-      })
+    const post = vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: { impacts: [], warnings: [] } },
+    })
     render(
       <QueryClientProvider client={client()}>
         <ConfigEditor

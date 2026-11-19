@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"github.com/QuantumNous/new-api/model"
 	"net/http"
 	"strconv"
 	"time"
@@ -27,6 +29,8 @@ type AnalyticsLatency struct {
 	P99MS   *int64 `json:"p99_ms"`
 }
 type AnalyticsChannel struct {
+	NativeQuota           int64    `json:"native_quota"`
+	NativeQuotaShare      *float64 `json:"native_quota_share"`
 	ChannelID             int      `json:"channel_id"`
 	FirstAssignments      int64    `json:"first_assignments"`
 	FirstAssignmentShare  float64  `gorm:"-" json:"first_assignment_share"`
@@ -49,21 +53,40 @@ type AnalyticsCoverage struct {
 	AttemptFilterIncomplete bool  `json:"attempt_filter_incomplete"`
 }
 type AnalyticsResult struct {
-	StartTime        int64                       `json:"start_time"`
-	EndTime          int64                       `json:"end_time"`
-	SnapshotAt       int64                       `json:"snapshot_at"`
-	Requests         int64                       `json:"requests"`
-	RequestStatuses  []AnalyticsStatusCount      `json:"request_statuses"`
-	Attempts         int64                       `json:"attempts"`
-	AttemptOutcomes  []AnalyticsOutcomeCount     `json:"attempt_outcomes"`
-	FirstAssignments int64                       `json:"first_assignments"`
-	Channels         []AnalyticsChannel          `json:"channels"`
-	Latencies        map[string]AnalyticsLatency `json:"latencies"`
-	Coverage         AnalyticsCoverage           `json:"coverage"`
-	Costs            map[string]string           `json:"costs"`
-	Scope            string                      `json:"scope"`
-	PercentileMethod string                      `json:"percentile_method"`
-	UsageSemantics   string                      `json:"usage_semantics"`
+	ErrorDistribution []AnalyticsErrorCount       `json:"error_distribution"`
+	RetryDistribution []AnalyticsRetryCount       `json:"retry_distribution"`
+	SwitchReasons     []AnalyticsStatusCount      `json:"switch_reasons"`
+	RetriedRequests   int64                       `json:"retried_requests"`
+	RescuedRequests   int64                       `json:"rescued_requests"`
+	StartTime         int64                       `json:"start_time"`
+	EndTime           int64                       `json:"end_time"`
+	SnapshotAt        int64                       `json:"snapshot_at"`
+	Requests          int64                       `json:"requests"`
+	RequestStatuses   []AnalyticsStatusCount      `json:"request_statuses"`
+	Attempts          int64                       `json:"attempts"`
+	AttemptOutcomes   []AnalyticsOutcomeCount     `json:"attempt_outcomes"`
+	FirstAssignments  int64                       `json:"first_assignments"`
+	Channels          []AnalyticsChannel          `json:"channels"`
+	Latencies         map[string]AnalyticsLatency `json:"latencies"`
+	Coverage          AnalyticsCoverage           `json:"coverage"`
+	Costs             map[string]string           `json:"costs"`
+	Scope             string                      `json:"scope"`
+	PercentileMethod  string                      `json:"percentile_method"`
+	UsageSemantics    string                      `json:"usage_semantics"`
+}
+
+type AnalyticsErrorCount struct {
+	Status    int    `json:"status"`
+	ErrorCode string `json:"error_code"`
+	Count     int64  `json:"count"`
+}
+type AnalyticsRetryCount struct {
+	Attempts int   `json:"attempts"`
+	Count    int64 `json:"count"`
+}
+type billingTraceIdentity struct {
+	ID     string
+	UserID int
 }
 
 // exactLatency uses the full selected SQL population, not a page of records.
@@ -112,6 +135,7 @@ func (m *Manager) Analytics(c *gin.Context) (AnalyticsResult, error) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 	var options *sql.TxOptions
+	var billingTraces []billingTraceIdentity
 	if m.db.Dialector.Name() != "sqlite" {
 		options = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
 	}
@@ -123,6 +147,20 @@ func (m *Manager) Analytics(c *gin.Context) (AnalyticsResult, error) {
 		// Fix the observation boundary even if the requested end time is future.
 		q = q.Where("created_at <= ?", result.SnapshotAt)
 		if err = q.Session(&gorm.Session{}).Count(&result.Requests).Error; err != nil {
+			return err
+		}
+		if result.Requests <= 100000 {
+			if err = q.Session(&gorm.Session{}).Select("id", "user_id").Scan(&billingTraces).Error; err != nil {
+				return err
+			}
+		}
+		if err = q.Session(&gorm.Session{}).Where("attempts_count > 1").Count(&result.RetriedRequests).Error; err != nil {
+			return err
+		}
+		if err = q.Session(&gorm.Session{}).Where("attempts_count > 1 AND status = ?", "success").Count(&result.RescuedRequests).Error; err != nil {
+			return err
+		}
+		if err = q.Session(&gorm.Session{}).Select("attempts_count AS attempts, COUNT(*) AS count").Group("attempts_count").Order("attempts_count").Scan(&result.RetryDistribution).Error; err != nil {
 			return err
 		}
 		if err = q.Session(&gorm.Session{}).Select("COALESCE(NULLIF(status, ''), 'historical_unknown') AS status, COUNT(*) AS count").Group("COALESCE(NULLIF(status, ''), 'historical_unknown')").Order("status").Scan(&result.RequestStatuses).Error; err != nil {
@@ -154,7 +192,16 @@ func (m *Manager) Analytics(c *gin.Context) (AnalyticsResult, error) {
 		}
 		// The trace subquery retains exactly the list/export filter, including all
 		// same-attempt predicates. Summaries then describe the whole matching chain.
-		a := tx.Model(&AttemptRecord{}).Where("trace_id IN (?)", q.Session(&gorm.Session{}).Select("id"))
+		a := tx.Model(&AttemptRecord{}).Where("trace_id IN (?)", q.Session(&gorm.Session{}).Select("id")).Where("phase IS NULL OR phase <> ?", "not_dispatched")
+		if err = a.Session(&gorm.Session{}).Where("success = ? AND (phase IS NULL OR phase NOT IN ?)", false, []string{"running", "unknown"}).Select("status, COALESCE(error_code, '') AS error_code, COUNT(*) AS count").Group("status, error_code").Order("count DESC, status, error_code").Limit(1001).Scan(&result.ErrorDistribution).Error; err != nil {
+			return err
+		}
+		if len(result.ErrorDistribution) > 1000 {
+			return errors.New("too many error groups; narrow analytics filters")
+		}
+		if err = a.Session(&gorm.Session{}).Where("number > 1").Select("COALESCE(NULLIF(selection_reason, ''), 'unknown') AS status, COUNT(*) AS count").Group("COALESCE(NULLIF(selection_reason, ''), 'unknown')").Order("status").Scan(&result.SwitchReasons).Error; err != nil {
+			return err
+		}
 		if err = a.Session(&gorm.Session{}).Count(&result.Attempts).Error; err != nil {
 			return err
 		}
@@ -164,7 +211,7 @@ func (m *Manager) Analytics(c *gin.Context) (AnalyticsResult, error) {
 		columns := `channel_id, COUNT(*) AS attempts,
    SUM(CASE WHEN number = 1 THEN 1 ELSE 0 END) AS first_assignments,
    SUM(CASE WHEN success = ? THEN 1 ELSE 0 END) AS successful_attempts,
-   SUM(CASE WHEN success = ? THEN 0 ELSE 1 END) AS failed_attempts,
+   SUM(CASE WHEN success = ? OR phase IN ('running','unknown') OR quality IN ('unknown','cancelled') THEN 0 ELSE 1 END) AS failed_attempts,
    SUM(CASE WHEN usage_source IN ('upstream','estimated') THEN 0 ELSE 1 END) AS unknown_usage_attempts,
    SUM(CASE WHEN usage_source = 'upstream' THEN input_tokens ELSE 0 END) AS upstream_input_tokens,
    SUM(CASE WHEN usage_source = 'upstream' THEN output_tokens ELSE 0 END) AS upstream_output_tokens,
@@ -197,7 +244,76 @@ func (m *Manager) Analytics(c *gin.Context) (AnalyticsResult, error) {
 		}
 		return nil
 	}, options)
+	if err == nil {
+		m.aggregateNativeBills(c.Request.Context(), billingTraces, &result)
+	}
 	return result, err
+}
+
+// Native billing may use a separate database. Read it AFTER the diagnostics
+// snapshot to avoid nesting transactions on the same single-connection SQLite.
+// The two observation times are explicit; missing/delayed bills are never zero.
+func (m *Manager) aggregateNativeBills(parent context.Context, traces []billingTraceIdentity, result *AnalyticsResult) {
+	if result.Requests > 100000 {
+		result.Costs = map[string]string{"status": "limited", "reason": "narrow filters to at most 100000 requests for native billing aggregation"}
+		return
+	}
+	if model.LOG_DB == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	identities := map[string]int{}
+	for _, trace := range traces {
+		identities[trace.ID] = trace.UserID
+	}
+	linked := map[string]bool{}
+	byChannel := map[int]int64{}
+	var quota int64
+	for offset := 0; offset < len(traces); offset += 500 {
+		batch := traces[offset:min(offset+500, len(traces))]
+		ids := make([]string, 0, len(batch))
+		for _, trace := range batch {
+			ids = append(ids, trace.ID)
+		}
+		var bills []struct {
+			RequestID string
+			UserID    int
+			ChannelID int
+			Quota     int64
+		}
+		err := model.LOG_DB.WithContext(ctx).Model(&model.Log{}).Select("request_id, user_id, channel_id, quota").Where("request_id IN ? AND type = ?", ids, model.LogTypeConsume).Limit(10001).Scan(&bills).Error
+		if err != nil || len(bills) > 10000 {
+			result.Costs = map[string]string{"status": "unavailable", "reason": "native billing query failed or exceeded the bounded result limit"}
+			return
+		}
+		for _, bill := range bills {
+			owner, exists := identities[bill.RequestID]
+			if !exists || owner != bill.UserID {
+				continue
+			}
+			if bill.Quota < 0 || bill.Quota > 2147483647 {
+				result.Costs = map[string]string{"status": "unavailable", "reason": "native bill contains an out-of-range charge; review authoritative records"}
+				return
+			}
+			quota += bill.Quota
+			byChannel[bill.ChannelID] += bill.Quota
+			linked[bill.RequestID] = true
+		}
+	}
+	status := "linked"
+	if len(linked) != len(traces) {
+		status = "partial"
+	}
+	result.Costs = map[string]string{"status": status, "total_quota": fmt.Sprint(quota), "linked_requests": fmt.Sprint(len(linked)), "unlinked_requests": fmt.Sprint(len(traces) - len(linked)), "unit": "native_quota", "snapshot_at": fmt.Sprint(time.Now().Unix()), "reason": "authoritative recorded consume logs; unlinked requests may be delayed or unrecorded; this is not supplier cost"}
+	for i := range result.Channels {
+		ch := &result.Channels[i]
+		ch.NativeQuota = byChannel[ch.ChannelID]
+		if quota > 0 {
+			share := float64(ch.NativeQuota) / float64(quota)
+			ch.NativeQuotaShare = &share
+		}
+	}
 }
 func RegisterAnalytics(group *gin.RouterGroup) {
 	group.GET("/analytics", func(c *gin.Context) {

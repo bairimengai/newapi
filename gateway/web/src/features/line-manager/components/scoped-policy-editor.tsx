@@ -56,12 +56,16 @@ const labels: Record<string, string> = {
   start_hour: 'Start hour',
   end_hour: 'End hour',
   timeout_seconds: 'Probe timeout (seconds)',
+  coverage_mode: 'Recovery coverage',
+  cooldown_seconds: 'Recovery cooldown (seconds)',
+  probe_interval_ms: 'Delay between recovery probes (ms)',
 }
 const options: Record<string, string[]> = {
   unknown_usage: ['observe', 'fail'],
   comparison: ['success_below', 'failure_at_least'],
   action: ['disable', 'deprioritize'],
   scope: ['model', 'channel', 'both'],
+  coverage_mode: ['', 'per_alias', 'all'],
 }
 const sections = ['quality', 'health', 'recovery'] as const
 type Section = (typeof sections)[number]
@@ -75,7 +79,16 @@ function SectionFields({
 }) {
   return (
     <div className='grid gap-3 sm:grid-cols-2'>
-      {Object.entries(value).map(([key, v]) => {
+      {Object.entries(
+        prefix.endsWith('.recovery')
+          ? {
+              coverage_mode: '',
+              cooldown_seconds: undefined,
+              probe_interval_ms: undefined,
+              ...value,
+            }
+          : value
+      ).map(([key, v]) => {
         if (key === 'scope' && prefix.startsWith('policies.overrides.')) {
           return null
         }
@@ -90,7 +103,10 @@ function SectionFields({
               key={key}
               name={name}
               label={label}
-              options={options[key].map((value) => ({ value, label: value }))}
+              options={options[key].map((value) => ({
+                value,
+                label: value || 'Per alias (default)',
+              }))}
             />
           )
         }
@@ -99,7 +115,12 @@ function SectionFields({
             key={key}
             name={name}
             label={label}
-            numeric={typeof v === 'number'}
+            numeric={
+              typeof v === 'number' ||
+              key === 'cooldown_seconds' ||
+              key === 'probe_interval_ms'
+            }
+            optional={key === 'cooldown_seconds' || key === 'probe_interval_ms'}
             step={key.includes('threshold') ? '0.01' : undefined}
           />
         )
@@ -378,27 +399,31 @@ export function ScopedPolicyEditor() {
           {t('Unable to preview policy windows. Check the current draft.')}
         </p>
       )}
-      {preview.data && preview.data.snapshot !== JSON.stringify(cfg) && (
-        <p role='status' className='text-muted-foreground text-sm'>
-          {t(
-            'The draft changed after this preview. Preview again before publishing.'
-          )}
-        </p>
-      )}
-      {preview.data && preview.data.snapshot === JSON.stringify(cfg) && (
-        <div role='status' className='space-y-2 text-sm'>
-          <p>
-            {t('Policy windows to reset')}:{' '}
-            {formatNumber(preview.data.new_window_keys.length)}
+      {preview.data &&
+        preview.data.snapshot !== JSON.stringify(form.getValues()) && (
+          <p role='status' className='text-muted-foreground text-sm'>
+            {t(
+              'The draft changed after this preview. Preview again before publishing.'
+            )}
           </p>
-          <p>{t('Existing penalties and manual disables remain effective.')}</p>
-          <ul className='max-h-40 overflow-auto break-all'>
-            {preview.data.new_window_keys.map((key) => (
-              <li key={key}>{key}</li>
-            ))}
-          </ul>
-        </div>
-      )}
+        )}
+      {preview.data &&
+        preview.data.snapshot === JSON.stringify(form.getValues()) && (
+          <div role='status' className='space-y-2 text-sm'>
+            <p>
+              {t('Policy windows to reset')}:{' '}
+              {formatNumber(preview.data.new_window_keys.length)}
+            </p>
+            <p>
+              {t('Existing penalties and manual disables remain effective.')}
+            </p>
+            <ul className='max-h-40 overflow-auto break-all'>
+              {preview.data.new_window_keys.map((key) => (
+                <li key={key}>{key}</li>
+              ))}
+            </ul>
+          </div>
+        )}
     </section>
   )
 }

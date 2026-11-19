@@ -623,7 +623,7 @@ func ProbeManagedChannel(ctx context.Context, channelID int, modelName string) h
 		} else if result.newAPIError != nil {
 			message = result.newAPIError.Error()
 		}
-		return healthkit.Evidence{Error: linemanager.SanitizeDiagnosticMessage(message), Attribution: attribution, Cancelled: ctx.Err() != nil}
+		return healthkit.Evidence{Error: linemanager.SanitizeDiagnosticMessage(message), Attribution: attribution, Cancelled: errors.Is(ctx.Err(), context.Canceled)}
 	}
 	evidence := linemanager.EvidenceFromBody(result.body, result.usage)
 	// Adapter output may contain synthesized fallback usage. Only bytes read

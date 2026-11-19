@@ -3,11 +3,15 @@ package linemanager
 import (
 	"context"
 	"fmt"
+	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -157,7 +161,7 @@ func TestManualProbeWorksWithAutomaticRecoveryOff(t *testing.T) {
 	require.NoError(t, m.Action("model:1:m", "probe", 0, "test explicit probe"))
 	assert.Equal(t, int64(-1), m.states["model:1:m"].NextProbe)
 	calls := 0
-	m.runRecovery(context.Background(), func(context.Context, int, string) healthkit.Evidence {
+	runRecoveryFixtureUntilIdle(t, m, func(context.Context, int, string) healthkit.Evidence {
 		calls++
 		return healthkit.Evidence{Completed: true, TextPresent: true}
 	})
@@ -351,6 +355,431 @@ func TestProbeUnknownUsageAndStrictCostDoNotReleaseReservations(t *testing.T) {
 	assert.Equal(t, int64(1), count)
 }
 
+// recoveryFixture creates only synthetic native channels, never real credentials.
+func recoveryFixture(t *testing.T, coverage string) (*Manager, HealthEntity) {
+	t.Helper()
+	m := testHealthManager(t)
+	require.NoError(t, m.db.AutoMigrate(&model.Channel{}, &model.User{}))
+	require.NoError(t, m.db.Create(&model.User{Id: 1, Username: "probe-admin-fixture", Role: common.RoleAdminUser, Status: common.UserStatusEnabled}).Error)
+	previous := model.DB
+	model.DB = m.db
+	t.Cleanup(func() { model.DB = previous })
+	for id := 1; id <= 3; id++ {
+		require.NoError(t, m.db.Create(&model.Channel{Id: id, Status: 1, Name: "synthetic", Key: "placeholder"}).Error)
+	}
+	cfg := m.Snapshot().Config
+	cfg.Policies.Enabled = true
+	cfg.Recovery.CoverageMode = coverage
+	cfg.Recovery.Enabled = false
+	ch := func(id int) routekit.Channel {
+		return routekit.Channel{ID: id, Enabled: true, ModelMode: routekit.Priority, Models: []routekit.Model{{Name: "m", Enabled: true}}}
+	}
+	cfg.Routing.Lines = []routekit.Line{{ID: "main", Version: 1, Enabled: true, Pools: []routekit.Pool{{Alias: "a", Mode: routekit.Sequential, Channels: []routekit.Channel{ch(1), ch(2)}}, {Alias: "b", Mode: routekit.Sequential, Channels: []routekit.Channel{ch(3)}}}}}
+	cfg.Policies.Overrides = []PolicyOverride{{Scope: "line", LineID: "main", Health: &cfg.Health}}
+	_, err := m.Publish(m.Snapshot().Revision, cfg, 1, "coverage fixture")
+	require.NoError(t, err)
+	for _, target := range recoveryTargets(cfg, HealthEntity{Scope: "route_line", LineID: "main"}) {
+		m.Epochs(target.route())
+	}
+	return m, HealthEntity{Scope: "route_line", LineID: "main"}
+}
+
+func runRecoveryFixtureUntilIdle(t *testing.T, m *Manager, probe func(context.Context, int, string) healthkit.Evidence) {
+	t.Helper()
+	for range 30 {
+		m.runRecovery(context.Background(), probe)
+		var queued int64
+		require.NoError(t, m.db.Model(&ProbeTask{}).Where("batch_id = ? AND status = ?", "", "queued").Count(&queued).Error)
+		if queued == 0 {
+			return
+		}
+	}
+	t.Fatal("small recovery fixture did not finish within its bounded probe plan")
+}
+func runProbeBatchFixtureUntilIdle(t *testing.T, m *Manager, probe func(context.Context, int, string) healthkit.Evidence) {
+	t.Helper()
+	for range 30 {
+		m.runProbeBatches(context.Background(), probe)
+		var queued int64
+		require.NoError(t, m.db.Model(&ProbeTask{}).Where("batch_id <> ? AND status = ?", "", "queued").Count(&queued).Error)
+		if queued == 0 {
+			return
+		}
+	}
+	t.Fatal("small batch fixture did not finish within its bounded probe plan")
+}
+
+func TestProbeSlicesGiveAutomaticRecoveryATurnAndResumeAfterRestart(t *testing.T) {
+	m, line := recoveryFixture(t, "")
+	cfg := m.Snapshot().Config
+	cfg.Recovery.Enabled = true
+	zero := 0
+	cfg.Recovery.CooldownSeconds = &zero
+	_, err := m.Publish(m.Snapshot().Revision, cfg, 1, "fair worker fixture")
+	require.NoError(t, err)
+	for _, target := range recoveryTargets(cfg, line) {
+		m.Epochs(target.route())
+	}
+	candidate := HealthEntity{Scope: "route_candidate", LineID: "main", Alias: "b", ChannelID: 3, Model: "m"}
+	penalizeRecoveryEntity(t, m, candidate)
+	_, tasks, err := m.createProbeBatch(ProbeBatchInput{RequestID: "fair-large-inspection", Keys: []string{line.Key()}, Mode: "inspection", Reason: "synthetic fairness"}, 1)
+	require.NoError(t, err)
+	calls := 0
+	probe := func(context.Context, int, string) healthkit.Evidence {
+		calls++
+		return healthkit.Evidence{Completed: true, TextPresent: true}
+	}
+	m.runRecovery(context.Background(), probe)
+	assert.Equal(t, 2, calls, "one explicit slice and one independent automatic slice must both run")
+	var manual, automatic ProbeTask
+	require.NoError(t, m.db.First(&manual, "id = ?", tasks[0].ID).Error)
+	require.NoError(t, m.db.Where("batch_id = ? AND key = ?", "", candidate.Key()).First(&automatic).Error)
+	assert.Equal(t, 1, manual.Actual)
+	assert.Equal(t, 1, automatic.Actual)
+	assert.Equal(t, "queued", manual.Status)
+	assert.Equal(t, "queued", automatic.Status)
+	assert.Zero(t, automatic.FinishedAt)
+	automaticID := automatic.ID
+	restarted, err := Open(m.db)
+	require.NoError(t, err)
+	restarted.runRecovery(context.Background(), probe)
+	require.NoError(t, m.db.First(&automatic, "id = ?", automaticID).Error)
+	assert.Equal(t, "recovered", automatic.Status)
+	assert.Equal(t, 2, automatic.Actual, "restart resumes the same task and never repeats its reserved ordinal")
+	assert.Equal(t, "available", restarted.states[candidate.Key()].Status)
+	require.NoError(t, m.db.First(&manual, "id = ?", manual.ID).Error)
+	assert.Equal(t, 2, manual.Actual)
+	var ledger ProbeBudgetLedger
+	require.NoError(t, m.db.Where("scope = ?", "global").First(&ledger).Error)
+	assert.EqualValues(t, 4, ledger.Calls)
+	assert.EqualValues(t, 4, ledger.Unknown, "unknown usage remains fully reserved across slice and restart")
+	// A queued automatic round must not survive a later explicit enable forever.
+	require.NoError(t, m.db.Model(&ProbeTask{}).Where("id = ?", automatic.ID).Update("status", "queued").Error)
+	require.NoError(t, restarted.expireQueuedRecoveryTasks(restarted.Snapshot().Revision))
+	require.NoError(t, m.db.First(&automatic, "id = ?", automatic.ID).Error)
+	assert.Equal(t, "stale", automatic.Status)
+}
+
+func TestProbeSliceSpacingDoesNotSleepOrBlockAnotherBatch(t *testing.T) {
+	m, line := recoveryFixture(t, "")
+	cfg := m.Snapshot().Config
+	cfg.Recovery.ProbeIntervalMS = 60000
+	_, err := m.Publish(m.Snapshot().Revision, cfg, 1, "spacing fixture")
+	require.NoError(t, err)
+	for _, id := range []string{"spacing-one", "spacing-two"} {
+		_, _, err = m.createProbeBatch(ProbeBatchInput{RequestID: id, Keys: []string{line.Key()}, Mode: "inspection", Reason: "synthetic spacing"}, 1)
+		require.NoError(t, err)
+	}
+	calls := 0
+	probe := func(context.Context, int, string) healthkit.Evidence {
+		calls++
+		return healthkit.Evidence{Completed: true, TextPresent: true}
+	}
+	m.runProbeBatches(context.Background(), probe)
+	m.runProbeBatches(context.Background(), probe)
+	m.runProbeBatches(context.Background(), probe)
+	assert.Equal(t, 2, calls, "a sleeping interval is a persisted next-run time, while the other batch gets its turn")
+	var tasks []ProbeTask
+	require.NoError(t, m.db.Find(&tasks).Error)
+	require.Len(t, tasks, 2)
+	for _, task := range tasks {
+		assert.Equal(t, 1, task.Actual)
+		assert.Equal(t, "queued", task.Status)
+		assert.Greater(t, task.NextRunAt, time.Now().UnixMilli())
+		assert.Positive(t, task.LastSliceAt)
+		assert.Zero(t, task.FinishedAt)
+	}
+}
+func penalizeRecoveryEntity(t *testing.T, m *Manager, entity HealthEntity) {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := m.engine.Snapshot(entity.Key())
+	state, event, err := m.engine.Observe(entity.Key(), healthkit.Sample{RequestID: "synthetic-fault-" + entity.Key(), Epoch: state.Epoch, At: time.Now(), Outcome: healthkit.Failure})
+	require.NoError(t, err)
+	require.NotNil(t, event)
+	require.NoError(t, m.persistHealthLocked([]healthkit.State{state}, []healthkit.Event{*event}, "", ""))
+}
+func TestRecoveryPerAliasRequiresNormalCandidateAndAllModeKeepsIsolation(t *testing.T) {
+	for _, coverage := range []string{"", "all"} {
+		t.Run("mode_"+coverage, func(t *testing.T) {
+			m, line := recoveryFixture(t, coverage)
+			bad := HealthEntity{Scope: "route_candidate", LineID: "main", Alias: "a", ChannelID: 1, Model: "m"}
+			penalizeRecoveryEntity(t, m, bad)
+			penalizeRecoveryEntity(t, m, line)
+			require.NoError(t, m.Action(line.Key(), "probe", 0, "test"))
+			calls := map[int]int{}
+			runRecoveryFixtureUntilIdle(t, m, func(_ context.Context, id int, _ string) healthkit.Evidence {
+				calls[id]++
+				return healthkit.Evidence{Completed: true, TextPresent: true}
+			})
+			assert.Zero(t, calls[1], "parent recovery must not bypass independently disabled candidate")
+			assert.Equal(t, 2, calls[2])
+			assert.Equal(t, 2, calls[3])
+			assert.Equal(t, "disabled", m.states[bad.Key()].Status)
+			want := "available"
+			if coverage == "all" {
+				want = "disabled"
+			}
+			assert.Equal(t, want, m.states[line.Key()].Status)
+		})
+	}
+}
+func TestRecoveryPreservesSameProviderDifferentAliasQualityAndThreshold(t *testing.T) {
+	m, line := recoveryFixture(t, "")
+	cfg := m.Snapshot().Config
+	cfg.Routing.Lines[0].Pools[0].Channels = cfg.Routing.Lines[0].Pools[0].Channels[:1]
+	cfg.Routing.Lines[0].Pools[1].Channels = cfg.Routing.Lines[0].Pools[0].Channels
+	strict := cfg.Quality
+	strict.MinOutputTokens = 10
+	shortRecovery := cfg.Recovery
+	shortRecovery.Attempts = 1
+	shortRecovery.Successes = 1
+	cfg.Policies.Overrides = append(cfg.Policies.Overrides, PolicyOverride{Scope: "alias", LineID: "main", Alias: "b", Quality: &strict}, PolicyOverride{Scope: "alias", LineID: "main", Alias: "a", Recovery: &shortRecovery})
+	_, err := m.Publish(m.Snapshot().Revision, cfg, 1, "distinct aliases")
+	require.NoError(t, err)
+	for _, target := range recoveryTargets(cfg, line) {
+		m.Epochs(target.route())
+	}
+	penalizeRecoveryEntity(t, m, line)
+	require.NoError(t, m.Action(line.Key(), "probe", 0, "test"))
+	calls := 0
+	input, output := int64(4), int64(2)
+	runRecoveryFixtureUntilIdle(t, m, func(context.Context, int, string) healthkit.Evidence {
+		calls++
+		return healthkit.Evidence{Completed: true, TextPresent: true, UsageSource: "upstream", InputTokens: &input, OutputTokens: &output}
+	})
+	assert.Equal(t, 4, calls, "one short-alias pass and three independently evaluated strict-alias probes")
+	assert.Equal(t, "disabled", m.states[line.Key()].Status)
+	var attempts []ProbeAttempt
+	require.NoError(t, m.db.Order("alias").Find(&attempts).Error)
+	require.Len(t, attempts, 4)
+	assert.Equal(t, "a", attempts[0].Alias)
+	assert.Equal(t, "success", attempts[0].Outcome)
+	for _, attempt := range attempts[1:] {
+		assert.Equal(t, "b", attempt.Alias)
+		assert.Equal(t, "failure", attempt.Outcome)
+		assert.NotEmpty(t, attempt.QualityReason)
+	}
+}
+func TestProbeBatchPauseResumeCancelRetainsUnknownAndNeverReplays(t *testing.T) {
+	m, line := recoveryFixture(t, "")
+	input := ProbeBatchInput{RequestID: "batch-control", Keys: []string{line.Key()}, Mode: "inspection", Reason: "synthetic batch"}
+	batch, tasks, err := m.createProbeBatch(input, 1)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	again, _, err := m.createProbeBatch(input, 1)
+	require.NoError(t, err)
+	assert.Equal(t, batch.ID, again.ID)
+	conflict := input
+	conflict.Reason = "different"
+	_, _, err = m.createProbeBatch(conflict, 1)
+	require.Error(t, err)
+	calls := 0
+	m.runProbeBatches(context.Background(), func(context.Context, int, string) healthkit.Evidence {
+		calls++
+		require.NoError(t, m.controlProbeBatch(batch.ID, "pause", "pause from first callback", 1))
+		return healthkit.Evidence{Completed: true, TextPresent: true}
+	})
+	assert.Equal(t, 1, calls)
+	var task ProbeTask
+	require.NoError(t, m.db.First(&task, "id = ?", tasks[0].ID).Error)
+	assert.Equal(t, "paused", task.Status)
+	assert.Equal(t, 1, task.Actual)
+	var attempt ProbeAttempt
+	require.NoError(t, m.db.Where("task_id = ?", task.ID).First(&attempt).Error)
+	assert.Equal(t, "unknown_usage", attempt.Status)
+	require.NoError(t, m.controlProbeBatch(batch.ID, "resume", "continue", 1))
+	m.runProbeBatches(context.Background(), func(context.Context, int, string) healthkit.Evidence {
+		calls++
+		require.NoError(t, m.controlProbeBatch(batch.ID, "cancel", "cancel from second callback", 1))
+		return healthkit.Evidence{Completed: true, TextPresent: true}
+	})
+	assert.Equal(t, 2, calls, "resume advances beyond the already reserved ordinal")
+	require.NoError(t, m.db.First(&task, "id = ?", task.ID).Error)
+	assert.Equal(t, "cancelled", task.Status)
+	assert.Equal(t, 2, task.Actual)
+	var ledger ProbeBudgetLedger
+	require.NoError(t, m.db.First(&ledger, "id = ?", probeLedgerID(attempt.Day, "global")).Error)
+	assert.Equal(t, int64(2), ledger.Calls)
+	assert.Equal(t, int64(2), ledger.Unknown)
+	assert.Equal(t, 2*attempt.ReservedTokens, ledger.Tokens)
+	assert.Equal(t, "available", m.states[line.Key()].Status, "inspection never mutates availability")
+	require.Error(t, m.controlProbeBatch(batch.ID, "resume", "must reject cancelled batch", 1))
+	restarted, err := Open(m.db)
+	require.NoError(t, err)
+	restarted.runProbeBatches(context.Background(), func(context.Context, int, string) healthkit.Evidence {
+		t.Fatal("cancelled probes must never replay")
+		return healthkit.Evidence{}
+	})
+	input.RequestID = "revoked-administrator"
+	_, tasks, err = m.createProbeBatch(input, 1)
+	require.NoError(t, err)
+	require.NoError(t, m.db.Model(&model.User{}).Where("id = ?", 1).Update("role", common.RoleCommonUser).Error)
+	m.runProbeBatches(context.Background(), func(context.Context, int, string) healthkit.Evidence {
+		t.Fatal("revoked administrator must not dispatch a queued probe")
+		return healthkit.Evidence{}
+	})
+	var revoked ProbeTask
+	require.NoError(t, m.db.First(&revoked, "id = ?", tasks[0].ID).Error)
+	assert.Equal(t, "permission_blocked", revoked.Status)
+	assert.Zero(t, revoked.Actual)
+}
+
+func TestRecoveryEmptyAliasAndCooldownConfiguration(t *testing.T) {
+	m, line := recoveryFixture(t, "")
+	cfg := m.Snapshot().Config
+	cfg.Routing.Lines[0].Pools[1].Channels[0].Enabled = false
+	zero := 0
+	cfg.Recovery.CooldownSeconds = &zero
+	_, err := m.Publish(m.Snapshot().Revision, cfg, 1, "disabled entry")
+	require.NoError(t, err)
+	for _, target := range recoveryTargets(cfg, line) {
+		m.Epochs(target.route())
+	}
+	penalizeRecoveryEntity(t, m, line)
+	require.NoError(t, m.Action(line.Key(), "probe", 0, "coverage"))
+	runRecoveryFixtureUntilIdle(t, m, func(context.Context, int, string) healthkit.Evidence {
+		return healthkit.Evidence{Completed: true, TextPresent: true}
+	})
+	assert.Equal(t, "disabled", m.states[line.Key()].Status, "an empty alias must not disappear from coverage")
+	assert.Zero(t, healthRule(cfg, 1).CooldownSeconds)
+	cfg.Recovery.CooldownSeconds = nil
+	assert.Equal(t, 60, healthRule(cfg, 1).CooldownSeconds, "legacy missing cooldown keeps 60 seconds")
+	negative := -1
+	cfg.Recovery.CooldownSeconds = &negative
+	assert.Error(t, cfg.Validate())
+}
+
+func TestRecoveryBatchResumeAfterRestartRetainsCoverageAndEpoch(t *testing.T) {
+	m, line := recoveryFixture(t, "")
+	penalizeRecoveryEntity(t, m, line)
+	batch, tasks, err := m.createProbeBatch(ProbeBatchInput{RequestID: "restart-coverage", Keys: []string{line.Key()}, Mode: "recovery", Reason: "restart fixture"}, 1)
+	require.NoError(t, err)
+	calls := 0
+	m.runProbeBatches(context.Background(), func(context.Context, int, string) healthkit.Evidence {
+		calls++
+		require.NoError(t, m.controlProbeBatch(batch.ID, "pause", "pause before restart", 1))
+		return healthkit.Evidence{Completed: true, TextPresent: true}
+	})
+	require.Equal(t, 1, calls)
+	before := m.engine.Snapshot(line.Key())
+	require.Equal(t, tasks[0].ID, before.Recovery.RoundID)
+	require.Len(t, before.Recovery.Requirements, 3)
+	restarted, err := Open(m.db)
+	require.NoError(t, err)
+	after := restarted.engine.Snapshot(line.Key())
+	assert.Equal(t, before.Recovery, after.Recovery)
+	assert.Equal(t, before.Epoch, after.Epoch)
+	require.NoError(t, restarted.controlProbeBatch(batch.ID, "resume", "continue after restart", 1))
+	runProbeBatchFixtureUntilIdle(t, restarted, func(context.Context, int, string) healthkit.Evidence {
+		calls++
+		return healthkit.Evidence{Completed: true, TextPresent: true}
+	})
+	assert.Equal(t, "available", restarted.states[line.Key()].Status)
+	var task ProbeTask
+	require.NoError(t, m.db.First(&task, "id = ?", tasks[0].ID).Error)
+	assert.Equal(t, "recovered", task.Status)
+	assert.Equal(t, calls, task.Actual)
+	assert.Less(t, calls, task.Planned, "already passing groups must not consume all planned calls")
+}
+
+func TestProbeHTTPPaginationReconcileAndMissingTokenIsRejected(t *testing.T) {
+	m, line := recoveryFixture(t, "")
+	previous := Default
+	Default = m
+	t.Cleanup(func() { Default = previous })
+	engine := gin.New()
+	registerProbeHTTP(engine.Group("/"))
+	for i := 0; i < 3; i++ {
+		_, _, err := m.createProbeBatch(ProbeBatchInput{RequestID: fmt.Sprintf("http-%d", i), Keys: []string{line.Key()}, Mode: "inspection", Reason: "fixture"}, 1)
+		require.NoError(t, err)
+	}
+	response := matrixHTTP(t, engine, "GET", "/probes/tasks?page=2&page_size=2", nil)
+	var list struct {
+		Success bool        `json:"success"`
+		Data    []ProbeTask `json:"data"`
+		Meta    struct {
+			Total    int64 `json:"total"`
+			Page     int   `json:"page"`
+			PageSize int   `json:"page_size"`
+		} `json:"meta"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &list))
+	require.True(t, list.Success)
+	assert.Equal(t, int64(3), list.Meta.Total)
+	assert.Equal(t, 2, list.Meta.Page)
+	require.Len(t, list.Data, 1)
+	response = matrixHTTP(t, engine, "GET", "/probes/tasks?page_size=201", nil)
+	assert.Contains(t, response.Body.String(), `"success":false`)
+	response = matrixHTTP(t, engine, "GET", "/probes/budgets?day=not-a-date", nil)
+	assert.Contains(t, response.Body.String(), `"success":false`)
+	task := ProbeTask{ID: "http-unknown", Key: line.Key(), Status: "running"}
+	require.NoError(t, m.db.Create(&task).Error)
+	a, err := m.reserveProbe(task, line, "m", 1, 0, DefaultProbeConfig(), time.Now())
+	require.NoError(t, err)
+	require.NoError(t, m.completeProbe(a, healthkit.Evidence{}, healthkit.Unknown))
+	response = matrixHTTP(t, engine, "POST", "/probes/reconcile", gin.H{"id": a.ID, "reason": "missing tokens"})
+	assert.Contains(t, response.Body.String(), `"success":false`)
+	response = matrixHTTP(t, engine, "GET", "/probes/attempts?status=unknown_usage&page_size=1", nil)
+	assert.Contains(t, response.Body.String(), `"total":1`)
+	response = matrixHTTP(t, engine, "POST", "/probes/reconcile", gin.H{"id": a.ID, "tokens": 7, "reason": "verified by vendor"})
+	assert.Contains(t, response.Body.String(), `"success":true`)
+	var ledger ProbeBudgetLedger
+	require.NoError(t, m.db.First(&ledger, "id = ?", probeLedgerID(a.Day, "global")).Error)
+	assert.Equal(t, int64(7), ledger.Tokens)
+	assert.Zero(t, ledger.Unknown)
+}
+
+func TestNativeHealthContextAndCASPreserveConcurrentManualDisable(t *testing.T) {
+	m := testHealthManager(t)
+	require.NoError(t, m.db.AutoMigrate(&model.Channel{}))
+	previous := model.DB
+	model.DB = m.db
+	t.Cleanup(func() { model.DB = previous })
+	channel := model.Channel{Id: 1, Status: common.ChannelStatusAutoDisabled, Key: "placeholder", Name: "CAS fixture"}
+	require.NoError(t, m.db.Create(&channel).Error)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	written, err := model.UpdateChannelOtherInfoContext(ctx, 1, func(*model.Channel) (map[string]any, error) {
+		t.Fatal("cancelled DB context reached mutation")
+		return nil, nil
+	})
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.False(t, written)
+	lock := model.GetChannelPollingLock(1)
+	lock.Lock()
+	assert.ErrorIs(t, model.LockChannelMutexContext(ctx, lock), context.Canceled)
+	lock.Unlock()
+	var modified atomic.Bool
+	require.NoError(t, m.db.Callback().Query().After("gorm:query").Register("test:manual_status_only", func(tx *gorm.DB) {
+		if tx.Statement.Table == "channels" && modified.CompareAndSwap(false, true) {
+			require.NoError(t, m.db.Model(&model.Channel{}).Where("id = ?", 1).Update("status", common.ChannelStatusManuallyDisabled).Error)
+		}
+	}))
+	t.Cleanup(func() { _ = m.db.Callback().Query().Remove("test:manual_status_only") })
+	written, err = model.UpdateChannelOtherInfoContext(context.Background(), 1, func(c *model.Channel) (map[string]any, error) {
+		if c.Status == common.ChannelStatusManuallyDisabled {
+			return nil, nil
+		}
+		return map[string]any{"status": common.ChannelStatusEnabled}, nil
+	})
+	require.NoError(t, err)
+	assert.False(t, written)
+	var stored model.Channel
+	require.NoError(t, m.db.First(&stored, 1).Error)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, stored.Status)
+	stored.SetOtherInfo(map[string]any{"status_reason": nativeHealthOwner + "channel:1:1"})
+	require.NoError(t, m.db.Model(&model.Channel{}).Where("id = ?", 1).Update("other_info", stored.OtherInfo).Error)
+	for _, phase := range []healthkit.Phase{healthkit.Available, healthkit.Disabled, healthkit.Forced} {
+		state := healthkit.State{Key: "channel:1", Epoch: 2, Phase: phase}
+		m.states[state.Key] = StateRecord{Key: state.Key, Epoch: state.Epoch, Status: string(state.Phase)}
+		m.syncNativeHealth(state, false)
+		require.NoError(t, m.db.First(&stored, 1).Error)
+		assert.Equal(t, common.ChannelStatusManuallyDisabled, stored.Status, "old owner marker must not override status-only manual stop")
+	}
+}
+
 // verifyHealthProbeDatabaseContract is also run by the three-dialect upgrade
 // matrix; all records are isolated fixtures and no upstream request is made.
 func verifyHealthProbeDatabaseContract(t *testing.T, m *Manager) {
@@ -411,4 +840,60 @@ func verifyHealthProbeDatabaseContract(t *testing.T, m *Manager) {
 	assert.Equal(t, int64(18), ledger.Tokens)
 	assert.Zero(t, ledger.Unknown)
 	assert.Equal(t, int64(2), ledger.Calls)
+	verifyProbeBatchDatabaseContract(t, restarted)
+}
+
+func verifyProbeBatchDatabaseContract(t *testing.T, m *Manager) {
+	t.Helper()
+	batch := ProbeBatch{ID: "matrix-batch", Status: "active", Mode: "inspection", Total: 1, CreatedAt: 1, UpdatedAt: 1}
+	entity := HealthEntity{Scope: "model", ChannelID: 98765, Model: "batch-matrix"}
+	task := ProbeTask{ID: "matrix-batch-task", BatchID: batch.ID, Mode: "inspection", Key: entity.Key(), Status: "queued"}
+	require.NoError(t, m.db.Create(&batch).Error)
+	require.NoError(t, m.db.Create(&task).Error)
+	require.NoError(t, m.controlProbeBatch(batch.ID, "pause", "matrix pause", 1))
+	_, err := m.reserveProbe(task, entity, entity.Model, entity.ChannelID, 0, DefaultProbeConfig(), time.Date(2040, 3, 2, 12, 0, 0, 0, time.UTC))
+	require.Error(t, err)
+	require.NoError(t, m.controlProbeBatch(batch.ID, "resume", "matrix resume", 1))
+	require.NoError(t, m.db.Model(&ProbeTask{}).Where("id = ?", task.ID).Update("status", "running").Error)
+	a, err := m.reserveProbe(task, entity, entity.Model, entity.ChannelID, 0, DefaultProbeConfig(), time.Date(2040, 3, 2, 12, 0, 0, 0, time.UTC))
+	require.NoError(t, err)
+	require.NoError(t, m.completeProbe(a, healthkit.Evidence{}, healthkit.Unknown))
+	task.NextRunAt = time.Now().Add(time.Minute).UnixMilli()
+	require.NoError(t, m.finishProbeSlice(task, "queued", "matrix fair slice"))
+	require.NoError(t, Migrate(m.db))
+	var sliced ProbeTask
+	require.NoError(t, m.db.First(&sliced, "id = ?", task.ID).Error)
+	assert.Equal(t, "queued", sliced.Status)
+	assert.Equal(t, task.NextRunAt, sliced.NextRunAt)
+	assert.Positive(t, sliced.LastSliceAt)
+	assert.Zero(t, sliced.FinishedAt)
+	staleAuto := ProbeTask{ID: "matrix-stale-auto-slice", Key: "model:98765:removed", Status: "queued", Revision: m.Snapshot().Revision}
+	require.NoError(t, m.db.Create(&staleAuto).Error)
+	require.NoError(t, m.expireQueuedRecoveryTasks(m.Snapshot().Revision))
+	require.NoError(t, m.db.First(&staleAuto, "id = ?", staleAuto.ID).Error)
+	assert.Equal(t, "stale", staleAuto.Status)
+	require.NoError(t, m.controlProbeBatch(batch.ID, "cancel", "matrix cancel", 1))
+	var ledger ProbeBudgetLedger
+	require.NoError(t, m.db.First(&ledger, "id = ?", probeLedgerID(a.Day, "global")).Error)
+	assert.Equal(t, int64(1), ledger.Calls)
+	assert.Equal(t, int64(1), ledger.Unknown)
+	require.NoError(t, m.reconcileProbeUsage(a.ID, 9, "matrix reconciliation"))
+	batch.ID = "matrix-batch-finished"
+	require.NoError(t, m.db.Create(&batch).Error)
+	require.NoError(t, m.finishProbeBatches())
+	var finished ProbeBatch
+	require.NoError(t, m.db.First(&finished, "id = ?", batch.ID).Error)
+	assert.Equal(t, "completed", finished.Status)
+	var cancelled ProbeBatch
+	require.NoError(t, m.db.First(&cancelled, "id = ?", "matrix-batch").Error)
+	assert.Equal(t, "cancelled", cancelled.Status)
+	previous := Default
+	Default = m
+	defer func() { Default = previous }()
+	engine := gin.New()
+	registerProbeHTTP(engine.Group("/"))
+	response := httptest.NewRecorder()
+	engine.ServeHTTP(response, httptest.NewRequest("GET", "/probes/tasks?batch_id=matrix-batch&page=1&page_size=1", nil))
+	assert.Contains(t, response.Body.String(), `"total":1`)
+	assert.Contains(t, response.Body.String(), `"status":"cancelled"`)
 }

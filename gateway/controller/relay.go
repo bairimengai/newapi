@@ -248,6 +248,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// writes; without a reply instance nothing changes.
 		var lineObservation *linemanager.Observer
 		if lineRequest != nil {
+			if err := lineRequest.StartAttempt(c); err != nil {
+				newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeBadResponse, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+				break
+			}
 			lineObservation = linemanager.StartObservation(c, relayInfo.IsStream)
 		}
 		finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
@@ -299,6 +303,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		if decision.Action != "retry" {
 			break
+		}
+		if lineRequest != nil && retryParam.GetRetry() < maxRetries {
+			if err := lineRequest.WaitRetry(c); err != nil {
+				break
+			}
 		}
 	}
 

@@ -379,23 +379,55 @@ const channelOtherInfoAttempts = 5
 // one node, the channel's key lock also keeps the locked updates of this
 // process out.
 func UpdateChannelOtherInfo(channelID int, update func(channel *Channel) (map[string]any, error)) (written bool, err error) {
+	return UpdateChannelOtherInfoContext(context.Background(), channelID, update)
+}
+
+// LockChannelMutexContext never leaves a goroutine waiting on a mutex after a
+// maintenance deadline. Existing native writers keep their ordinary mutexes.
+func LockChannelMutexContext(ctx context.Context, lock *sync.Mutex) error {
+	if ctx.Done() == nil {
+		lock.Lock()
+		return nil
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if lock.TryLock() {
+			return nil
+		}
+		timer := time.NewTimer(5 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func UpdateChannelOtherInfoContext(ctx context.Context, channelID int, update func(channel *Channel) (map[string]any, error)) (written bool, err error) {
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		lock := sqliteChannelKeyLock(channelID)
-		lock.Lock()
+		if err := LockChannelMutexContext(ctx, lock); err != nil {
+			return false, err
+		}
 		defer lock.Unlock()
 	}
+	db := DB.WithContext(ctx)
 	for range channelOtherInfoAttempts {
 		var channel Channel
-		if err := DB.First(&channel, "id = ?", channelID).Error; err != nil {
+		if err := db.First(&channel, "id = ?", channelID).Error; err != nil {
 			return false, err
 		}
 		read := channel.OtherInfo
+		readStatus := channel.Status
 		updates, err := update(&channel)
 		if err != nil || updates == nil {
 			return false, err
 		}
 		updates["other_info"] = channel.OtherInfo
-		query := DB.Model(&Channel{}).Where("id = ?", channelID)
+		query := db.Model(&Channel{}).Where("id = ? AND status = ?", channelID, readStatus)
 		if read == "" {
 			query = query.Where("(other_info IS NULL OR other_info = ?)", "")
 		} else {
@@ -412,15 +444,27 @@ func UpdateChannelOtherInfo(channelID int, update func(channel *Channel) (map[st
 		// read, the row matched and already held every value written.
 		if common.UsingMainDatabase(common.DatabaseTypeMySQL) && channel.OtherInfo == read {
 			var stored Channel
-			if err := DB.Select("other_info").First(&stored, "id = ?", channelID).Error; err != nil {
+			if err := db.Select("other_info", "status").First(&stored, "id = ?", channelID).Error; err != nil {
 				return false, err
 			}
-			if stored.OtherInfo == read {
+			if stored.OtherInfo == read && stored.Status == readStatus {
 				return true, nil
 			}
 		}
 	}
 	return false, ErrChannelOtherInfoBusy
+}
+
+// SyncChannelHealthContext bounds the follow-up native ability/sync writes.
+// The caller holds the per-channel polling mutex through status and cache sync.
+func SyncChannelHealthContext(ctx context.Context, channelID int, enabled, written bool) error {
+	if err := DB.WithContext(ctx).Model(&Ability{}).Where("channel_id = ?", channelID).Update("enabled", enabled).Error; err != nil {
+		return err
+	}
+	if written {
+		return addSyncTask(DB.WithContext(ctx), SyncTopicChannels)
+	}
+	return nil
 }
 
 func GetAllChannels(startIdx int, num int, selectAll bool, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {

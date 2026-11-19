@@ -98,21 +98,34 @@ func TestDiagnosticSpoolKeepsCorruptOrConflictingRecords(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("broken"), 0600))
 	m := testHealthManager(t)
 	require.Error(t, m.ReplayTraceSpool(10))
-	assert.Equal(t, 1, m.SpoolStatus().Pending)
+	assert.Zero(t, m.SpoolStatus().Pending)
+	assert.Equal(t, 1, m.SpoolStatus().Quarantined)
 	assert.EqualValues(t, 1, m.SpoolStatus().ReplayFailures)
+	items, total, err := m.SpoolQuarantine(1, 100)
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	path = filepath.Join(directory, "quarantine", items[0].ID+".json")
 	require.FileExists(t, path)
+	require.Error(t, m.RetrySpoolQuarantine(items[0].ID, 1, "retry without restored backup"))
 	// An administrator repairs the envelope, but its identity must not overwrite
 	// an unrelated unknown request row or disappear as a false successful replay.
 	payload, err := common.Marshal(traceSpoolEnvelope{Version: 1, CreatedAt: time.Now().Unix(), Trace: final})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(path, payload, 0600))
 	require.NoError(t, m.db.Create(&Trace{ID: final.ID, UserID: 2, Status: "unknown", Error: "process ended before a final diagnostic record"}).Error)
-	require.Error(t, m.ReplayTraceSpool(10))
+	require.Error(t, m.RetrySpoolQuarantine(items[0].ID, 1, "restored original record; identity still differs"))
 	require.FileExists(t, path)
 	var row Trace
 	require.NoError(t, m.db.First(&row, "id = ?", final.ID).Error)
 	assert.Equal(t, 2, row.UserID)
 	assert.Equal(t, "unknown", row.Status)
+	restarted, err := Open(m.db)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, restarted.SpoolStatus().ReplayFailures)
+	assert.EqualValues(t, 1, restarted.SpoolStatus().QuarantineTotal)
+	items, _, err = restarted.SpoolQuarantine(1, 100)
+	require.NoError(t, err)
+	assert.Equal(t, 2, items[0].Retries)
 }
 
 func TestDiagnosticSpoolRecoversSyncedStagingAndKeepsPartialFiles(t *testing.T) {
@@ -136,7 +149,8 @@ func TestDiagnosticSpoolRecoversSyncedStagingAndKeepsPartialFiles(t *testing.T) 
 	require.NoError(t, err)
 	assert.Equal(t, 1, restarted.SpoolStatus().Pending)
 	require.Error(t, restarted.ReplayTraceSpool(10))
-	require.FileExists(t, partial)
+	assert.Equal(t, 1, restarted.SpoolStatus().Quarantined)
+	require.NoFileExists(t, partial)
 }
 
 func TestDiagnosticSpoolDisabledAndOversizeFailuresRemainVisible(t *testing.T) {
@@ -162,4 +176,86 @@ func TestDiagnosticSpoolDisabledAndOversizeFailuresRemainVisible(t *testing.T) {
 		assert.Zero(t, status.Reserved)
 		assert.EqualValues(t, 1, status.Lost)
 	})
+}
+
+func TestDiagnosticSpoolPoisonRecordDoesNotBlockHealthyEvidence(t *testing.T) {
+	directory := t.TempDir()
+	t.Setenv("LINE_DIAGNOSTIC_SPOOL_DIR", directory)
+	badName := notificationHash("bad") + ".json"
+	require.NoError(t, os.WriteFile(filepath.Join(directory, badName), []byte("broken JSON"), 0600))
+	good := Trace{ID: "good-after-bad", CreatedAt: time.Now().Unix(), Status: "success", Success: true}
+	data, err := common.Marshal(traceSpoolEnvelope{Version: 1, CreatedAt: time.Now().Unix(), Trace: good})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(directory, notificationHash(good.ID)+".json"), data, 0600))
+	m := testHealthManager(t)
+	require.Error(t, m.ReplayTraceSpool(10), "quarantine is visible while valid evidence continues")
+	var row Trace
+	require.NoError(t, m.db.First(&row, "id = ?", good.ID).Error)
+	assert.True(t, row.Success)
+	assert.Equal(t, 1, m.SpoolStatus().Quarantined)
+	assert.Zero(t, m.SpoolStatus().Pending)
+	restarted, err := Open(m.db)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, restarted.SpoolStatus().Replayed)
+	assert.EqualValues(t, 1, restarted.SpoolStatus().QuarantineTotal)
+	assert.Equal(t, "persistent_since_spool_creation", restarted.SpoolStatus().CounterScope)
+}
+
+func TestDiagnosticSpoolLostCounterSurvivesRestart(t *testing.T) {
+	t.Setenv("LINE_DIAGNOSTIC_SPOOL_DIR", t.TempDir())
+	t.Setenv("LINE_DIAGNOSTIC_SPOOL_MAX_RECORD_BYTES", "1024")
+	m := testHealthManager(t)
+	require.NoError(t, m.db.Migrator().DropTable(&Trace{}))
+	require.Error(t, m.PersistFinalTrace(Trace{ID: "oversize-persistent", Status: "failed", Attempts: []Attempt{{Model: strings.Repeat("m", 2048)}}}))
+	restarted, err := Open(m.db)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, restarted.SpoolStatus().Lost)
+	assert.EqualValues(t, 1, restarted.SpoolStatus().WriteFailures)
+}
+
+func TestDiagnosticQuarantineRetryRestoresOnlyOriginalEvidence(t *testing.T) {
+	directory := t.TempDir()
+	t.Setenv("LINE_DIAGNOSTIC_SPOOL_DIR", directory)
+	final := Trace{ID: "repairable", UserID: 9, Status: "failed", UsageSource: "unknown"}
+	name := notificationHash(final.ID) + ".json"
+	require.NoError(t, os.WriteFile(filepath.Join(directory, name), []byte("corrupt"), 0600))
+	m := testHealthManager(t)
+	require.Error(t, m.ReplayTraceSpool(10))
+	items, _, err := m.SpoolQuarantine(1, 100)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	require.Error(t, m.RetrySpoolQuarantine("../outside", 1, "invalid id"))
+	data, err := common.Marshal(traceSpoolEnvelope{Version: 1, CreatedAt: time.Now().Unix(), Trace: final})
+	require.NoError(t, err)
+	// Only an independently restored backup file is read; the API accepts no
+	// replacement JSON and cannot manufacture an inference result.
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "quarantine", items[0].ID+".json"), data, 0600))
+	require.NoError(t, m.RetrySpoolQuarantine(items[0].ID, 1, "restored exact local test backup"))
+	var row Trace
+	require.NoError(t, m.db.First(&row, "id = ?", final.ID).Error)
+	assert.Equal(t, 9, row.UserID)
+	assert.Equal(t, "failed", row.Status)
+	assert.Zero(t, m.SpoolStatus().Quarantined)
+	assert.Zero(t, m.SpoolStatus().Bytes)
+	var healthRows int64
+	require.NoError(t, m.db.Model(&StateRecord{}).Count(&healthRows).Error)
+	assert.Zero(t, healthRows)
+}
+
+func TestDiagnosticMissingFileCountsGapOnceAcrossRestart(t *testing.T) {
+	directory := t.TempDir()
+	t.Setenv("LINE_DIAGNOSTIC_SPOOL_DIR", directory)
+	final := Trace{ID: "missing-file", Status: "failed"}
+	data, err := common.Marshal(traceSpoolEnvelope{Version: 1, CreatedAt: time.Now().Unix(), Trace: final})
+	require.NoError(t, err)
+	path := filepath.Join(directory, notificationHash(final.ID)+".json")
+	require.NoError(t, os.WriteFile(path, data, 0600))
+	m := testHealthManager(t)
+	require.NoError(t, os.Remove(path))
+	require.Error(t, m.ReplayTraceSpool(10))
+	assert.EqualValues(t, 1, m.SpoolStatus().Lost)
+	restarted, err := Open(m.db)
+	require.NoError(t, err)
+	require.NoError(t, restarted.ReplayTraceSpool(10))
+	assert.EqualValues(t, 1, restarted.SpoolStatus().Lost)
 }

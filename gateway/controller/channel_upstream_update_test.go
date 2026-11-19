@@ -180,6 +180,73 @@ func TestFetchAdvancedCustomModelsRedactsQueryKeyFromTransportErrors(t *testing.
 	require.EqualError(t, queryError, "dial [REDACTED]: connection refused")
 }
 
+func TestFetchModelsStructuredDiagnosticsKeepFailureLayerAndStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	require.NoError(t, i18n.Init())
+	for _, test := range []struct {
+		name           string
+		status         int
+		body, category string
+	}{
+		{"upstream authentication", http.StatusUnauthorized, `{"error":"unauthorized"}`, "authentication"},
+		{"upstream permission", http.StatusForbidden, `{"error":"denied"}`, "authentication"},
+		{"missing model-list route", http.StatusNotFound, `{}`, "path"},
+		{"unsupported discovery", http.StatusMethodNotAllowed, `{}`, "unsupported"},
+		{"invalid response format", http.StatusOK, `not json`, "format"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+			payload, err := common.Marshal(gin.H{"type": constant.ChannelTypeOpenAI, "base_url": server.URL, "key": "diagnostic-test-placeholder"})
+			require.NoError(t, err)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(payload))
+			c.Request.Header.Set("Content-Type", "application/json")
+			FetchModels(c)
+			var response struct {
+				Success    bool                     `json:"success"`
+				Diagnostic modelDiscoveryDiagnostic `json:"diagnostic"`
+			}
+			require.NoError(t, common.Unmarshal(w.Body.Bytes(), &response))
+			assert.False(t, response.Success)
+			assert.Equal(t, test.category, response.Diagnostic.Category)
+			assert.Equal(t, "upstream", response.Diagnostic.Source)
+			assert.Equal(t, test.status, response.Diagnostic.Status)
+			assert.NotContains(t, w.Body.String(), "diagnostic-test-placeholder")
+		})
+	}
+	t.Run("local configuration", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewBufferString(`{"type":58,"base_url":"https://unreachable.invalid","key":"placeholder"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		FetchModels(c)
+		var response struct {
+			Diagnostic modelDiscoveryDiagnostic `json:"diagnostic"`
+		}
+		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &response))
+		assert.Equal(t, "configuration", response.Diagnostic.Category)
+		assert.Equal(t, "local_configuration", response.Diagnostic.Source)
+		assert.Zero(t, response.Diagnostic.Status)
+	})
+	t.Run("TLS transport", func(t *testing.T) {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("untrusted TLS must not reach model-list handler") }))
+		defer server.Close()
+		channel := newAdvancedCustomModelListChannel(server.URL, "tls-test-placeholder", "/v1/models", nil)
+		_, err := fetchChannelUpstreamModelIDs(channel)
+		require.Error(t, err)
+		var diagnostic *modelDiscoveryError
+		require.ErrorAs(t, err, &diagnostic)
+		assert.Equal(t, "tls", diagnostic.Diagnostic.Category)
+		assert.Equal(t, "transport", diagnostic.Diagnostic.Source)
+		assert.Zero(t, diagnostic.Diagnostic.Status)
+	})
+}
+
 func TestFetchOrdinaryOpenAIModelsKeepsExistingEmptyDataBehavior(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"object":"list"}`))

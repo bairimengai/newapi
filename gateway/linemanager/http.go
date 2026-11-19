@@ -30,6 +30,8 @@ func Register(group *gin.RouterGroup) {
 	RegisterDiagnostics(group)
 	RegisterAnalytics(group)
 	RegisterExports(group)
+	RegisterExecutionMetrics(group)
+	RegisterSpoolManagement(group)
 	group.GET("/config", func(c *gin.Context) { ok(c, Default.Snapshot()) })
 	group.GET("/status", func(c *gin.Context) {
 		Default.mu.RLock()
@@ -190,7 +192,7 @@ func Register(group *gin.RouterGroup) {
 			if trace.FirstTextMS != nil {
 				text = strconv.FormatInt(*trace.FirstTextMS, 10)
 			}
-			_ = writer.Write([]string{csvCell(trace.ID), time.Unix(trace.CreatedAt, 0).UTC().Format(time.RFC3339), strconv.Itoa(trace.UserID), strconv.Itoa(trace.TokenID), csvCell(trace.Alias), csvCell(trace.LineID), strconv.FormatInt(trace.Revision, 10), strconv.FormatBool(trace.Success), strconv.Itoa(trace.AttemptsCount), strconv.Itoa(trace.FailuresCount), packet, text, strconv.FormatInt(trace.CompleteMS, 10), strconv.FormatInt(trace.InputTokens, 10), strconv.FormatInt(trace.OutputTokens, 10), csvCell(trace.UsageSource), csvCell(trace.Error)})
+			_ = writer.Write([]string{csvCell(trace.ID), time.Unix(trace.CreatedAt, 0).UTC().Format(time.RFC3339), strconv.Itoa(trace.UserID), strconv.Itoa(trace.TokenID), csvCell(trace.Alias), csvCell(trace.LineID), strconv.FormatInt(trace.Revision, 10), strconv.FormatBool(trace.Success), strconv.Itoa(trace.AttemptsCount), strconv.Itoa(trace.FailuresCount), packet, text, strconv.FormatInt(trace.CompleteMS, 10), TokenCSV(trace.InputTokens, trace.UsageSource), TokenCSV(trace.OutputTokens, trace.UsageSource), UsageCSVSource(trace.UsageSource), csvCell(trace.Error)})
 		}
 		writer.Flush()
 	})

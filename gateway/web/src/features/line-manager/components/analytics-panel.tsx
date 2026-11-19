@@ -29,6 +29,12 @@ import { formatNumber, formatPercent, formatTimestamp } from '@/lib/format'
 import { readManager, type TraceQuery } from '../api'
 
 type Analytics = {
+  retried_requests?: number
+  rescued_requests?: number
+  error_distribution?: { status: number; error_code: string; count: number }[]
+  retry_distribution?: { attempts: number; count: number }[]
+  switch_reasons?: { status: string; count: number }[]
+  costs?: Record<string, string>
   requests: number
   attempts: number
   first_assignments: number
@@ -51,6 +57,8 @@ type Analytics = {
     }
   >
   channels: {
+    native_quota?: number
+    native_quota_share?: number | null
     channel_id: number
     first_assignments: number
     first_assignment_share: number
@@ -145,11 +153,86 @@ export function AnalyticsPanel({
       )}
       <p className='text-muted-foreground text-sm'>
         {t('Unknown usage attempts')}:{' '}
-        {formatNumber(data.coverage.unknown_usage_attempts)} ·{' '}
-        {t(
-          'Native fees are available per request; aggregate fees are not yet linked.'
-        )}
+        {formatNumber(data.coverage.unknown_usage_attempts)}
       </p>
+      {data.costs && (
+        <div className='space-y-1 text-sm'>
+          <p>
+            {t('Native quota recorded')}:{' '}
+            {data.costs.total_quota ?? t('Unknown')} ·{' '}
+            {t('Linked / unlinked requests')}:{' '}
+            {data.costs.linked_requests ?? t('Unknown')} /{' '}
+            {data.costs.unlinked_requests ?? t('Unknown')}
+          </p>
+          <p>
+            {t('Accounting coverage')}: {t(data.costs.status || 'unknown')}
+          </p>
+          <p className='text-muted-foreground'>
+            {t(
+              'These are recorded native consumption units, not supplier costs. Missing billing links can be delayed or absent; totals reflect the current accounting snapshot.'
+            )}
+          </p>
+        </div>
+      )}
+      <p className='text-sm'>
+        {t('Retried / rescued requests')}:{' '}
+        {formatNumber(data.retried_requests ?? 0)} /{' '}
+        {formatNumber(data.rescued_requests ?? 0)}
+      </p>
+      <div className='grid gap-3 lg:grid-cols-2'>
+        <StaticDataTable
+          data={data.switch_reasons ?? []}
+          getRowKey={(row) => row.status}
+          emptyContent={t('No recorded switch reasons')}
+          columns={[
+            {
+              id: 'reason',
+              header: t('Switch reason'),
+              cell: (row) => t(row.status),
+            },
+            {
+              id: 'count',
+              header: t('Count'),
+              cell: (row) => formatNumber(row.count),
+            },
+          ]}
+        />
+        <StaticDataTable
+          data={data.error_distribution ?? []}
+          getRowKey={(row) => `${row.status}:${row.error_code}`}
+          emptyContent={t('No error distribution')}
+          columns={[
+            { id: 'status', header: 'HTTP', cell: (row) => row.status },
+            {
+              id: 'code',
+              header: t('Error code'),
+              cell: (row) => row.error_code,
+            },
+            {
+              id: 'count',
+              header: t('Count'),
+              cell: (row) => formatNumber(row.count),
+            },
+          ]}
+        />
+        <StaticDataTable
+          data={data.retry_distribution ?? []}
+          getRowKey={(row) => String(row.attempts)}
+          emptyContent={t('No retry distribution')}
+          columns={[
+            {
+              id: 'attempts',
+              header: t('Attempts per request'),
+              cell: (row) => formatNumber(row.attempts),
+            },
+            {
+              id: 'count',
+              header: t('Requests'),
+              cell: (row) => formatNumber(row.count),
+            },
+          ]}
+        />
+      </div>
       <StaticDataTable
         data={Object.entries(data.latencies).map(([name, value]) => ({
           name,
@@ -215,6 +298,12 @@ export function AnalyticsPanel({
             header: t('Reported input / output tokens'),
             cell: (row) =>
               `${formatNumber(row.upstream_input_tokens)} / ${formatNumber(row.upstream_output_tokens)}`,
+          },
+          {
+            id: 'native-quota',
+            header: t('Native quota / share'),
+            cell: (row) =>
+              `${row.native_quota == null ? t('Unknown') : formatNumber(row.native_quota)} / ${row.native_quota_share == null ? t('Unknown') : pct(row.native_quota_share)}`,
           },
         ]}
       />

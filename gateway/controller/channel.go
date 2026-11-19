@@ -58,6 +58,45 @@ type OpenAIModelsResponse struct {
 	Success bool          `json:"success"`
 }
 
+// Discovery diagnostics identify only the layer for which we have evidence.
+// Management-session failures occur in middleware and never reach this code.
+type modelDiscoveryDiagnostic struct {
+	Category string `json:"category"`
+	Source   string `json:"source"`
+	Status   int    `json:"status,omitempty"`
+}
+type modelDiscoveryError struct {
+	Message    string
+	Diagnostic modelDiscoveryDiagnostic
+}
+
+func (e *modelDiscoveryError) Error() string { return e.Message }
+func discoveryError(err error, category, source string, status int) error {
+	if err == nil {
+		return nil
+	}
+	var existing *modelDiscoveryError
+	if errors.As(err, &existing) {
+		return err
+	}
+	return &modelDiscoveryError{Message: err.Error(), Diagnostic: modelDiscoveryDiagnostic{Category: category, Source: source, Status: status}}
+}
+func discoveryErrorMessage(err error, message string) error {
+	var existing *modelDiscoveryError
+	if errors.As(err, &existing) {
+		return &modelDiscoveryError{Message: message, Diagnostic: existing.Diagnostic}
+	}
+	return errors.New(message)
+}
+func writeModelDiscoveryFailure(c *gin.Context, err error, category, source string) {
+	diagnostic := modelDiscoveryDiagnostic{Category: category, Source: source}
+	var classified *modelDiscoveryError
+	if errors.As(err, &classified) {
+		diagnostic = classified.Diagnostic
+	}
+	common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("Failed to fetch models: {{error}}", map[string]any{"error": err.Error()}), gin.H{"diagnostic": diagnostic})
+}
+
 func parseStatusFilter(statusParam string) int {
 	switch strings.ToLower(statusParam) {
 	case "enabled", "1":
@@ -364,7 +403,7 @@ func FetchUpstreamModels(c *gin.Context) {
 
 	ids, err := fetchChannelUpstreamModelIDs(channel)
 	if err != nil {
-		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
+		writeModelDiscoveryFailure(c, err, "unknown", "unconfirmed")
 		return
 	}
 
@@ -1692,8 +1731,9 @@ func FetchModels(c *gin.Context) {
 
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"success": false,
-			"message": "Invalid request",
+			"success":    false,
+			"message":    "Invalid request",
+			"diagnostic": modelDiscoveryDiagnostic{Category: "configuration", Source: "local_configuration"},
 		})
 		return
 	}
@@ -1703,7 +1743,7 @@ func FetchModels(c *gin.Context) {
 		var err error
 		channel, err = buildAdvancedCustomModelPreviewChannel(req)
 		if err != nil {
-			common.ApiError(c, err)
+			writeModelDiscoveryFailure(c, err, "configuration", "local_configuration")
 			return
 		}
 	} else {
@@ -1726,7 +1766,7 @@ func FetchModels(c *gin.Context) {
 		}
 		if req.Type == constant.ChannelTypeTaskPlugin {
 			if err := applyTaskPluginModelPreview(channel, req); err != nil {
-				common.ApiError(c, err)
+				writeModelDiscoveryFailure(c, err, "configuration", "local_configuration")
 				return
 			}
 		}
@@ -1734,7 +1774,7 @@ func FetchModels(c *gin.Context) {
 
 	models, err := fetchChannelUpstreamModelIDs(channel)
 	if err != nil {
-		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
+		writeModelDiscoveryFailure(c, err, "unknown", "unconfirmed")
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{

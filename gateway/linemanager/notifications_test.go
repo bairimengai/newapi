@@ -1,16 +1,136 @@
 package linemanager
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 	"local/newapi/healthkit"
 )
+
+func TestNotificationIngestionKeepsCommittedProgressWhenBudgetEnds(t *testing.T) {
+	m := testHealthManager(t)
+	enableTestNotifications(t, m)
+	now := time.Now()
+	first := addTestIncident(t, m, now, "request_switch", "model:9:m", 1, 2)
+	second := addTestIncident(t, m, now, "request_switch", "model:9:m", 1, 2)
+	addTestIncident(t, m, now, "request_switch", "model:9:m", 1, 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, m.db.Callback().Create().Before("gorm:create").Register("test:notification-budget", func(tx *gorm.DB) {
+		if link, ok := tx.Statement.Dest.(*NotificationCaseEvent); ok && link.IncidentID == second.ID {
+			cancel()
+			tx.AddError(context.Canceled)
+		}
+	}))
+	require.NoError(t, m.queueNotificationsContext(ctx, now))
+	require.NoError(t, m.db.Callback().Create().Remove("test:notification-budget"))
+	var cursor NotificationCursor
+	require.NoError(t, m.db.First(&cursor, 1).Error)
+	assert.Equal(t, first.ID, cursor.LastID, "the earlier event commits even though the following transaction was cancelled")
+	var count int64
+	require.NoError(t, m.db.Model(&NotificationCaseEvent{}).Count(&count).Error)
+	assert.EqualValues(t, 1, count)
+	require.NoError(t, m.queueNotifications(now))
+	require.NoError(t, m.db.Model(&NotificationCaseEvent{}).Count(&count).Error)
+	assert.EqualValues(t, 3, count, "the next tick resumes exactly after the last committed event")
+	var item NotificationCase
+	require.NoError(t, m.db.First(&item).Error)
+	assert.EqualValues(t, 3, item.EventCount, "the cancelled event cannot increment its case twice")
+}
+
+func TestNotificationSubscriptionsMigrateAliasesAndRejectUnknown(t *testing.T) {
+	m := testHealthManager(t)
+	cfg := m.Snapshot().Config
+	cfg.Notifications.Enabled = true
+	cfg.Notifications.Recipients = []string{"ops@example.invalid"}
+	cfg.Notifications.Events = []string{"disabled", "fault_switch", "request_switch"}
+	require.NoError(t, validateNotifications(cfg.Notifications))
+	for _, kind := range []string{"automatic_penalty", "request_switch"} {
+		require.Len(t, notificationGroups(cfg.Notifications, kind), 1)
+	}
+	NormalizeNotificationSubscriptions(&cfg)
+	assert.Equal(t, []string{"automatic_penalty", "request_switch"}, cfg.Notifications.Events)
+	cfg.Notifications.Events = []string{"looks_valid_but_never_emitted"}
+	require.ErrorContains(t, validateNotifications(cfg.Notifications), "unknown notification event")
+}
+
+func TestNotificationIncidentDurableReplayIsIdempotent(t *testing.T) {
+	directory := t.TempDir()
+	t.Setenv("LINE_DIAGNOSTIC_SPOOL_DIR", directory)
+	m := testHealthManager(t)
+	enableTestNotifications(t, m)
+	require.NoError(t, m.db.Migrator().DropTable(&Incident{}))
+	previous := Attempt{Number: 1, ChannelID: 1, Model: "model", LineID: "line", Error: "Authorization=hidden-secret", Quality: "failure"}
+	current := Attempt{Number: 2, ChannelID: 2, Model: "model", LineID: "line", Success: true}
+	m.RecordSwitchWithContext("durable-switch", previous, current, "channel:1", 4, 2)
+	m.RecordNoBackupWithContext("durable-empty", "channel:1", "api_key=another-hidden", 4, 2)
+	assert.Equal(t, 2, m.SpoolStatus().Pending)
+	files, err := os.ReadDir(directory)
+	require.NoError(t, err)
+	backup := map[string][]byte{}
+	for _, file := range files {
+		if validSpoolFilename(file.Name()) {
+			data, readErr := os.ReadFile(filepath.Join(directory, file.Name()))
+			require.NoError(t, readErr)
+			backup[file.Name()] = data
+			assert.NotContains(t, string(data), "hidden-secret")
+			assert.NotContains(t, string(data), "another-hidden")
+		}
+	}
+	require.NoError(t, m.db.AutoMigrate(&Incident{}))
+	require.NoError(t, m.ReplayTraceSpool(10))
+	var events []Incident
+	require.NoError(t, m.db.Find(&events).Error)
+	require.Len(t, events, 2)
+	for _, event := range events {
+		assert.Equal(t, "pending", event.Delivery)
+		assert.Contains(t, event.Recipients, "ops@example.invalid")
+	}
+	for name, data := range backup {
+		require.NoError(t, os.WriteFile(filepath.Join(directory, name), data, 0600))
+	}
+	restarted, err := Open(m.db)
+	require.NoError(t, err)
+	require.NoError(t, restarted.ReplayTraceSpool(10))
+	var count int64
+	require.NoError(t, m.db.Model(&Incident{}).Count(&count).Error)
+	assert.EqualValues(t, 2, count, "uncertain commit replay must not duplicate alerts")
+	require.NoError(t, m.queueNotifications(time.Now()))
+	require.NoError(t, m.db.Model(&Notification{}).Count(&count).Error)
+	assert.EqualValues(t, 2, count, "only queue synthetic events; never call external SMTP")
+}
+
+func TestNotificationLateSwitchJoinsResolvedCaseWithoutRegressingEpoch(t *testing.T) {
+	m := testHealthManager(t)
+	now := time.Now()
+	addTestIncident(t, m, now, "automatic_penalty", "channel:7", 4, 2)
+	require.NoError(t, m.queueNotifications(now))
+	var first NotificationCase
+	require.NoError(t, m.db.First(&first).Error)
+	event := addTestIncident(t, m, now.Add(time.Second), "recovered", "channel:7", 5, 2)
+	detail, err := common.Marshal(map[string]any{"entity_key": "channel:7", "epoch": 5, "rule_version": 2, "before": "disabled", "after": "available"})
+	require.NoError(t, err)
+	require.NoError(t, m.db.Model(&event).Update("detail", string(detail)).Error)
+	require.NoError(t, m.queueNotifications(now.Add(time.Second)))
+	addTestIncident(t, m, now, "request_switch", "channel:7", 4, 2)
+	require.NoError(t, m.queueNotifications(now.Add(2*time.Second)))
+	var cases []NotificationCase
+	require.NoError(t, m.db.Find(&cases).Error)
+	require.Len(t, cases, 1)
+	assert.Equal(t, first.ID, cases[0].ID)
+	assert.Equal(t, "resolved", cases[0].Status)
+	assert.EqualValues(t, 5, cases[0].ActiveEpoch)
+	assert.EqualValues(t, 3, cases[0].EventCount)
+}
 
 func enableTestNotifications(t *testing.T, m *Manager) {
 	t.Helper()
@@ -251,4 +371,19 @@ func verifyNotificationDatabaseContract(t *testing.T, m *Manager) {
 	var attempt NotificationDelivery
 	require.NoError(t, m.db.Where("notification_id = ?", items[0].ID).First(&attempt).Error)
 	assert.Equal(t, "smtp_accepted", attempt.Status)
+	var epochLink NotificationCaseEpoch
+	require.NoError(t, m.db.First(&epochLink, "case_id = ?", link.CaseID).Error)
+	incident := Incident{CreatedAt: now.Unix(), Kind: "no_backup", Key: entity, RequestID: "matrix-durable", Detail: `{"reason":"matrix"}`, Delivery: "disabled"}
+	eventID := notificationHash("matrix-durable:" + t.Name())
+	require.NoError(t, m.restoreIncident(eventID, incident))
+	require.NoError(t, m.restoreIncident(eventID, incident))
+	require.NoError(t, Migrate(m.db))
+	require.NoError(t, m.restoreIncident(eventID, incident))
+	require.NoError(t, m.db.Model(&Incident{}).Where("request_id = ?", "matrix-durable").Count(&count).Error)
+	assert.EqualValues(t, 1, count, "receipt uniqueness survives repeat migration and replay")
+	incident.Detail = `{"reason":"conflicting"}`
+	require.ErrorIs(t, m.restoreIncident(eventID, incident), ErrDiagnosticConflict)
+	require.NoError(t, m.db.Model(&NotificationCase{}).Where("id = ?", link.CaseID).Update("details_expired", true).Error)
+	_, err = m.ResendNotification(items[0].ID, 1, "matrix-expired-resend", "")
+	require.ErrorContains(t, err, "expired")
 }

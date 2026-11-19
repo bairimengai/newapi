@@ -3508,6 +3508,24 @@ export function ChannelMutateDrawer({
 
             {modelFetchable && (
               <div aria-live='polite' className='mt-4 space-y-3'>
+                <div className='rounded-md border p-3 text-sm' role='status'>
+                  <p className='font-medium'>{t('Channel readiness')}</p>
+                  <p>
+                    {discoverySetupMessage
+                      ? t('Configuration incomplete')
+                      : t('Configuration readiness is checked when saving.')}
+                  </p>
+                  <p>
+                    {discovery.status === 'success'
+                      ? t('Model discovery succeeded')
+                      : t('Model discovery not verified')}
+                  </p>
+                  <p className='text-muted-foreground'>
+                    {t(
+                      'Inference is not verified by model discovery. Save the channel and use the native channel test to verify an actual model response.'
+                    )}
+                  </p>
+                </div>
                 {discoverySetupMessage && (
                   <EmptyState
                     className='min-h-0 p-3'
@@ -3533,17 +3551,25 @@ export function ChannelMutateDrawer({
                   />
                 )}
                 {discovery.status === 'error' && (
-                  <ErrorState
-                    className='min-h-0 p-3'
-                    title={t('Failed to fetch models')}
-                    description={getServerErrorMessage(
-                      discovery.error,
-                      t('Failed to fetch models')
+                  <div className='space-y-2'>
+                    {discovery.diagnostic && (
+                      <p role='status' className='text-sm'>
+                        {t(discovery.diagnostic.title)}:{' '}
+                        {t(discovery.diagnostic.help)}
+                      </p>
                     )}
-                    onRetry={() => {
-                      void handleFetchModels()
-                    }}
-                  />
+                    <ErrorState
+                      className='min-h-0 p-3'
+                      title={t('Failed to fetch models')}
+                      description={getServerErrorMessage(
+                        discovery.error,
+                        t('Failed to fetch models')
+                      )}
+                      onRetry={() => {
+                        void handleFetchModels()
+                      }}
+                    />
+                  </div>
                 )}
                 {discovery.status === 'stale' && (
                   <Alert>

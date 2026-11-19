@@ -393,6 +393,36 @@ export function PolicyEditor() {
               name='recovery.enabled'
               label='Enable scheduled recovery'
             />
+            <ConfigSelect
+              name='recovery.coverage_mode'
+              label='Recovery coverage'
+              options={[
+                { value: '', label: 'Per alias (default)' },
+                {
+                  value: 'per_alias',
+                  label: 'At least one normal candidate per alias',
+                },
+                { value: 'all', label: 'All configured candidates' },
+              ]}
+              help='Per-alias recovery requires a passing normal-priority candidate for each entry. Shared channel and model recovery still covers all configured targets.'
+            />
+            <ConfigInput
+              name='recovery.cooldown_seconds'
+              label='Recovery cooldown (seconds)'
+              numeric
+              optional
+              min={0}
+              max={604800}
+              help='Leave empty to use 60 seconds. Zero explicitly disables the cooldown.'
+            />
+            <ConfigInput
+              name='recovery.probe_interval_ms'
+              label='Delay between recovery probes (ms)'
+              numeric
+              optional
+              min={0}
+              max={60000}
+            />
             <ConfigToggle
               name='recovery.consecutive'
               label='Require consecutive successes'
@@ -402,6 +432,7 @@ export function PolicyEditor() {
               label='Probe interval (seconds)'
               numeric
               min={10}
+              max={604800}
             />
             <ConfigInput
               name='recovery.timeout_seconds'

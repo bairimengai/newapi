@@ -41,7 +41,14 @@ export function DiagnosticSettings() {
             form.getValues('diagnostics') ?? {}
           )
         ).data
-      ).data as { details: number; summaries: number },
+      ).data as {
+        details: number
+        summaries: number
+        probe_tasks?: number
+        notification_cases?: number
+        health_windows?: number
+        maintenance_runs?: number
+      },
   })
   return (
     <section className='space-y-4 rounded-lg border p-4'>
@@ -141,6 +148,20 @@ export function DiagnosticSettings() {
         {probes && (
           <>
             <ConfigInput
+              name='probes.daily_cost_micros'
+              label='Daily probe cost ceiling (micros)'
+              numeric
+              min={0}
+              help='Any positive cost ceiling currently blocks probes because a strict supplier cost bound is unavailable.'
+            />
+            <ConfigInput
+              name='probes.target_daily_cost_micros'
+              label='Per-target probe cost ceiling (micros)'
+              numeric
+              min={0}
+              help='Any positive cost ceiling currently blocks probes because a strict supplier cost bound is unavailable.'
+            />
+            <ConfigInput
               name='probes.timezone'
               label='Budget timezone'
               help='Leave empty to use Asia/Shanghai.'
@@ -193,6 +214,42 @@ export function DiagnosticSettings() {
         {diagnostics && (
           <>
             <ConfigInput
+              name='diagnostics.probe_days'
+              label='Probe task retention (days)'
+              numeric
+              optional
+              min={0}
+              max={3650}
+              help='Zero or empty keeps this evidence indefinitely. Tasks with unknown budget usage are preserved.'
+            />
+            <ConfigInput
+              name='diagnostics.notification_days'
+              label='Resolved notification retention (days)'
+              numeric
+              optional
+              min={0}
+              max={3650}
+              help='Zero or empty keeps this evidence indefinitely. Open cases and pending deliveries are preserved.'
+            />
+            <ConfigInput
+              name='diagnostics.health_window_days'
+              label='Health window history retention (days)'
+              numeric
+              optional
+              min={0}
+              max={3650}
+              help='Zero or empty keeps this history indefinitely.'
+            />
+            <ConfigInput
+              name='diagnostics.maintenance_days'
+              label='Maintenance history retention (days)'
+              numeric
+              optional
+              min={0}
+              max={3650}
+              help='Zero or empty keeps this history indefinitely.'
+            />
+            <ConfigInput
               name='diagnostics.detail_days'
               label='Detail retention (days)'
               help='Zero uses the server default of 30 days.'
@@ -223,7 +280,7 @@ export function DiagnosticSettings() {
       </div>
       <p className='text-muted-foreground text-sm'>
         {t(
-          'Expiry affects enhanced request diagnostics only. Native bills, configuration versions and health states are preserved. Disabling expiry pauses future batches.'
+          'Expiry follows each configured evidence retention period. Native bills, configuration versions, active health states and unresolved evidence are preserved. Disabling expiry pauses future batches.'
         )}
       </p>
       <Button
@@ -238,6 +295,14 @@ export function DiagnosticSettings() {
         <p role='status'>
           {t('Attempt details')}: {preview.data.details} ·{' '}
           {t('Request summaries')}: {preview.data.summaries}
+          {' · '}
+          {t('Probe tasks')}: {preview.data.probe_tasks ?? 0}
+          {' · '}
+          {t('Notification cases')}: {preview.data.notification_cases ?? 0}
+          {' · '}
+          {t('Health windows')}: {preview.data.health_windows ?? 0}
+          {' · '}
+          {t('Maintenance runs')}: {preview.data.maintenance_runs ?? 0}
         </p>
       )}
       {preview.isError && (

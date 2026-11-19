@@ -186,6 +186,24 @@ describe('routing investigation and actions', () => {
     expect(screen.getByText('Channel #2 → upstream-two')).toBeInTheDocument()
     expect(screen.getAllByText('Not applicable').length).toBeGreaterThan(0)
     expect(screen.getAllByText('0 ms').length).toBeGreaterThan(0)
+    expect(screen.queryByText('0 / 0')).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Copy diagnostic summary' })
+    ).toBeInTheDocument()
+    const clipboard = vi
+      .spyOn(navigator.clipboard, 'writeText')
+      .mockResolvedValue()
+    await user.click(
+      screen.getByRole('button', { name: 'Copy diagnostic summary' })
+    )
+    await waitFor(() => expect(clipboard).toHaveBeenCalledOnce())
+    expect(JSON.parse(clipboard.mock.calls[0][0])).toMatchObject({
+      request_id: 'request-one',
+      attempts: [
+        { channel_id: 1, input_tokens: null },
+        { channel_id: 2, input_tokens: 10 },
+      ],
+    })
     expect(
       screen.getByText(
         'Response bytes were already sent. The gateway cannot safely replay this attempt.'

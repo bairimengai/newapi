@@ -69,27 +69,57 @@ func ProbeLimitsFromContext(ctx context.Context) (ProbeLimits, bool) {
 	v, ok := ctx.Value(probeLimitsKey{}).(ProbeLimits)
 	return v, ok
 }
+func ContextWithProbeLimits(ctx context.Context, limits ProbeLimits) context.Context {
+	return context.WithValue(ctx, probeLimitsKey{}, limits)
+}
 
 type ProbeTask struct {
-	ID           string `gorm:"primaryKey;size:100" json:"id"`
-	Key          string `gorm:"size:240;index" json:"key"`
-	Epoch        uint64 `json:"epoch"`
-	Revision     int64  `json:"revision"`
-	CreatedAt    int64  `gorm:"index" json:"created_at"`
-	FinishedAt   int64  `json:"finished_at"`
-	Status       string `gorm:"size:40;index" json:"status"`
-	Planned      int    `json:"planned"`
-	Actual       int    `json:"actual"`
-	Successes    int    `json:"successes"`
-	UnknownUsage int    `json:"unknown_usage"`
-	Reason       string `gorm:"type:text" json:"reason"`
+	DetailsExpired bool   `json:"details_expired"`
+	ID             string `gorm:"primaryKey;size:100" json:"id"`
+	BatchID        string `gorm:"size:100;index" json:"batch_id"`
+	Mode           string `gorm:"size:20" json:"mode"`
+	Key            string `gorm:"size:240;index" json:"key"`
+	Epoch          uint64 `json:"epoch"`
+	Revision       int64  `json:"revision"`
+	CreatedAt      int64  `gorm:"index" json:"created_at"`
+	FinishedAt     int64  `json:"finished_at"`
+	NextRunAt      int64  `gorm:"index;default:0" json:"next_run_at"`
+	LastSliceAt    int64  `gorm:"default:0" json:"last_slice_at"`
+	Manual         bool   `json:"manual"`
+	Status         string `gorm:"size:40;index" json:"status"`
+	Planned        int    `json:"planned"`
+	Actual         int    `json:"actual"`
+	Successes      int    `json:"successes"`
+	UnknownUsage   int    `json:"unknown_usage"`
+	Reason         string `gorm:"type:text" json:"reason"`
 }
+type ProbeBatch struct {
+	ID          string `gorm:"primaryKey;size:100" json:"id"`
+	Actor       int    `json:"actor"`
+	Fingerprint string `gorm:"size:64" json:"-"`
+	Mode        string `gorm:"size:20" json:"mode"`
+	Status      string `gorm:"size:30;index" json:"status"`
+	Revision    int64  `json:"revision"`
+	CreatedAt   int64  `gorm:"index" json:"created_at"`
+	UpdatedAt   int64  `json:"updated_at"`
+	FinishedAt  int64  `json:"finished_at"`
+	Total       int    `json:"total"`
+	Dispatches  int    `json:"dispatches"`
+	Reason      string `gorm:"type:text" json:"reason"`
+}
+
+func (ProbeBatch) TableName() string { return "line_manager_probe_batches" }
+
 type ProbeAttempt struct {
 	ID              string `gorm:"primaryKey;size:100" json:"id"`
 	TaskID          string `gorm:"index;size:100" json:"task_id"`
 	Key             string `gorm:"size:240;index" json:"key"`
 	ChannelID       int    `json:"channel_id"`
 	Model           string `gorm:"size:200" json:"model"`
+	LineID          string `gorm:"size:120" json:"line_id"`
+	Alias           string `gorm:"size:200" json:"alias"`
+	PolicyVersion   int64  `json:"policy_version"`
+	QualityReason   string `gorm:"size:200" json:"quality_reason"`
 	Day             string `gorm:"size:10;index" json:"day"`
 	CreatedAt       int64  `gorm:"index" json:"created_at"`
 	FinishedAt      int64  `json:"finished_at"`
@@ -121,11 +151,14 @@ var errProbeCostUnbounded = errors.New("strict cost budget paused: upstream maxi
 func probeLedgerID(day, scope string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(day+"\x00"+scope)))
 }
+func probeAttemptID(taskID string, number, channelID int, name string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d:%s", taskID, number, channelID, name))))
+}
 
 // reserveProbe commits both global and target reservations before network I/O.
 // Unknown/crashed attempts retain their whole reservation across restarts.
 // Money limits fail closed until an adapter can prove a maximum provider cost.
-func (m *Manager) reserveProbe(task ProbeTask, entity HealthEntity, name string, channelID, number int, p ProbeConfig, now time.Time) (ProbeAttempt, error) {
+func (m *Manager) reserveProbe(task ProbeTask, entity HealthEntity, name string, channelID, number int, p ProbeConfig, now time.Time, targets ...recoveryTarget) (ProbeAttempt, error) {
 	p = p.normalized()
 	if p.DailyCostMicros > 0 || p.TargetDailyCostMicros > 0 {
 		return ProbeAttempt{}, errProbeCostUnbounded
@@ -133,8 +166,22 @@ func (m *Manager) reserveProbe(task ProbeTask, entity HealthEntity, name string,
 	location, _ := time.LoadLocation(p.Timezone)
 	day := now.In(location).Format("2006-01-02")
 	key := entity.Key()
-	attempt := ProbeAttempt{ID: fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d:%s", task.ID, number, channelID, name)))), TaskID: task.ID, Key: key, ChannelID: channelID, Model: name, Day: day, CreatedAt: now.Unix(), Status: "reserved", UsageSource: "unknown", ReservedTokens: p.MaxOutputTokens + p.InputTokenReserve, AccountedTokens: p.MaxOutputTokens + p.InputTokenReserve}
+	attempt := ProbeAttempt{ID: probeAttemptID(task.ID, number, channelID, name), TaskID: task.ID, Key: key, ChannelID: channelID, Model: name, Day: day, CreatedAt: now.Unix(), Status: "reserved", UsageSource: "unknown", ReservedTokens: p.MaxOutputTokens + p.InputTokenReserve, AccountedTokens: p.MaxOutputTokens + p.InputTokenReserve}
+	if len(targets) > 0 {
+		attempt.LineID = targets[0].LineID
+		attempt.Alias = targets[0].Alias
+		attempt.PolicyVersion = policyVersion(targets[0].Policy)
+	}
 	err := m.healthTransaction(func(tx *gorm.DB) error {
+		if task.BatchID != "" {
+			result := tx.Model(&ProbeBatch{}).Where("id = ? AND status = ?", task.BatchID, "active").Updates(map[string]any{"updated_at": now.Unix(), "dispatches": gorm.Expr("dispatches + 1")})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return errors.New("probe batch no longer active")
+			}
+		}
 		if err := tx.Create(&attempt).Error; err != nil {
 			return err
 		}
@@ -173,7 +220,7 @@ func (m *Manager) reserveProbe(task ProbeTask, entity HealthEntity, name string,
 	})
 	return attempt, err
 }
-func (m *Manager) completeProbe(attempt ProbeAttempt, evidence healthkit.Evidence, outcome healthkit.Outcome) error {
+func (m *Manager) completeProbe(attempt ProbeAttempt, evidence healthkit.Evidence, outcome healthkit.Outcome, reasons ...string) error {
 	known := evidence.UsageSource == "upstream" && evidence.InputTokens != nil && evidence.OutputTokens != nil && *evidence.InputTokens >= 0 && *evidence.OutputTokens >= 0 && *evidence.InputTokens <= 1000000000 && *evidence.OutputTokens <= 1000000000
 	accounted := attempt.ReservedTokens
 	status := "unknown_usage"
@@ -183,6 +230,9 @@ func (m *Manager) completeProbe(attempt ProbeAttempt, evidence healthkit.Evidenc
 	}
 	return m.healthTransaction(func(tx *gorm.DB) error {
 		values := map[string]any{"status": status, "finished_at": time.Now().Unix(), "outcome": string(outcome), "usage_source": evidence.UsageSource, "input_tokens": evidence.InputTokens, "output_tokens": evidence.OutputTokens, "accounted_tokens": accounted}
+		if len(reasons) > 0 {
+			values["quality_reason"] = safeIncidentText(reasons[0])
+		}
 		if evidence.Error != "" {
 			values["reason"] = safeIncidentText(evidence.Error)
 		}
@@ -198,7 +248,7 @@ func (m *Manager) completeProbe(attempt ProbeAttempt, evidence healthkit.Evidenc
 		}
 		if known {
 			for _, scope := range []string{"global", attempt.Key} {
-				if err := tx.Model(&ProbeBudgetLedger{}).Where("id = ?", probeLedgerID(attempt.Day, scope)).Updates(map[string]any{"tokens": gorm.Expr("tokens + ?", accounted-attempt.ReservedTokens), "unknown": gorm.Expr("unknown - 1")}).Error; err != nil {
+				if err := adjustProbeLedger(tx, attempt.Day, scope, attempt.ReservedTokens, accounted); err != nil {
 					return err
 				}
 			}
@@ -239,65 +289,145 @@ func (m *Manager) reconcileProbeUsage(id string, tokens int64, reason string) er
 			return ErrConflict
 		}
 		for _, scope := range []string{"global", a.Key} {
-			if err := tx.Model(&ProbeBudgetLedger{}).Where("id = ?", probeLedgerID(a.Day, scope)).Updates(map[string]any{"tokens": gorm.Expr("tokens + ?", tokens-a.AccountedTokens), "unknown": gorm.Expr("unknown - 1")}).Error; err != nil {
+			if err := adjustProbeLedger(tx, a.Day, scope, a.AccountedTokens, tokens); err != nil {
 				return err
 			}
+		}
+		if a.Status == "unknown_usage" {
+			return tx.Model(&ProbeTask{}).Where("id = ? AND unknown_usage > ?", a.TaskID, 0).Update("unknown_usage", gorm.Expr("unknown_usage - 1")).Error
 		}
 		return nil
 	})
 }
+func adjustProbeLedger(tx *gorm.DB, day, scope string, previous, actual int64) error {
+	result := tx.Model(&ProbeBudgetLedger{}).Where("id = ? AND unknown > ? AND tokens >= ? AND tokens <= ?", probeLedgerID(day, scope), 0, previous, int64(1000000000000)-max(int64(0), actual-previous)).Updates(map[string]any{"tokens": gorm.Expr("tokens + ?", actual-previous), "unknown": gorm.Expr("unknown - 1")})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("probe ledger mismatch; reservation retained for reconciliation")
+	}
+	return nil
+}
 func registerProbeHTTP(group *gin.RouterGroup) {
+	registerProbeBatchHTTP(group)
 	group.GET("/probes/tasks", func(c *gin.Context) {
-		var rows []ProbeTask
-		q := Default.db.Order("created_at DESC").Limit(200)
-		if key := c.Query("key"); key != "" {
-			q = q.Where("key = ?", key)
-		}
-		if err := q.Find(&rows).Error; err != nil {
+		page, size, err := probePage(c)
+		if err != nil {
 			fail(c, err)
 			return
 		}
-		ok(c, rows)
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+		defer cancel()
+		var rows []ProbeTask
+		q := Default.db.WithContext(ctx).Model(&ProbeTask{})
+		if key := c.Query("key"); key != "" {
+			q = q.Where(clause.Eq{Column: "key", Value: key})
+		}
+		for _, field := range []string{"batch_id", "status"} {
+			if value := c.Query(field); value != "" {
+				q = q.Where(clause.Eq{Column: field, Value: value})
+			}
+		}
+		var total int64
+		if err = q.Count(&total).Error; err == nil {
+			err = q.Order("created_at DESC, id DESC").Offset((page - 1) * size).Limit(size).Find(&rows).Error
+		}
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		c.JSON(200, gin.H{"success": true, "data": rows, "meta": gin.H{"total": total, "page": page, "page_size": size}})
 	})
 	group.GET("/probes/tasks/:id", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+		defer cancel()
+		db := Default.db.WithContext(ctx)
 		var task ProbeTask
-		if err := Default.db.First(&task, "id = ?", c.Param("id")).Error; err != nil {
+		if err := db.First(&task, "id = ?", c.Param("id")).Error; err != nil {
 			fail(c, err)
 			return
 		}
 		var attempts []ProbeAttempt
-		if err := Default.db.Where("task_id = ?", task.ID).Order("created_at, id").Find(&attempts).Error; err != nil {
+		if err := db.Where("task_id = ?", task.ID).Order("created_at, id").Limit(200).Find(&attempts).Error; err != nil {
 			fail(c, err)
 			return
 		}
-		ok(c, gin.H{"task": task, "attempts": attempts})
+		ok(c, gin.H{"task": task, "attempts": attempts, "attempts_limit": 200, "attempts_truncated": task.Actual > len(attempts)})
+	})
+	group.GET("/probes/attempts", func(c *gin.Context) {
+		page, size, err := probePage(c)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+		defer cancel()
+		q := Default.db.WithContext(ctx).Model(&ProbeAttempt{})
+		for _, field := range []string{"task_id", "status"} {
+			if value := c.Query(field); value != "" {
+				q = q.Where(clause.Eq{Column: field, Value: value})
+			}
+		}
+		var total int64
+		var rows []ProbeAttempt
+		if err = q.Count(&total).Error; err == nil {
+			err = q.Order("created_at DESC, id DESC").Offset((page - 1) * size).Limit(size).Find(&rows).Error
+		}
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		ok(c, gin.H{"items": rows, "total": total, "page": page, "page_size": size})
 	})
 	group.GET("/probes/budgets", func(c *gin.Context) {
+		page, size, err := probePage(c)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+		defer cancel()
 		var rows []ProbeBudgetLedger
 		cfg := Default.Snapshot().Config.Probes.normalized()
 		loc, _ := time.LoadLocation(cfg.Timezone)
 		day := time.Now().In(loc).Format("2006-01-02")
-		if err := Default.db.Where("day = ?", day).Order("scope").Limit(2000).Find(&rows).Error; err != nil {
+		if requested := c.Query("day"); requested != "" {
+			if _, err = time.Parse("2006-01-02", requested); err != nil {
+				fail(c, errors.New("day must be YYYY-MM-DD"))
+				return
+			}
+			day = requested
+		}
+		q := Default.db.WithContext(ctx).Model(&ProbeBudgetLedger{}).Where("day = ?", day)
+		if scope := c.Query("scope"); scope != "" {
+			q = q.Where("scope = ?", scope)
+		}
+		var total int64
+		if err = q.Count(&total).Error; err == nil {
+			err = q.Order("scope").Offset((page - 1) * size).Limit(size).Find(&rows).Error
+		}
+		if err != nil {
 			fail(c, err)
 			return
 		}
-		ok(c, gin.H{"config": cfg, "ledgers": rows, "token_accounting": "reserved_then_known_usage; unknown remains reserved", "strict_cost_supported": false})
+		ok(c, gin.H{"config": cfg, "ledgers": rows, "day": day, "total": total, "page": page, "page_size": size, "token_accounting": "reserved_then_known_usage; unknown remains reserved", "strict_cost_supported": false})
 	})
 	group.POST("/probes/reconcile", func(c *gin.Context) {
 		var input struct {
 			ID     string `json:"id"`
-			Tokens int64  `json:"tokens"`
+			Tokens *int64 `json:"tokens"`
 			Reason string `json:"reason"`
 		}
 		if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 4096), &input); err != nil {
 			fail(c, err)
 			return
 		}
-		if strings.TrimSpace(input.Reason) == "" {
+		if strings.TrimSpace(input.Reason) == "" || input.Tokens == nil {
 			fail(c, errors.New("reconciliation reason required"))
 			return
 		}
-		if err := Default.reconcileProbeUsage(input.ID, input.Tokens, fmt.Sprintf("actor %d: %s", c.GetInt("id"), input.Reason)); err != nil {
+		if err := Default.reconcileProbeUsage(input.ID, *input.Tokens, fmt.Sprintf("actor %d: %s", c.GetInt("id"), input.Reason)); err != nil {
 			fail(c, err)
 			return
 		}

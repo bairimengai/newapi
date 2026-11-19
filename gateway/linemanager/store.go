@@ -87,6 +87,7 @@ type Trace struct {
 	Attempts        []Attempt `gorm:"-" json:"attempts,omitempty"`
 }
 type Attempt struct {
+	Phase             string              `gorm:"size:24;index" json:"phase"`
 	StartedMS         int64               `json:"started_ms"`
 	Number            int                 `json:"number"`
 	ChannelID         int                 `json:"channel_id"`
@@ -144,6 +145,7 @@ func (Trace) TableName() string       { return "line_manager_traces" }
 func (Incident) TableName() string    { return "line_manager_incidents" }
 
 type Manager struct {
+	execution      executionControl
 	maintenanceMu  sync.Mutex
 	mu             sync.RWMutex
 	db             *gorm.DB
@@ -205,6 +207,7 @@ func Open(db *gorm.DB) (*Manager, error) {
 	if err = common.UnmarshalJsonStr(string(head.Payload), &cfg); err != nil {
 		return nil, err
 	}
+	NormalizeNotificationSubscriptions(&cfg)
 	if err = cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -234,6 +237,9 @@ func Open(db *gorm.DB) (*Manager, error) {
 	if err = m.db.Model(&Trace{}).Where("status = ?", "running").Updates(map[string]any{"status": "unknown", "error": "process ended before a final diagnostic record"}).Error; err != nil {
 		return nil, err
 	}
+	if err = m.db.Model(&AttemptRecord{}).Where("phase = ?", "running").Updates(map[string]any{"phase": "unknown", "quality": "unknown", "error": "process ended before the attempt outcome was recorded"}).Error; err != nil {
+		return nil, err
+	}
 	return m, nil
 }
 func (m *Manager) Snapshot() Snapshot {
@@ -242,6 +248,7 @@ func (m *Manager) Snapshot() Snapshot {
 	return Snapshot{Revision: m.snapshot.Revision, Config: cloneConfig(m.snapshot.Config)}
 }
 func (m *Manager) Publish(expected int64, cfg Config, actor int, note string) (Snapshot, error) {
+	NormalizeNotificationSubscriptions(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return Snapshot{}, err
 	}
@@ -257,7 +264,9 @@ func (m *Manager) Publish(expected int64, cfg Config, actor int, note string) (S
 	if err != nil {
 		return Snapshot{}, err
 	}
-	err = m.db.Transaction(func(tx *gorm.DB) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		result := tx.Model(&ConfigHead{}).Where("id = ? AND revision = ?", 1, expected).Updates(map[string]any{"revision": expected + 1, "payload": string(payload)})
 		if result.Error != nil {
 			return result.Error
@@ -285,6 +294,19 @@ func (m *Manager) RestoreFinalTrace(trace Trace) error {
 	return m.saveTrace(trace, true)
 }
 func (m *Manager) saveTrace(trace Trace, recovered bool) error {
+	if len(trace.Attempts) > 0 {
+		trace.AttemptsCount = len(trace.Attempts)
+		trace.FailuresCount = 0
+		for _, a := range trace.Attempts {
+			if a.Phase == "not_dispatched" {
+				trace.AttemptsCount--
+				continue
+			}
+			if !a.Success && a.Phase != "running" && a.Phase != "unknown" {
+				trace.FailuresCount++
+			}
+		}
+	}
 	payload, err := common.Marshal(trace.Attempts)
 	if err != nil {
 		return err
@@ -311,7 +333,7 @@ func (m *Manager) saveTrace(trace Trace, recovered bool) error {
 				leftJSON, _ := common.Marshal(left)
 				rightJSON, _ := common.Marshal(right)
 				if string(leftJSON) != string(rightJSON) || existing.Payload != trace.Payload {
-					return errors.New("conflicting final trace already exists")
+					return fmt.Errorf("%w: conflicting final trace already exists", ErrDiagnosticConflict)
 				}
 				return nil
 			}
@@ -339,6 +361,13 @@ func saveAttempts(tx *gorm.DB, trace Trace) error {
 		row := AttemptRecord{ID: fmt.Sprintf("%s:%d", trace.ID, attempt.Number), TraceID: trace.ID, CreatedAt: trace.CreatedAt, Attempt: attempt}
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
 			return err
+		}
+		// A reserved attempt can advance to its observed result. Already final
+		// attempts stay immutable; request-level finalization checks identity.
+		if attempt.Phase != "running" {
+			if err := tx.Model(&AttemptRecord{}).Where("id = ? AND phase IN ?", row.ID, []string{"running", "unknown"}).Select("*").Updates(&row).Error; err != nil {
+				return err
+			}
 		}
 	}
 	return nil

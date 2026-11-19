@@ -3,6 +3,7 @@ package linemanager
 import (
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -10,7 +11,59 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func TestExportLostCompletionLeaseRecoversAndUnknownUsageStaysEmpty(t *testing.T) {
+	m := testHealthManager(t)
+	now := time.Now().Add(-time.Minute).Unix()
+	for _, row := range []Trace{{ID: "a-unknown", CreatedAt: now, Status: "failed", UsageSource: "unknown"}, {ID: "b-known-zero", CreatedAt: now, Status: "success", UsageSource: "upstream"}, {ID: "c-estimated", CreatedAt: now, Status: "success", UsageSource: "estimated", InputTokens: 2, OutputTokens: 3}} {
+		require.NoError(t, m.SaveTrace(row))
+	}
+	job, err := m.CreateExportJob(1, "lease-recovery", nil, 100)
+	require.NoError(t, err)
+	interrupted := 0
+	require.NoError(t, m.db.Callback().Update().Before("gorm:update").Register("test:export-completion-outage", func(tx *gorm.DB) {
+		if tx.Statement.Schema == nil || tx.Statement.Schema.Table != (ExportJob{}).TableName() {
+			return
+		}
+		values, ok := tx.Statement.Dest.(map[string]any)
+		if !ok {
+			return
+		}
+		if values["status"] == "completed" || values["error"] == "export result could not be persisted; no download is available" {
+			_, bounded := tx.Statement.Context.Deadline()
+			assert.True(t, bounded, "completion writes must have a database deadline")
+			interrupted++
+			tx.AddError(errors.New("simulated export result database outage"))
+		}
+	}))
+	require.Error(t, m.RunOneExport())
+	assert.Equal(t, 2, interrupted)
+	require.NoError(t, m.db.Callback().Update().Remove("test:export-completion-outage"))
+	require.NoError(t, m.db.First(&job, job.ID).Error)
+	assert.Equal(t, "running", job.Status)
+	assert.Equal(t, 1, job.RunAttempts)
+	require.NoError(t, m.db.Model(&job).Update("lease_until", time.Now().Unix()-1).Error)
+	require.NoError(t, m.RunOneExport())
+	require.NoError(t, m.db.First(&job, job.ID).Error)
+	assert.Equal(t, "completed", job.Status)
+	assert.Equal(t, 2, job.RunAttempts)
+	content, err := m.ExportDownload(job.ID, 1, time.Now())
+	require.NoError(t, err)
+	rows, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(content, "\uFEFF"))).ReadAll()
+	require.NoError(t, err)
+	require.Len(t, rows, 4)
+	assert.Equal(t, []string{"", "", "unknown"}, rows[1][15:18])
+	assert.Equal(t, []string{"0", "0", "upstream"}, rows[2][15:18])
+	assert.Equal(t, []string{"2", "3", "estimated"}, rows[3][15:18])
+	exhausted := ExportJob{ActorID: 2, RequestKey: "expired-lease-budget", Status: "running", RunAttempts: 3, LeaseUntil: time.Now().Unix() - 1, ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	require.NoError(t, m.db.Create(&exhausted).Error)
+	require.NoError(t, m.RunOneExport())
+	require.NoError(t, m.db.First(&exhausted, exhausted.ID).Error)
+	assert.Equal(t, "failed", exhausted.Status)
+	assert.Contains(t, exhausted.Error, "three attempts")
+}
 
 func TestExportSnapshotFilterOwnershipExpiryAndFormulaSafety(t *testing.T) {
 	m := testHealthManager(t)
@@ -118,4 +171,11 @@ func verifyExportDatabaseContract(t *testing.T, m *Manager) {
 	repeated, err := m.CreateExportJob(1, "matrix-export", map[string]string{"alias": alias}, 100000)
 	require.NoError(t, err)
 	assert.Equal(t, item.ID, repeated.ID)
+	stale := ExportJob{ActorID: 2, RequestKey: "matrix-stale-lease", Status: "running", RunAttempts: 1, LeaseUntil: time.Now().Unix() - 1, CreatedAt: time.Now().Unix(), CutoffAt: time.Now().Unix() - 1, ExpiresAt: time.Now().Add(time.Hour).Unix(), MaxRows: 1000, Filters: "alias=matrix-export"}
+	require.NoError(t, m.db.Create(&stale).Error)
+	require.NoError(t, m.RunOneExport())
+	require.NoError(t, m.db.Omit("CSV").First(&stale, stale.ID).Error)
+	assert.Equal(t, "completed", stale.Status)
+	assert.Equal(t, 2, stale.RunAttempts)
+	assert.EqualValues(t, 501, stale.ExportedRows)
 }

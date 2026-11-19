@@ -92,12 +92,23 @@ type Sample struct {
 	Outcome   Outcome   `json:"outcome"`
 }
 type RecoveryState struct {
-	RoundID   string                    `json:"round_id"`
-	Attempts  int                       `json:"attempts"`
-	Successes int                       `json:"successes"`
-	Streak    int                       `json:"streak"`
-	Seen      map[string]bool           `json:"seen"`
-	Targets   map[string]*RecoveryState `json:"targets,omitempty"`
+	CoverageMode string                         `json:"coverage_mode,omitempty"`
+	Requirements map[string]RecoveryRequirement `json:"requirements,omitempty"`
+	RoundID      string                         `json:"round_id"`
+	Attempts     int                            `json:"attempts"`
+	Successes    int                            `json:"successes"`
+	Streak       int                            `json:"streak"`
+	Seen         map[string]bool                `json:"seen"`
+	Targets      map[string]*RecoveryState      `json:"targets,omitempty"`
+}
+
+// RecoveryRequirement describes an independently assessed candidate. Group mode
+// requires one passing candidate in every group; all mode requires every target.
+type RecoveryRequirement struct {
+	Group       string `json:"group"`
+	Attempts    int    `json:"attempts"`
+	Successes   int    `json:"successes"`
+	Consecutive bool   `json:"consecutive"`
 }
 type State struct {
 	Key               string               `json:"key"`
@@ -140,12 +151,14 @@ type Event struct {
 	Rule         Rule      `json:"rule"`
 }
 type Probe struct {
-	RoundID         string    `json:"round_id"`
-	RequestID       string    `json:"request_id"`
-	Epoch           uint64    `json:"epoch"`
-	At              time.Time `json:"at"`
-	Outcome         Outcome   `json:"outcome"`
-	CoverageTarget  string    `json:"coverage_target,omitempty"`
-	CoverageTargets []string  `json:"coverage_targets,omitempty"`
-	BypassCooldown  bool      `json:"bypass_cooldown,omitempty"`
+	CoverageMode    string                         `json:"coverage_mode,omitempty"`
+	Requirements    map[string]RecoveryRequirement `json:"requirements,omitempty"`
+	RoundID         string                         `json:"round_id"`
+	RequestID       string                         `json:"request_id"`
+	Epoch           uint64                         `json:"epoch"`
+	At              time.Time                      `json:"at"`
+	Outcome         Outcome                        `json:"outcome"`
+	CoverageTarget  string                         `json:"coverage_target,omitempty"`
+	CoverageTargets []string                       `json:"coverage_targets,omitempty"`
+	BypassCooldown  bool                           `json:"bypass_cooldown,omitempty"`
 }

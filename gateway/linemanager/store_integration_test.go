@@ -77,9 +77,17 @@ func TestStoreIntegration(t *testing.T) {
 	}
 	before, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
+	previousHadAttemptIndex := false
 	if scenario == "extension" {
 		require.True(t, before.Migrator().HasTable(&ConfigHead{}))
-		require.False(t, before.Migrator().HasTable(&AttemptRecord{}))
+		previousHadAttemptIndex = before.Migrator().HasTable(&AttemptRecord{})
+		if previousHadAttemptIndex {
+			// lines.2 already indexes attempts, but has no durable attempt phase.
+			require.False(t, before.Migrator().HasColumn(&AttemptRecord{}, "phase"))
+			var priorRows int64
+			require.NoError(t, before.Model(&AttemptRecord{}).Where("trace_id = ?", "prior-extension-upgrade").Count(&priorRows).Error)
+			require.EqualValues(t, 2, priorRows)
+		}
 	} else {
 		require.False(t, before.Migrator().HasTable(&ConfigHead{}), "fixture must not contain an earlier enhanced installation")
 	}
@@ -114,7 +122,11 @@ func TestStoreIntegration(t *testing.T) {
 		require.Equal(t, "abc", legacy.Attempts[1].Model)
 		n, e := manager.BackfillAttempts(500)
 		require.NoError(t, e)
-		require.Equal(t, 1, n)
+		if previousHadAttemptIndex {
+			require.Zero(t, n)
+		} else {
+			require.Equal(t, 1, n)
+		}
 		next, e := manager.TraceDetail(legacy.ID)
 		require.NoError(t, e)
 		require.Equal(t, legacy.Attempts, next.Attempts)
@@ -347,6 +359,8 @@ func TestStoreIntegration(t *testing.T) {
 	verifyNotificationDatabaseContract(t, manager)
 	verifyHealthProbeDatabaseContract(t, manager)
 	verifyAnalyticsDatabaseContract(t, manager)
+	verifyAnalyticsNativeBillingContract(t, manager)
+	verifyExtendedRetentionContract(t, manager)
 	verifyExportDatabaseContract(t, manager)
 	t.Logf("PASS %s/%s: full native migrations + two restarts, native rows/indexes, CAS, atomic rollback, HTTP rollback, trace query, durable health/outbox, >64 KiB payloads (config=%d trace=%d state=%d incident=%d)", engine, scenario, len(head.Payload), len(largeTrace.Payload), len(largeState.Payload), len(largeIncident.Detail))
 }

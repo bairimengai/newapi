@@ -31,30 +31,14 @@ import { formatNumber, formatTimestamp } from '@/lib/format'
 import { readManager } from '../api'
 import type { Config } from '../types'
 import { PolicyWindowsPanel } from './policy-windows-panel'
+import { ProbeBatchesPanel } from './probe-batches-panel'
+import { ProbeBudgetsPanel } from './probe-budgets-panel'
+import { ProbeTasksPanel } from './probe-tasks-panel'
+import { SpoolQuarantinePanel } from './spool-quarantine-panel'
 
-type ProbeTask = {
-  id: string
-  key: string
-  status: string
-  created_at: number
-  planned: number
-  actual: number
-  successes: number
-  unknown_usage: number
-  reason: string
-}
-type ProbeAttempt = {
-  id: string
-  channel_id: number
-  model: string
-  status: string
-  outcome: string
-  reserved_tokens: number
-  accounted_tokens: number
-  reason: string
-}
 type Operations = {
-  pending_backfill: number
+  database_available?: boolean
+  pending_backfill: number | null
   spool: {
     enabled: boolean
     ready: boolean
@@ -65,6 +49,7 @@ type Operations = {
     write_failures: number
     replayed: number
     last_error: string
+    counter_persistence_error?: string
   }
   runs: {
     id: number
@@ -77,7 +62,6 @@ type Operations = {
 export function OperationsPanel({ config }: { config: Config }) {
   const { t } = useTranslation()
   const [target, setTarget] = useState('0')
-  const [selectedTask, setSelectedTask] = useState('')
   const targets = config.routing.lines.flatMap((line) =>
     line.pools.flatMap((pool) =>
       pool.channels.flatMap((ch) =>
@@ -95,18 +79,6 @@ export function OperationsPanel({ config }: { config: Config }) {
     queryKey: ['line-manager', 'diagnostics'],
     queryFn: () => readManager<Operations>('/diagnostics'),
   })
-  const tasks = useQuery({
-    queryKey: ['line-manager', 'probes'],
-    queryFn: () => readManager<ProbeTask[]>('/probes/tasks'),
-  })
-  const detail = useQuery({
-    queryKey: ['line-manager', 'probe', selectedTask],
-    queryFn: () =>
-      readManager<{ task: ProbeTask; attempts: ProbeAttempt[] }>(
-        `/probes/tasks/${encodeURIComponent(selectedTask)}`
-      ),
-    enabled: !!selectedTask,
-  })
   const policy = useQuery({
     queryKey: ['line-manager', 'effective', chosen],
     queryFn: () =>
@@ -122,25 +94,30 @@ export function OperationsPanel({ config }: { config: Config }) {
   })
   const refresh = () => {
     void diagnostic.refetch()
-    void tasks.refetch()
     if (chosen) void policy.refetch()
-    if (selectedTask) void detail.refetch()
   }
   return (
     <div className='space-y-5'>
       <Button variant='outline' onClick={refresh}>
         {t('Refresh operations')}
       </Button>
-      {(diagnostic.isPending || tasks.isPending) && <LoadingState />}
-      {(diagnostic.isError || tasks.isError) && (
-        <ErrorState onRetry={refresh} />
-      )}
+      {diagnostic.isPending && <LoadingState />}
+      {diagnostic.isError && <ErrorState onRetry={refresh} />}
       {diagnostic.data && (
         <section className='space-y-3 rounded-lg border p-4'>
           <h3 className='font-medium'>{t('Diagnostic durability')}</h3>
+          {diagnostic.data.database_available === false && (
+            <p role='alert'>
+              {t(
+                'Database unavailable. Durable spool status remains available; database-backed diagnostics and management may be temporarily unavailable.'
+              )}
+            </p>
+          )}
           <p>
             {t('Pending historical indexing')}:{' '}
-            {formatNumber(diagnostic.data.pending_backfill)}
+            {diagnostic.data.pending_backfill === null
+              ? t('Unknown')
+              : formatNumber(diagnostic.data.pending_backfill)}
           </p>
           <div className='grid gap-3 text-sm sm:grid-cols-3'>
             {Object.entries(diagnostic.data.spool)
@@ -158,9 +135,15 @@ export function OperationsPanel({ config }: { config: Config }) {
           </div>
           <p className='text-muted-foreground text-sm'>
             {t(
-              'Pending files survive restart. Failure and replay counters cover this process lifetime only.'
+              'Pending files and counters survive restart. Quarantined records preserve failed evidence for inspection and controlled retry.'
             )}
           </p>
+          {diagnostic.data.spool.counter_persistence_error && (
+            <p role='alert'>
+              {t('Counter persistence error')}:{' '}
+              {diagnostic.data.spool.counter_persistence_error}
+            </p>
+          )}
           {diagnostic.data.spool.last_error && (
             <p role='alert'>{diagnostic.data.spool.last_error}</p>
           )}
@@ -223,74 +206,10 @@ export function OperationsPanel({ config }: { config: Config }) {
         )}
       </section>
       <PolicyWindowsPanel />
-      <section className='space-y-3'>
-        <h3 className='font-medium'>{t('Recovery probe history')}</h3>
-        <StaticDataTable
-          data={tasks.data ?? []}
-          getRowKey={(row) => row.id}
-          emptyContent={t('No probe tasks')}
-          columns={[
-            {
-              id: 'id',
-              header: t('Task'),
-              cell: (row) => (
-                <Button variant='link' onClick={() => setSelectedTask(row.id)}>
-                  {row.id}
-                </Button>
-              ),
-            },
-            {
-              id: 'time',
-              header: t('Time'),
-              cell: (row) => formatTimestamp(row.created_at),
-            },
-            { id: 'status', header: t('Status'), cell: (row) => t(row.status) },
-            {
-              id: 'counts',
-              header: t('Planned / actual / successful'),
-              cell: (row) =>
-                `${formatNumber(row.planned)} / ${formatNumber(row.actual)} / ${formatNumber(row.successes)}`,
-            },
-            {
-              id: 'reason',
-              header: t('Reason'),
-              cell: (row) => <span className='break-words'>{row.reason}</span>,
-            },
-          ]}
-        />
-        {detail.isError && (
-          <ErrorState
-            onRetry={() => {
-              void detail.refetch()
-            }}
-          />
-        )}
-        {detail.data && (
-          <StaticDataTable
-            data={detail.data.attempts ?? []}
-            getRowKey={(row) => row.id}
-            columns={[
-              {
-                id: 'target',
-                header: t('Configured target'),
-                cell: (row) => `#${row.channel_id} / ${row.model}`,
-              },
-              {
-                id: 'outcome',
-                header: t('Result'),
-                cell: (row) => `${t(row.status)} / ${t(row.outcome)}`,
-              },
-              {
-                id: 'budget',
-                header: t('Reserved / accounted tokens'),
-                cell: (row) =>
-                  `${formatNumber(row.reserved_tokens)} / ${formatNumber(row.accounted_tokens)}`,
-              },
-              { id: 'reason', header: t('Reason'), cell: (row) => row.reason },
-            ]}
-          />
-        )}
-      </section>
+      <ProbeBatchesPanel />
+      <SpoolQuarantinePanel />
+      <ProbeBudgetsPanel />
+      <ProbeTasksPanel />
       {diagnostic.data && (
         <StaticDataTable
           data={diagnostic.data.runs ?? []}

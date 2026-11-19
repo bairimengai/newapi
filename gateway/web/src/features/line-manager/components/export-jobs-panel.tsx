@@ -36,6 +36,8 @@ import { readManager, type TraceQuery } from '../api'
 import type { Page } from '../types'
 
 type ExportJob = {
+  lease_until?: number
+  run_attempts?: number
   id: string
   created_at: number
   cutoff_at: number
@@ -256,6 +258,12 @@ export function ExportJobsPanel(props: { filters: TraceQuery }) {
                     id: 'snapshot',
                     header: t('Snapshot time'),
                     cell: (row) => formatTimestamp(row.snapshot_at),
+                  },
+                  {
+                    id: 'lease',
+                    header: t('Worker attempts / lease expiry'),
+                    cell: (row) =>
+                      `${formatNumber(row.run_attempts ?? 0)} / ${row.lease_until ? formatTimestamp(row.lease_until) : t('Not applicable')}`,
                   },
                   {
                     id: 'expires',
