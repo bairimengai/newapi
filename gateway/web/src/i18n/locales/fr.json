@@ -8608,6 +8608,16 @@
     "Mail worker stopped": "Mail worker stopped",
     "Mail worker status unavailable": "Mail worker status unavailable",
     "Controller lease expires at": "Controller lease expires at",
-    "Notification counts include all nodes sharing this database.": "Notification counts include all nodes sharing this database."
+    "Notification counts include all nodes sharing this database.": "Notification counts include all nodes sharing this database.",
+    "Upstream request model": "Modèle demandé en amont",
+    "Attempt details expired": "Détails expirés",
+    "Could not load attempt details": "Chargement des détails impossible",
+    "Channel anomalies in the last 24 hours": "Anomalies par canal sur 24 heures",
+    "Each retry counts toward the channel that handled it. Recovery probes are excluded.": "Chaque tentative est attribuée au canal qui la traite. Les sondes de reprise sont exclues.",
+    "Some attempt details are unavailable. Only recorded attempts are shown.": "Certains détails manquent. Seules les tentatives enregistrées sont affichées.",
+    "No channel samples": "Aucun échantillon",
+    "Failure rate {{rate}}": "Taux d’échec {{rate}}",
+    "Other outcomes": "Autres résultats",
+    "Show all channels ({{count}})": "Afficher les {{count}} canaux"
   }
 }

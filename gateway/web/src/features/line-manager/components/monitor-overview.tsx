@@ -31,6 +31,8 @@ import { formatNumber, formatTimestamp } from '@/lib/format'
 import { getStates, readManager } from '../api'
 import { diagnosticLabel } from '../diagnostic-label'
 import type { NativeChannel, Page, Trace } from '../types'
+import { AttemptModels } from './attempt-models'
+import { ChannelAnomalyChart } from './channel-anomaly-chart'
 import { TraceDetail } from './trace-panel'
 
 export function MonitorOverview(props: {
@@ -209,6 +211,7 @@ export function MonitorOverview(props: {
           </div>
         </section>
       </div>
+      <ChannelAnomalyChart channels={channels} />
       {selected && (
         <TraceDetail id={selected} onClose={() => setSelected(null)} />
       )}
@@ -227,24 +230,6 @@ function RecentException({
 }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const detail = useQuery({
-    queryKey: ['line-manager', 'trace', row.id],
-    queryFn: () => readManager<Trace>(`/traces/${encodeURIComponent(row.id)}`),
-    enabled: !row.details_expired && (row.failures_count > 0 || !row.success),
-    staleTime: row.status === 'running' ? 0 : 300000,
-    refetchInterval: row.status === 'running' ? 30000 : false,
-  })
-  const attempts = detail.data?.attempts ?? []
-  const route: string[] = []
-  for (const attempt of attempts) {
-    const name =
-      attempt.channel_name ||
-      channels.get(attempt.channel_id) ||
-      (attempt.channel_id ? `#${attempt.channel_id}` : '')
-    if (name && name !== route.at(-1)) route.push(name)
-  }
-  const message =
-    row.error || attempts.find((a) => !a.success && a.error)?.error
   function result() {
     if (row.status === 'running') return t('Running')
     if (row.status === 'interrupted') return t('Interrupted')
@@ -263,20 +248,13 @@ function RecentException({
     >
       <span className='flex items-center justify-between gap-3'>
         <strong className='min-w-0 break-all'>
-          {row.alias || row.line_id || t('Request')}
+          {t('Public model alias')} · {row.alias || t('Not recorded')}
         </strong>
         <Badge variant={row.status === 'failed' ? 'destructive' : 'outline'}>
           {result()}
         </Badge>
       </span>
-      {route.length > 0 && (
-        <span className='block truncate text-sm' title={route.join(' → ')}>
-          {route.join(' → ')}
-        </span>
-      )}
-      {message && (
-        <span className='line-clamp-2 text-sm break-words'>{message}</span>
-      )}
+      <AttemptModels row={row} channels={channels} showError />
       <span className='text-muted-foreground flex items-center gap-1 text-xs'>
         {formatTimestamp(row.created_at)} · {t('Attempts')}{' '}
         {formatNumber(row.attempts_count, locale)}

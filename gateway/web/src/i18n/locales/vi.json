@@ -8608,6 +8608,16 @@
     "Mail worker stopped": "Mail worker stopped",
     "Mail worker status unavailable": "Mail worker status unavailable",
     "Controller lease expires at": "Controller lease expires at",
-    "Notification counts include all nodes sharing this database.": "Notification counts include all nodes sharing this database."
+    "Notification counts include all nodes sharing this database.": "Notification counts include all nodes sharing this database.",
+    "Upstream request model": "Mô hình yêu cầu lên nhà cung cấp",
+    "Attempt details expired": "Chi tiết lần thử đã hết hạn",
+    "Could not load attempt details": "Không tải được chi tiết lần thử",
+    "Channel anomalies in the last 24 hours": "Bất thường theo kênh trong 24 giờ",
+    "Each retry counts toward the channel that handled it. Recovery probes are excluded.": "Mỗi lần thử lại được tính cho kênh xử lý. Không tính các lần dò phục hồi.",
+    "Some attempt details are unavailable. Only recorded attempts are shown.": "Một số chi tiết không còn khả dụng. Chỉ hiển thị những lần thử đã ghi nhận.",
+    "No channel samples": "Chưa có mẫu",
+    "Failure rate {{rate}}": "Tỷ lệ lỗi {{rate}}",
+    "Other outcomes": "Kết quả khác",
+    "Show all channels ({{count}})": "Xem tất cả {{count}} kênh"
   }
 }

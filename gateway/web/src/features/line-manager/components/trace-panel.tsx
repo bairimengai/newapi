@@ -40,6 +40,7 @@ import { exportTraces, readManager, type TraceQuery } from '../api'
 import { diagnosticSummary, hasKnownUsage } from '../trace-diagnostics'
 import type { Page, Trace } from '../types'
 import { AnalyticsPanel } from './analytics-panel'
+import { AttemptModels } from './attempt-models'
 import { ExportJobsPanel } from './export-jobs-panel'
 import { NativeTaskResults } from './native-task-results'
 
@@ -442,10 +443,15 @@ export function TracePanel(
               },
               {
                 id: 'route',
-                header: t('Alias / line'),
+                header: props.anomalies
+                  ? t('Public model alias')
+                  : t('Alias / line'),
                 cell: (row) => (
                   <div>
-                    <p className='font-medium'>{row.alias}</p>
+                    <p className='font-medium'>
+                      {row.alias || t('Not recorded')}
+                    </p>
+                    {props.anomalies && <AttemptModels row={row} />}
                     <p className='text-muted-foreground text-xs'>
                       {row.line_id} · v{row.revision}
                     </p>
@@ -668,7 +674,9 @@ export function TraceDetail(props: { id: string | null; onClose: () => void }) {
                     {t(attempt.phase || 'unknown')}
                   </Badge>
                   <span className='font-medium'>
-                    {t('Channel')} #{attempt.channel_id} → {attempt.model}
+                    {t('Channel')} #{attempt.channel_id} ·{' '}
+                    {t('Upstream request model')} ·{' '}
+                    {attempt.model || t('Not recorded')}
                   </span>
                   <Badge
                     variant={attempt.success ? 'outline' : 'destructive'}

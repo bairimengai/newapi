@@ -8608,6 +8608,16 @@
     "Mail worker stopped": "邮件处理进程已停止",
     "Mail worker status unavailable": "邮件处理状态不可用",
     "Controller lease expires at": "控制节点租约到期时间",
-    "Notification counts include all nodes sharing this database.": "通知计数包含共享此数据库的全部节点。"
+    "Notification counts include all nodes sharing this database.": "通知计数包含共享此数据库的全部节点。",
+    "Upstream request model": "實際請求模型",
+    "Attempt details expired": "嘗試明細已過期",
+    "Could not load attempt details": "嘗試明細載入失敗",
+    "Channel anomalies in the last 24 hours": "近 24 小時渠道異常分布",
+    "Each retry counts toward the channel that handled it. Recovery probes are excluded.": "每次重試分別計入接手的渠道，恢復探測不參與統計。",
+    "Some attempt details are unavailable. Only recorded attempts are shown.": "部分嘗試明細缺失，圖表僅統計有記錄的嘗試。",
+    "No channel samples": "暫無樣本",
+    "Failure rate {{rate}}": "失敗率 {{rate}}",
+    "Other outcomes": "其他結果",
+    "Show all channels ({{count}})": "查看全部 {{count}} 個渠道"
   }
 }

@@ -8608,6 +8608,16 @@
     "Mail worker stopped": "Mail worker stopped",
     "Mail worker status unavailable": "Mail worker status unavailable",
     "Controller lease expires at": "Controller lease expires at",
-    "Notification counts include all nodes sharing this database.": "Notification counts include all nodes sharing this database."
+    "Notification counts include all nodes sharing this database.": "Notification counts include all nodes sharing this database.",
+    "Upstream request model": "上流リクエストのモデル",
+    "Attempt details expired": "試行の詳細は期限切れです",
+    "Could not load attempt details": "試行の詳細を取得できません",
+    "Channel anomalies in the last 24 hours": "過去24時間のチャネル別異常",
+    "Each retry counts toward the channel that handled it. Recovery probes are excluded.": "再試行は処理したチャネルに計上します。復旧確認は含みません。",
+    "Some attempt details are unavailable. Only recorded attempts are shown.": "一部の試行の詳細がないため、記録済みの試行のみを表示します。",
+    "No channel samples": "サンプルなし",
+    "Failure rate {{rate}}": "失敗率 {{rate}}",
+    "Other outcomes": "その他の結果",
+    "Show all channels ({{count}})": "全{{count}}チャネルを表示"
   }
 }

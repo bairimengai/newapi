@@ -28,7 +28,7 @@ import { formatNumber, formatPercent, formatTimestamp } from '@/lib/format'
 
 import { readManager, type TraceQuery } from '../api'
 
-type Analytics = {
+export type Analytics = {
   retried_requests?: number
   rescued_requests?: number
   error_distribution?: { status: number; error_code: string; count: number }[]
