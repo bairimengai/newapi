@@ -28,6 +28,14 @@
 
 上述 HTTP/WebSocket/SMTP 实测使用本地模拟供应商及 Mailpit。真实供应商的限流、流式/非文本兼容、实际费用和外部邮箱投递仍需填写真实渠道与现有 SMTP 后按预算验收；24 小时稳定性、目标服务器容量上限、完整网络分区和磁盘写满演练尚未执行。通用异步任务健康判断针对提交阶段，最终结果只读关联原生任务；旧 Midjourney 专用路由保留原生实现。
 
+### lines.4 发布与雨云升级（2026-11-19）
+
+- 源码提交 `4eb1314` 已推送 `git@gitee.com:ydyczzpt/newapi.git` 的 `codex/newapi-line-manager` 分支。最终镜像 `new-api-lines:v1.0.0-rc.51-lines.4` 摘要为 `sha256:26ee6795597a306d308658a8a237640e71c562a0735878c0924eca8c9904dcc9`；归档 `images-lines4-release2.tar.gz` 为 80,334,507 字节，SHA256 `dae1cf6d4653ff52d21ed3801136d8a53198ec85e65cd63a4a45160f5d6c5e17`。
+- 本机独立集群的 2 个网关和 2 个控制节点均运行该镜像且健康；最后 48 次模拟调用通过，临时配置和价格恢复，10 个测试渠道及 5 个测试令牌均经权威查询确认停用，准入残留为 0。重启网关后，原始请求的两次尝试、2/3 token、唯一账单及配置/价格再次通过只读核对，模拟上游随后停止。
+- 雨云于 `2026-11-19 09:28:53 UTC` 完成单实例 lines.3→lines.4 更新，服务仍为 `/opt/newapi-test` 下的 `newapi-rainyun-test`，网关只监听 `127.0.0.1:3005`。只替换网关，MySQL/Redis 容器、持久卷和旧镜像保留；本机集群/外部监控验收不等于雨云已启用多实例或监控 overlay。
+- 新备份位于 `/opt/newapi-test/backups/upgrade-lines4-20261119T092842Z-dca1a980`，包含部署秘密文件、Compose 配置和 135,837 字节的 SQL 备份；SQL SHA256 为 `46a18a7a2847382f2c1711bb024762215f2d1a10751cf7324e45403e85be2438`。保护字段摘要核对无差异，包含用户密码、渠道及令牌密钥、余额、状态和模型价格。没有重置管理员密码、登录管理员、调用真实上游或发送外部邮件。
+- 升级后本机及服务器两侧经正常 DNS 和有效 TLS 访问 `https://api.ydyczzpt.tech/api/status` 均返回 200 与 lines.4；匿名增强配置及原生渠道查询均为 401。数据库运行模式为 standalone、集群节点为 0；网关/MySQL/Redis 健康，重启计数为 0。同机既有 `ios.ydyczzpt.tech` 与 `www.ydyczzpt.tech` 按原重定向后均为 200，TLS 正常。脱敏升级与后验收回执保存在工作区外 `E:/local-dev/newapi-test/rainyun-20261119/`。
+
 ### lines.3 历史实现与验收
 
 按 [缺口关闭方案](gap-closure-plan-v1.5.md) 持续实施。官方源码固定为 `v1.0.0-rc.51`，以下保留当时扩展版 `v1.0.0-rc.51-lines.3` 的实现与验收记录；扩展编号不代表上游版本更新。这些历史记录不能代替 lines.4 的验收。
