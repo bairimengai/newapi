@@ -72,6 +72,7 @@ export default defineConfig(({ envMode }) => {
       proxy: devProxy,
     },
     output: {
+      ...(process.env.MONITOR_ASSET_PREFIX && { assetPrefix: process.env.MONITOR_ASSET_PREFIX }),
       // Production optimizations
       minify: isProd,
       target: 'web',
