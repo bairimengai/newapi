@@ -13,6 +13,7 @@ import (
 )
 
 type QualityConfig struct {
+	MaxFirstTextMS       int    `json:"max_first_text_ms"`
 	MinOutputTokens      int    `json:"min_output_tokens"`
 	MaxOutputTokens      int    `json:"max_output_tokens"`
 	AllowEstimatedTokens bool   `json:"allow_estimated_tokens"`
@@ -151,6 +152,9 @@ func validatePolicy(p EffectivePolicy) error {
 	}
 	if h.Comparison != "success_below" && h.Comparison != "failure_at_least" {
 		return errors.New("invalid health comparison")
+	}
+	if q.MaxFirstTextMS < 0 {
+		return errors.New("max_first_text_ms must be nonnegative")
 	}
 	if q.MinOutputTokens < 0 || q.MaxOutputTokens < 0 || (q.MaxOutputTokens > 0 && q.MaxOutputTokens < q.MinOutputTokens) {
 		return errors.New("invalid output token limits")

@@ -517,7 +517,7 @@ func (o *Observer) inspect(data []byte) {
 	}
 }
 func qualityRule(q QualityConfig) healthkit.QualityRule {
-	return healthkit.QualityRule{MinOutputTokens: int64(q.MinOutputTokens), MaxOutputTokens: int64(q.MaxOutputTokens), AllowEstimatedTokens: q.AllowEstimatedTokens, UnknownUsage: q.UnknownUsage, RequireText: q.RequireText, EmptyIsFailure: q.EmptyIsFailure}
+	return healthkit.QualityRule{MaxFirstTextMS: int64(q.MaxFirstTextMS), MinOutputTokens: int64(q.MinOutputTokens), MaxOutputTokens: int64(q.MaxOutputTokens), AllowEstimatedTokens: q.AllowEstimatedTokens, UnknownUsage: q.UnknownUsage, RequireText: q.RequireText, EmptyIsFailure: q.EmptyIsFailure}
 }
 func (o *Observer) Evidence(completed bool) healthkit.Evidence {
 	o.mu.Lock()
@@ -530,6 +530,9 @@ func (o *Observer) Evidence(completed bool) healthkit.Evidence {
 	}
 	fullyObserved := o.protocolRecognized && !o.truncated && !incompleteTool
 	e := healthkit.Evidence{Completed: completed && (!o.stream || o.completed), ObservationIncomplete: !fullyObserved, TextPresent: o.textPresent, ProtocolValid: validTool && !incompleteTool, OutputTokens: o.outputTokens, UsageSource: "unknown", Attribution: "upstream"}
+	if o.stream {
+		e.FirstTextMS = o.firstText
+	}
 	if o.inputObserved {
 		n := o.inputTokens
 		e.InputTokens = &n
@@ -590,7 +593,7 @@ func CheckQuality(c *gin.Context) error {
 		o.inspect(o.upstream.Bytes())
 		o.mu.Unlock()
 	}
-	assessment := healthkit.Assess(qualityRule(r.Config.PolicyFor(r.Target).Quality), o.Evidence(true))
+	assessment := healthkit.Assess(ProtocolQualityRule(o, qualityRule(r.Config.PolicyFor(r.Target).Quality)), o.Evidence(true))
 	o.assessment = assessment
 	if assessment.Outcome == healthkit.Failure && !o.ResponseWriter.Written() {
 		return &QualityError{Reason: assessment.Primary}

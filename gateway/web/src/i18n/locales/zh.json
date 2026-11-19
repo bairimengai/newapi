@@ -8663,6 +8663,12 @@
     "No channel samples": "暂无样本",
     "Failure rate {{rate}}": "失败率 {{rate}}",
     "Other outcomes": "其他结果",
-    "Show all channels ({{count}})": "查看全部 {{count}} 个渠道"
+    "Show all channels ({{count}})": "查看全部 {{count}} 个渠道",
+    "Failure reasons": "失败原因",
+    "first_text_too_slow": "首字耗时超限",
+    "upstream_call_failed": "调用失败",
+    "failure_reason_unrecorded": "原因未记录",
+    "First text latency limit (ms)": "首字耗时上限（毫秒）",
+    "0 disables the rule. A streaming text attempt fails if the first visible text arrives later than this limit.": "填 0 关闭。流式文本从本次渠道尝试开始计时，到第一个可见文字输出为止。超过上限计为异常。"
   }
 }

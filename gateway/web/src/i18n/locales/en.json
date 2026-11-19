@@ -8631,6 +8631,12 @@
     "No channel samples": "No channel samples",
     "Failure rate {{rate}}": "Failure rate {{rate}}",
     "Other outcomes": "Other outcomes",
-    "Show all channels ({{count}})": "Show all channels ({{count}})"
+    "Show all channels ({{count}})": "Show all channels ({{count}})",
+    "Failure reasons": "Failure reasons",
+    "first_text_too_slow": "First text arrived late",
+    "upstream_call_failed": "Call failed",
+    "failure_reason_unrecorded": "Reason not recorded",
+    "First text latency limit (ms)": "First text latency limit (ms)",
+    "0 disables the rule. A streaming text attempt fails if the first visible text arrives later than this limit.": "0 disables the rule. A streaming text attempt fails if the first visible text arrives later than this limit."
   }
 }

@@ -1,8 +1,8 @@
 # New API 线路与模型调度扩展
 
-基于 QuantumNous/new-api `v1.0.0-rc.51`，当前源码为扩展版本 `v1.0.0-rc.51-lines.8`。官方源码固定在提交 `c9c6da2786b6a0912215127e78e28fbc6650c85f`，来源与校验见 [UPSTREAM-PROVENANCE.json](gateway/UPSTREAM-PROVENANCE.json)。这是含完整网关源码的工程，线路管理入口为 `/line-manager`，中文渠道监控入口为 `/line-monitor`，普通调用与原生控制台继续保留。源码版本不代表已部署；各扩展版本的实现与验收分别记录在 [构筑记录](docs/build-v1.5.md)。
+基于 QuantumNous/new-api `v1.0.0-rc.51`，当前源码为扩展版本 `v1.0.0-rc.51-lines.9`。官方源码固定在提交 `c9c6da2786b6a0912215127e78e28fbc6650c85f`，来源与校验见 [UPSTREAM-PROVENANCE.json](gateway/UPSTREAM-PROVENANCE.json)。这是含完整网关源码的工程，线路管理入口为 `/line-manager`，中文渠道监控入口为 `/line-monitor`，普通调用与原生控制台继续保留。源码版本不代表已部署；各扩展版本的实现与验收分别记录在 [构筑记录](docs/build-v1.5.md)。
 
-雨云有请求运行时，可独立更新中文监控前端。以 `MONITOR_ASSET_PREFIX=/_monitor-ui/lines8/` 构建 `gateway/web`，将 `dist` 文件部署到 `/var/www/newapi-monitor-ui/lines8/`，再将 [监控站点片段](deploy/nginx.monitor-ui.conf) 安装到 `/etc/nginx/newapi-monitor-ui.d/`。检查 `nginx -t` 后平滑重载。监控和线路管理使用原站登录和 API。下次切回网关内置页面时移除该片段并重载，旧资源可保留到原有标签页关闭。
+雨云有请求运行时，可独立更新中文监控前端。以 `MONITOR_ASSET_PREFIX=/_monitor-ui/lines9/` 构建 `gateway/web`，将 `dist` 文件部署到 `/var/www/newapi-monitor-ui/lines9/`，再将 [监控站点片段](deploy/nginx.monitor-ui.conf) 安装到 `/etc/nginx/newapi-monitor-ui.d/`。检查 `nginx -t` 后平滑重载。监控和线路管理使用原站登录和 API。下次切回网关内置页面时移除该片段并重载，旧资源可保留到原有标签页关闭。
 
 
 默认单实例，也提供独立 control 服务与多个 gateway 的部署。Go 调度及健康策略在请求处理过程中运行，恢复探测、强制状态到期和邮件投递由后台任务处理；集群由持有数据库租约的 control 执行共享任务。配置、版本、尝试日志、健康状态、邮件队列均进入业务数据库，集群轮询和准入也使用数据库协调；部署模板默认 MySQL。没有用日志轮询来替代请求内调度，也没有在重试时重新调用公网 `/v1` 接口。

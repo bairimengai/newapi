@@ -8618,6 +8618,12 @@
     "No channel samples": "サンプルなし",
     "Failure rate {{rate}}": "失敗率 {{rate}}",
     "Other outcomes": "その他の結果",
-    "Show all channels ({{count}})": "全{{count}}チャネルを表示"
+    "Show all channels ({{count}})": "全{{count}}チャネルを表示",
+    "Failure reasons": "失敗の理由",
+    "first_text_too_slow": "最初の文字の遅延超過",
+    "upstream_call_failed": "呼び出し失敗",
+    "failure_reason_unrecorded": "理由の記録なし",
+    "First text latency limit (ms)": "最初の文字の遅延上限（ミリ秒）",
+    "0 disables the rule. A streaming text attempt fails if the first visible text arrives later than this limit.": "0 で無効。ストリームで最初の文字が上限より遅く届くと異常と判定します。"
   }
 }

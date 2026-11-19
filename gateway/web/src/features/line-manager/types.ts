@@ -76,6 +76,7 @@ export const lineSchema = z.object({
   }),
 })
 export const qualitySchema = z.object({
+  max_first_text_ms: z.number().int().min(0).optional(),
   min_output_tokens: z.number().int().min(0),
   max_output_tokens: z.number().int().min(0),
   allow_estimated_tokens: z.boolean(),

@@ -65,6 +65,7 @@ export type Analytics = {
     attempts: number
     attempt_share: number
     successful_attempts: number
+    failure_reasons?: { reason: string; count: number }[] | null
     failed_attempts: number
     unknown_usage_attempts: number
     upstream_input_tokens: number

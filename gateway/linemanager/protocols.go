@@ -231,6 +231,7 @@ func (r *Request) ProtocolEvidence(c *gin.Context, o *Observer, evidence healthk
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	evidence.FirstTextMS = nil
 	o.firstText = nil // Binary payloads, task acceptance and session handshakes are not text.
 	valid, complete := false, false
 	switch o.protocol.kind {
@@ -279,7 +280,7 @@ func ProtocolQualityForKind(kind string, rule healthkit.QualityRule) healthkit.Q
 		rule.RequireText = false
 		// Tokens measure text length, not image count, audio duration, task
 		// acceptance or a multi-turn session. Actual usage remains visible.
-		rule.MinOutputTokens, rule.MaxOutputTokens = 0, 0
+		rule.MinOutputTokens, rule.MaxOutputTokens, rule.MaxFirstTextMS = 0, 0, 0
 	}
 	return rule
 }

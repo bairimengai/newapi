@@ -248,6 +248,14 @@ export function PolicyEditor() {
         <CardContent>
           <FieldGroup className='grid gap-4 sm:grid-cols-2'>
             <ConfigInput
+              name='quality.max_first_text_ms'
+              label='First text latency limit (ms)'
+              help='0 disables the rule. A streaming text attempt fails if the first visible text arrives later than this limit.'
+              numeric
+              optional
+              min={0}
+            />
+            <ConfigInput
               name='quality.min_output_tokens'
               label='Minimum output tokens'
               numeric

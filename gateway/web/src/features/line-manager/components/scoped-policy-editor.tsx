@@ -32,6 +32,7 @@ import type { Config } from '../types'
 import { ConfigInput, ConfigSelect, ConfigToggle } from './config-fields'
 
 const labels: Record<string, string> = {
+  max_first_text_ms: 'First text latency limit (ms)',
   min_output_tokens: 'Minimum output tokens',
   max_output_tokens: 'Maximum output tokens',
   allow_estimated_tokens: 'Allow estimated tokens for health checks',

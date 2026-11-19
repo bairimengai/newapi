@@ -8618,6 +8618,12 @@
     "No channel samples": "Нет данных",
     "Failure rate {{rate}}": "Доля ошибок {{rate}}",
     "Other outcomes": "Другие исходы",
-    "Show all channels ({{count}})": "Показать все каналы ({{count}})"
+    "Show all channels ({{count}})": "Показать все каналы ({{count}})",
+    "Failure reasons": "Причины сбоев",
+    "first_text_too_slow": "Задержка первого текста превышена",
+    "upstream_call_failed": "Ошибка вызова",
+    "failure_reason_unrecorded": "Причина не записана",
+    "First text latency limit (ms)": "Предел задержки первого текста (мс)",
+    "0 disables the rule. A streaming text attempt fails if the first visible text arrives later than this limit.": "0 отключает правило. Потоковая попытка считается неудачной, если первый видимый текст приходит позже предела."
   }
 }

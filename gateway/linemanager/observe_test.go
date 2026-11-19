@@ -35,6 +35,7 @@ func TestProtocolObservationAndUnwrittenQualityBoundary(t *testing.T) {
 			c, _ := gin.CreateTestContext(w)
 			c.Set(requestKey, &Request{Config: DefaultConfig()})
 			o := StartObservation(c, tc.stream)
+			o.started = time.Now().Add(-time.Second)
 			response := &http.Response{Body: io.NopCloser(strings.NewReader(tc.body))}
 			ObserveUpstream(c, response)
 			data, err := io.ReadAll(response.Body)
@@ -50,11 +51,15 @@ func TestProtocolObservationAndUnwrittenQualityBoundary(t *testing.T) {
 			assert.Equal(t, "upstream", e.UsageSource)
 			assert.Equal(t, tc.tool, e.ProtocolValid)
 			require.NotNil(t, o.firstPacket)
+			RequestOf(c).Config.Quality.MaxFirstTextMS = 500
+			require.NoError(t, CheckQuality(c))
 			if tc.stream {
+				assert.Equal(t, "first_text_too_slow", o.assessment.Primary)
 				require.NotNil(t, o.firstText)
 				assert.True(t, o.ResponseWriter.Written())
 			} else {
 				assert.Nil(t, o.firstText)
+				assert.Equal(t, healthkit.Success, o.assessment.Outcome)
 				assert.False(t, o.ResponseWriter.Written())
 				assert.Empty(t, w.Body.String())
 				require.NoError(t, o.Commit())

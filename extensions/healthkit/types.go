@@ -57,6 +57,7 @@ func DefaultRule() Rule {
 }
 
 type QualityRule struct {
+	MaxFirstTextMS       int64  `json:"max_first_text_ms"`
 	MinOutputTokens      int64  `json:"min_output_tokens"`
 	MaxOutputTokens      int64  `json:"max_output_tokens"`
 	AllowEstimatedTokens bool   `json:"allow_estimated_tokens"`
@@ -65,6 +66,7 @@ type QualityRule struct {
 	EmptyIsFailure       bool   `json:"empty_is_failure"`
 }
 type Evidence struct {
+	FirstTextMS           *int64 `json:"first_text_ms,omitempty"`
 	ObservationIncomplete bool   `json:"observation_incomplete"`
 	Completed             bool   `json:"completed"`
 	TextPresent           bool   `json:"text_present"`

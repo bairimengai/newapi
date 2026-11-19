@@ -28,22 +28,27 @@ type AnalyticsLatency struct {
 	P95MS   *int64 `json:"p95_ms"`
 	P99MS   *int64 `json:"p99_ms"`
 }
+type AnalyticsFailureReason struct {
+	Reason string `json:"reason"`
+	Count  int64  `json:"count"`
+}
 type AnalyticsChannel struct {
-	NativeQuota           int64    `json:"native_quota"`
-	NativeQuotaShare      *float64 `json:"native_quota_share"`
-	ChannelID             int      `json:"channel_id"`
-	FirstAssignments      int64    `json:"first_assignments"`
-	FirstAssignmentShare  float64  `gorm:"-" json:"first_assignment_share"`
-	Attempts              int64    `json:"attempts"`
-	AttemptShare          float64  `gorm:"-" json:"attempt_share"`
-	SuccessfulAttempts    int64    `json:"successful_attempts"`
-	FailedAttempts        int64    `json:"failed_attempts"`
-	UnknownUsageAttempts  int64    `json:"unknown_usage_attempts"`
-	UpstreamInputTokens   int64    `json:"upstream_input_tokens"`
-	UpstreamOutputTokens  int64    `json:"upstream_output_tokens"`
-	EstimatedInputTokens  int64    `json:"estimated_input_tokens"`
-	EstimatedOutputTokens int64    `json:"estimated_output_tokens"`
-	ReportedTokenShare    *float64 `gorm:"-" json:"reported_token_share"`
+	FailureReasons        []AnalyticsFailureReason `gorm:"-" json:"failure_reasons"`
+	NativeQuota           int64                    `json:"native_quota"`
+	NativeQuotaShare      *float64                 `json:"native_quota_share"`
+	ChannelID             int                      `json:"channel_id"`
+	FirstAssignments      int64                    `json:"first_assignments"`
+	FirstAssignmentShare  float64                  `gorm:"-" json:"first_assignment_share"`
+	Attempts              int64                    `json:"attempts"`
+	AttemptShare          float64                  `gorm:"-" json:"attempt_share"`
+	SuccessfulAttempts    int64                    `json:"successful_attempts"`
+	FailedAttempts        int64                    `json:"failed_attempts"`
+	UnknownUsageAttempts  int64                    `json:"unknown_usage_attempts"`
+	UpstreamInputTokens   int64                    `json:"upstream_input_tokens"`
+	UpstreamOutputTokens  int64                    `json:"upstream_output_tokens"`
+	EstimatedInputTokens  int64                    `json:"estimated_input_tokens"`
+	EstimatedOutputTokens int64                    `json:"estimated_output_tokens"`
+	ReportedTokenShare    *float64                 `gorm:"-" json:"reported_token_share"`
 }
 type AnalyticsCoverage struct {
 	ExpiredDetails          int64 `json:"expired_details"`
@@ -208,10 +213,11 @@ func (m *Manager) Analytics(c *gin.Context) (AnalyticsResult, error) {
 		if err = a.Session(&gorm.Session{}).Select("COALESCE(NULLIF(quality, ''), 'unknown') AS outcome, COUNT(*) AS count").Group("COALESCE(NULLIF(quality, ''), 'unknown')").Order("outcome").Scan(&result.AttemptOutcomes).Error; err != nil {
 			return err
 		}
+		const failedAttempt = `CASE WHEN success = ? OR phase IN ('running','unknown') OR quality IN ('unknown','cancelled') THEN 0 ELSE 1 END`
 		columns := `channel_id, COUNT(*) AS attempts,
    SUM(CASE WHEN number = 1 THEN 1 ELSE 0 END) AS first_assignments,
    SUM(CASE WHEN success = ? THEN 1 ELSE 0 END) AS successful_attempts,
-   SUM(CASE WHEN success = ? OR phase IN ('running','unknown') OR quality IN ('unknown','cancelled') THEN 0 ELSE 1 END) AS failed_attempts,
+   SUM(` + failedAttempt + `) AS failed_attempts,
    SUM(CASE WHEN usage_source IN ('upstream','estimated') THEN 0 ELSE 1 END) AS unknown_usage_attempts,
    SUM(CASE WHEN usage_source = 'upstream' THEN input_tokens ELSE 0 END) AS upstream_input_tokens,
    SUM(CASE WHEN usage_source = 'upstream' THEN output_tokens ELSE 0 END) AS upstream_output_tokens,
@@ -223,6 +229,22 @@ func (m *Manager) Analytics(c *gin.Context) (AnalyticsResult, error) {
 		if len(result.Channels) > 10000 {
 			return errors.New("too many channel groups; narrow analytics filters")
 		}
+		// Count one primary cause per failed attempt, using the exact chart denominator.
+		const primaryReason = `CASE WHEN COALESCE(quality_reason, '') <> '' THEN quality_reason WHEN status >= 400 OR COALESCE(error_code, '') <> '' THEN 'upstream_call_failed' ELSE 'failure_reason_unrecorded' END`
+		var reasons []struct {
+			ChannelID int
+			Reason    string
+			Count     int64
+		}
+		if err = a.Session(&gorm.Session{}).Where("("+failedAttempt+") = 1", true).
+			Select("channel_id, " + primaryReason + " AS reason, COUNT(*) AS count").
+			Group("channel_id, " + primaryReason).Order("channel_id, count DESC, reason").Scan(&reasons).Error; err != nil {
+			return err
+		}
+		byChannel := make(map[int][]AnalyticsFailureReason)
+		for _, row := range reasons {
+			byChannel[row.ChannelID] = append(byChannel[row.ChannelID], AnalyticsFailureReason{Reason: row.Reason, Count: row.Count})
+		}
 		reportedTokens := int64(0)
 		for _, channel := range result.Channels {
 			result.FirstAssignments += channel.FirstAssignments
@@ -231,6 +253,7 @@ func (m *Manager) Analytics(c *gin.Context) (AnalyticsResult, error) {
 		}
 		for i := range result.Channels {
 			ch := &result.Channels[i]
+			ch.FailureReasons = byChannel[ch.ChannelID]
 			if result.Attempts > 0 {
 				ch.AttemptShare = float64(ch.Attempts) / float64(result.Attempts)
 			}

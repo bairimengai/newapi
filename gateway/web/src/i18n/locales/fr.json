@@ -8618,6 +8618,12 @@
     "No channel samples": "Aucun échantillon",
     "Failure rate {{rate}}": "Taux d’échec {{rate}}",
     "Other outcomes": "Autres résultats",
-    "Show all channels ({{count}})": "Afficher les {{count}} canaux"
+    "Show all channels ({{count}})": "Afficher les {{count}} canaux",
+    "Failure reasons": "Causes des échecs",
+    "first_text_too_slow": "Premier texte tardif",
+    "upstream_call_failed": "Échec de l’appel",
+    "failure_reason_unrecorded": "Cause non enregistrée",
+    "First text latency limit (ms)": "Délai maximal du premier texte (ms)",
+    "0 disables the rule. A streaming text attempt fails if the first visible text arrives later than this limit.": "0 désactive la règle. Une tentative en flux échoue si le premier texte visible arrive après ce délai."
   }
 }

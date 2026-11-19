@@ -62,6 +62,7 @@ export function ChannelAnomalyChart({
       name: names.get(id) || `#${id}`,
       total,
       failed,
+      reasons: ch?.failure_reasons ?? [],
       success,
       other: total - failed - success,
       rate: total ? failed / total : 0,
@@ -154,6 +155,20 @@ export function ChannelAnomalyChart({
                       </span>
                     )}
                   </p>
+                )}
+                {row.failed > 0 && (
+                  <div className='flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs'>
+                    <span className='font-medium'>{t('Failure reasons')}</span>
+                    {row.reasons.length ? (
+                      row.reasons.map((item) => (
+                        <span key={item.reason}>
+                          {t(item.reason)} · {formatNumber(item.count, locale)}
+                        </span>
+                      ))
+                    ) : (
+                      <span>{t('failure_reason_unrecorded')}</span>
+                    )}
+                  </div>
                 )}
               </li>
             ))}

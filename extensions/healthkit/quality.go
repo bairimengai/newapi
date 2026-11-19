@@ -40,6 +40,9 @@ func Assess(rule QualityRule, e Evidence) Assessment {
 			}
 		}
 	}
+	if rule.MaxFirstTextMS > 0 && e.FirstTextMS != nil && *e.FirstTextMS > rule.MaxFirstTextMS {
+		reasons = append(reasons, "first_text_too_slow")
+	}
 	if len(reasons) > 0 {
 		return Assessment{Outcome: Failure, Primary: reasons[0], Reasons: reasons}
 	}

@@ -22,7 +22,7 @@ func verifyAnalyticsDatabaseContract(t *testing.T, m *Manager) {
 	now := time.Now().Add(-time.Minute).Unix()
 	first := int64(20)
 	traces := []Trace{
-		{ID: "analytics-rescued", CreatedAt: now, Status: "success", Success: true, CompleteMS: 40, FirstTextMS: &first, Attempts: []Attempt{{Number: 1, ChannelID: 1, Quality: "failure", Status: 503, UsageSource: "unknown"}, {Number: 2, ChannelID: 2, Quality: "success", Success: true, Status: 200, UsageSource: "upstream", InputTokens: 3, OutputTokens: 7}}},
+		{ID: "analytics-rescued", CreatedAt: now, Status: "success", Success: true, CompleteMS: 40, FirstTextMS: &first, Attempts: []Attempt{{Number: 1, ChannelID: 1, Quality: "failure", QualityReason: "first_text_too_slow", Status: 503, UsageSource: "unknown"}, {Number: 2, ChannelID: 2, Quality: "success", Success: true, Status: 200, UsageSource: "upstream", InputTokens: 3, OutputTokens: 7}}},
 		{ID: "analytics-failed", CreatedAt: now, Status: "failed", CompleteMS: 60, Attempts: []Attempt{{Number: 1, ChannelID: 1, Quality: "failure", Status: 503, UsageSource: "upstream", InputTokens: 2, OutputTokens: 1}}},
 		{ID: "analytics-cancel", CreatedAt: now, Status: "cancelled", CompleteMS: 100, Attempts: []Attempt{{Number: 1, ChannelID: 3, Quality: "cancelled", Status: 499, UsageSource: "unknown"}}},
 	}
@@ -53,6 +53,8 @@ func verifyAnalyticsDatabaseContract(t *testing.T, m *Manager) {
 	assert.Equal(t, 503, result.ErrorDistribution[0].Status)
 	assert.Equal(t, int64(2), result.FirstAssignments)
 	require.Len(t, result.Channels, 2)
+	assert.ElementsMatch(t, []AnalyticsFailureReason{{Reason: "first_text_too_slow", Count: 1}, {Reason: "upstream_call_failed", Count: 1}}, result.Channels[0].FailureReasons)
+	assert.Empty(t, result.Channels[1].FailureReasons)
 	assert.Equal(t, 1, result.Channels[0].ChannelID)
 	assert.Equal(t, int64(2), result.Channels[0].FirstAssignments)
 	assert.Equal(t, float64(1), result.Channels[0].FirstAssignmentShare)

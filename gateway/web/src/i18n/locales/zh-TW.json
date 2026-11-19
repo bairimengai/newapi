@@ -8618,6 +8618,12 @@
     "No channel samples": "暫無樣本",
     "Failure rate {{rate}}": "失敗率 {{rate}}",
     "Other outcomes": "其他結果",
-    "Show all channels ({{count}})": "查看全部 {{count}} 個渠道"
+    "Show all channels ({{count}})": "查看全部 {{count}} 個渠道",
+    "Failure reasons": "失敗原因",
+    "first_text_too_slow": "首字耗時超限",
+    "upstream_call_failed": "呼叫失敗",
+    "failure_reason_unrecorded": "原因未記錄",
+    "First text latency limit (ms)": "首字耗時上限（毫秒）",
+    "0 disables the rule. A streaming text attempt fails if the first visible text arrives later than this limit.": "填 0 關閉。從本次渠道嘗試起算，若串流首個可見文字超過上限才輸出，計為異常。"
   }
 }

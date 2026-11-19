@@ -270,3 +270,26 @@ func TestRecoveryRequiresEveryCoverageTarget(t *testing.T) {
 		t.Fatal(state, event, err)
 	}
 }
+
+func TestFirstVisibleTextThreshold(t *testing.T) {
+	elapsed := func(ms int64) *int64 { return &ms }
+	for _, tc := range []struct {
+		name     string
+		limit    int64
+		observed *int64
+		outcome  Outcome
+		reason   string
+	}{
+		{"disabled", 0, elapsed(1200), Success, ""},
+		{"non-streaming or tool response", 1000, nil, Success, ""},
+		{"at limit", 1000, elapsed(1000), Success, ""},
+		{"above limit", 1000, elapsed(1001), Failure, "first_text_too_slow"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Assess(QualityRule{MaxFirstTextMS: tc.limit}, Evidence{Completed: true, ProtocolValid: true, FirstTextMS: tc.observed})
+			if got.Outcome != tc.outcome || got.Primary != tc.reason {
+				t.Fatalf("unexpected assessment: %+v", got)
+			}
+		})
+	}
+}

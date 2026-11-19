@@ -8618,6 +8618,12 @@
     "No channel samples": "Chưa có mẫu",
     "Failure rate {{rate}}": "Tỷ lệ lỗi {{rate}}",
     "Other outcomes": "Kết quả khác",
-    "Show all channels ({{count}})": "Xem tất cả {{count}} kênh"
+    "Show all channels ({{count}})": "Xem tất cả {{count}} kênh",
+    "Failure reasons": "Nguyên nhân lỗi",
+    "first_text_too_slow": "Văn bản đầu tiên đến muộn",
+    "upstream_call_failed": "Gọi thất bại",
+    "failure_reason_unrecorded": "Chưa ghi nguyên nhân",
+    "First text latency limit (ms)": "Giới hạn độ trễ văn bản đầu tiên (ms)",
+    "0 disables the rule. A streaming text attempt fails if the first visible text arrives later than this limit.": "Nhập 0 để tắt. Lần thử dạng luồng bị tính lỗi nếu văn bản đầu tiên đến sau giới hạn."
   }
 }
