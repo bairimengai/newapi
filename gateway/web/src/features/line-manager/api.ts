@@ -17,7 +17,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
-import { requireServerSuccess } from '@/lib/server-error-message'
+import {
+  getServerErrorStatus,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 
 import type {
   Config,
@@ -49,6 +52,66 @@ export const getChannels = () => readManager<NativeChannel[]>('/channels')
 export const getStates = () => readManager<HealthState[]>('/states')
 export const getStatus = () => readManager<Status>('/status')
 export const getVersions = () => readManager<Version[]>('/versions')
+
+export type Traffic = {
+  inflight: number | null
+  queued: number | null
+  requests_last_minute: number
+  redistribution_supported: boolean
+  channels: { channel_id: number; inflight: number; queued: number }[] | null
+  retry_capability_at?: number
+}
+
+export async function getTraffic(retryCapabilityAt = 0): Promise<Traffic> {
+  if (Date.now() >= retryCapabilityAt) {
+    try {
+      const traffic = await readManager<Traffic>('/traffic')
+      if (traffic && Array.isArray(traffic.channels)) return traffic
+      throw new Error('Invalid traffic response')
+    } catch (error) {
+      if (getServerErrorStatus(error) !== 404) throw error
+    }
+    retryCapabilityAt = Date.now() + 60000
+  }
+  const end = Math.floor(Date.now() / 1000)
+  const [diagnostics, traces] = await Promise.all([
+    readManager<{
+      execution?: {
+        limited_channel_inflight: number | null
+        channel_queued: number | null
+        admission_available?: boolean
+      }
+    }>('/diagnostics'),
+    readManager<{ total: number }>('/traces', {
+      start_time: end - 59,
+      end_time: end,
+      page: 1,
+      page_size: 1,
+    }),
+  ])
+  const admission = diagnostics.execution
+  return {
+    inflight:
+      admission?.admission_available === false
+        ? null
+        : (admission?.limited_channel_inflight ?? null),
+    queued:
+      admission?.admission_available === false
+        ? null
+        : (admission?.channel_queued ?? null),
+    requests_last_minute: traces.total,
+    channels: null,
+    redistribution_supported: false,
+    retry_capability_at: retryCapabilityAt,
+  }
+}
+
+export async function redistributeQueue(channelID: number) {
+  const response = await api.post<Envelope<{ signaled: number }>>(
+    `${prefix}/channels/${channelID}/redistribute`
+  )
+  return requireServerSuccess(response.data).data
+}
 export async function previewConfig(config: Config): Promise<Preview> {
   const response = await api.post<Envelope<Preview>>(`${prefix}/preview`, {
     config,

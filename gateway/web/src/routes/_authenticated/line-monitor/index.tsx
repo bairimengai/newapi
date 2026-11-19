@@ -35,6 +35,7 @@ export const Route = createFileRoute('/_authenticated/line-monitor/')({
         'edit',
         'events',
         'operations',
+        'queue',
         'versions',
       ])
       .optional()

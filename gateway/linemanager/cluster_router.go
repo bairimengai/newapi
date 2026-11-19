@@ -158,7 +158,7 @@ func (ClusterAdmission) TableName() string { return "line_manager_cluster_admiss
 
 func (m *Manager) acquireSharedAdmission(ctx context.Context, channel int, cfg ExecutionConfig) (func(), error) {
 	if !m.clustered() {
-		return m.execution.acquire(ctx, channel, cfg)
+		return m.execution.acquire(ctx, channel, cfg, false)
 	}
 	id := common.NewRequestId()
 	queued := false

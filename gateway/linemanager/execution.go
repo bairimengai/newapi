@@ -60,8 +60,10 @@ func (e ExecutionConfig) Validate() error {
 }
 
 type channelAdmission struct {
-	active, queued int
-	changed        chan struct{}
+	active, queued     int
+	changed            chan struct{}
+	redirectable       int
+	redirectGeneration uint64
 }
 type executionControl struct {
 	mu               sync.Mutex
@@ -72,7 +74,7 @@ type executionControl struct {
 	selectionBuckets [7]int64
 }
 
-func (x *executionControl) acquire(ctx context.Context, channel int, cfg ExecutionConfig) (func(), error) {
+func (x *executionControl) acquire(ctx context.Context, channel int, cfg ExecutionConfig, allowRedirect bool) (func(), error) {
 	x.mu.Lock()
 	if x.channels == nil {
 		x.channels = map[int]*channelAdmission{}
@@ -83,9 +85,13 @@ func (x *executionControl) acquire(ctx context.Context, channel int, cfg Executi
 		x.channels[channel] = s
 	}
 	queued := false
+	generation := s.redirectGeneration
 	defer func() {
 		if queued {
 			s.queued--
+			if allowRedirect && generation == s.redirectGeneration {
+				s.redirectable--
+			}
 		}
 		if s.active == 0 && s.queued == 0 {
 			delete(x.channels, channel)
@@ -102,6 +108,9 @@ func (x *executionControl) acquire(ctx context.Context, channel int, cfg Executi
 			}
 			s.queued++
 			queued = true
+			if allowRedirect {
+				s.redirectable++
+			}
 		}
 		changed := s.changed
 		x.mu.Unlock()
@@ -114,6 +123,9 @@ func (x *executionControl) acquire(ctx context.Context, channel int, cfg Executi
 		case <-changed:
 		}
 		x.mu.Lock()
+		if allowRedirect && generation != s.redirectGeneration {
+			return nil, errQueueRedistributed
+		}
 		if err != nil {
 			x.rejected++
 			return nil, err
@@ -257,9 +269,14 @@ func (a *attemptExecution) close() {
 }
 
 func (r *Request) beginExecution(c *gin.Context) error {
-	release, err := r.Manager.acquireSharedAdmission(r.context, r.Target.ChannelID, r.Config.Execution)
-	if err != nil {
-		return err
+	release := r.releaseAdmission
+	r.releaseAdmission = nil
+	if release == nil {
+		var err error
+		release, err = r.Manager.acquireSharedAdmission(r.context, r.Target.ChannelID, r.Config.Execution)
+		if err != nil {
+			return err
+		}
 	}
 	if err := r.RevalidateAccess(c); err != nil {
 		release()

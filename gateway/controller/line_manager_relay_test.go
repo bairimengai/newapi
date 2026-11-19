@@ -555,6 +555,13 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		require.NoError(t, db.Model(&model.Log{}).Where("request_id = ? AND type = ?", "line-token-revoked", model.LogTypeConsume).Count(&consumed).Error)
 		assert.Zero(t, consumed)
 	})
+	makeRequest := func(id string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"lm-alias","messages":[{"role":"user","content":"hello"}],"max_tokens":8}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+		req.Header.Set("X-Test-Request-Id", id)
+		return req
+	}
 	t.Run("channel-admission-rejection-refunds", func(t *testing.T) {
 		cfg.Execution = linemanager.ExecutionConfig{MaxInflightPerChannel: 1, DisableBackoff: true}
 		_, err := manager.Publish(manager.Snapshot().Revision, cfg, user.Id, "admission fixture")
@@ -569,13 +576,6 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 				close(holdRelease)
 			}
 		}()
-		makeRequest := func(id string) *http.Request {
-			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"lm-alias","messages":[{"role":"user","content":"hello"}],"max_tokens":8}`))
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Authorization", "Bearer sk-"+token.Key)
-			req.Header.Set("X-Test-Request-Id", id)
-			return req
-		}
 		badBefore, goodBefore := badCalls.Load(), goodCalls.Load()
 		first := httptest.NewRecorder()
 		done := make(chan struct{})
@@ -618,6 +618,66 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		assert.Equal(t, http.StatusOK, first.Code, first.Body.String())
 		assert.Equal(t, int32(1), goodCalls.Load()-goodBefore)
 	})
+	t.Run("redistribute-waiter-without-replaying-or-billing-primary", func(t *testing.T) {
+		cfg.Execution = linemanager.ExecutionConfig{MaxInflightPerChannel: 1, MaxQueuedPerChannel: 1, QueueTimeoutMS: 10000}
+		_, err := manager.Publish(manager.Snapshot().Revision, cfg, user.Id, "redistribute queued text fixture")
+		require.NoError(t, err)
+		badMode.Store(6)
+		goodMode.Store(0)
+		holdStarted = make(chan struct{}, 1)
+		holdRelease = make(chan struct{})
+		firstDone := make(chan struct{})
+		first := httptest.NewRecorder()
+		go func() {
+			defer close(firstDone)
+			engine.ServeHTTP(first, makeRequest("redistribute-inflight"))
+		}()
+		defer func() {
+			close(holdRelease)
+			select {
+			case <-firstDone:
+			case <-time.After(5 * time.Second):
+				t.Error("inflight request did not finish")
+			}
+		}()
+		select {
+		case <-holdStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("primary upstream did not receive the first request")
+		}
+		primaryBefore, backupBefore := badCalls.Load(), goodCalls.Load()
+		secondDone := make(chan struct{})
+		second := httptest.NewRecorder()
+		go func() {
+			defer close(secondDone)
+			engine.ServeHTTP(second, makeRequest("redistribute-queued"))
+		}()
+		require.Eventually(t, func() bool { return manager.ExecutionStatus()["channel_queued"] == 1 }, 3*time.Second, 10*time.Millisecond)
+		admin := gin.New()
+		linemanager.Register(admin.Group("/api/line-manager"))
+		response := httptest.NewRecorder()
+		admin.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/line-manager/channels/7201/redistribute", nil))
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		require.Contains(t, response.Body.String(), `"signaled":1`)
+		select {
+		case <-secondDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("waiting request did not leave the busy channel")
+		}
+		assert.Equal(t, http.StatusOK, second.Code, second.Body.String())
+		assert.Equal(t, primaryBefore, badCalls.Load())
+		assert.Equal(t, backupBefore+1, goodCalls.Load())
+		var trace linemanager.Trace
+		require.NoError(t, db.First(&trace, "id = ?", "redistribute-queued").Error)
+		assert.True(t, trace.Success)
+		assert.Equal(t, 1, trace.AttemptsCount)
+		assert.Zero(t, trace.FailuresCount)
+		var logs []model.Log
+		require.Eventually(t, func() bool {
+			return db.Where("request_id = ? AND type = ?", "redistribute-queued", model.LogTypeConsume).Find(&logs).Error == nil && len(logs) == 1
+		}, 3*time.Second, 10*time.Millisecond)
+		assert.Equal(t, 7202, logs[0].ChannelId)
+	})
 	t.Run("queued-channel-manual-stop-prevents-dispatch", func(t *testing.T) {
 		cfg.Execution = linemanager.ExecutionConfig{MaxInflightPerChannel: 1, MaxQueuedPerChannel: 1, QueueTimeoutMS: 3000, DisableBackoff: true}
 		_, err := manager.Publish(manager.Snapshot().Revision, cfg, user.Id, "queue revalidation fixture")
@@ -632,13 +692,6 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 				close(holdRelease)
 			}
 		}()
-		makeRequest := func(id string) *http.Request {
-			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"lm-alias","messages":[{"role":"user","content":"hello"}],"max_tokens":8}`))
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Authorization", "Bearer sk-"+token.Key)
-			req.Header.Set("X-Test-Request-Id", id)
-			return req
-		}
 		var before model.User
 		var beforeToken model.Token
 		require.NoError(t, db.First(&before, user.Id).Error)

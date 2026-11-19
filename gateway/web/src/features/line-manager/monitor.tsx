@@ -69,6 +69,7 @@ const views = {
   edit: 'Replace channel',
   events: 'Events',
   operations: 'Operations',
+  queue: 'Queue settings',
   versions: 'Version history',
 } as const
 
@@ -208,6 +209,7 @@ export function LineMonitor() {
                   onHealth={() => navigate('health')}
                   onRotation={() => navigate('traces')}
                   onExceptions={() => navigate('exceptions')}
+                  onQueueSettings={() => navigate('queue')}
                 />
               </TabsContent>
               {visibility.apiInfo && (
@@ -267,6 +269,18 @@ export function LineMonitor() {
             </div>
           )}
           {view === 'events' && <NotificationEventsPanel />}
+          {view === 'queue' &&
+            (config.data ? (
+              <ConfigEditor
+                executionOnly
+                key={config.data.revision}
+                snapshot={config.data}
+                channels={channels.data ?? []}
+                onSaved={saved}
+              />
+            ) : (
+              configPlaceholder
+            ))}
           {view === 'operations' &&
             (config.data ? (
               <OperationsPanel config={config.data.config} />

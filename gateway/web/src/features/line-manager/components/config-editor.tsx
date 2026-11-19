@@ -55,6 +55,7 @@ import { ScopedPolicyEditor } from './scoped-policy-editor'
 export function ConfigEditor(props: {
   compact?: boolean
   quickReplace?: boolean
+  executionOnly?: boolean
   snapshot: ConfigRevision
   channels: NativeChannel[]
   onSaved: (value: ConfigRevision) => void
@@ -152,6 +153,7 @@ export function ConfigEditor(props: {
     <FormProvider {...form}>
       <form onSubmit={onPreview} className='space-y-4'>
         {props.quickReplace && <ReplaceCandidate channels={props.channels} />}
+        {props.executionOnly && <ExecutionSettings />}
         {props.compact && <RoutingDesk channels={props.channels} />}
         {(!props.compact || form.formState.isDirty) && (
           <div className='flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3'>
@@ -166,20 +168,22 @@ export function ConfigEditor(props: {
               )}
             </div>
             <div className='flex flex-wrap gap-2'>
-              {!props.quickReplace && !props.compact && (
-                <Button
-                  type='button'
-                  variant='ghost'
-                  onClick={() => {
-                    setJson(JSON.stringify(form.getValues(), null, 2))
-                    setJsonError('')
-                    setJsonOpen(true)
-                  }}
-                >
-                  <Code2 aria-hidden='true' />
-                  {t('Advanced JSON')}
-                </Button>
-              )}
+              {!props.executionOnly &&
+                !props.quickReplace &&
+                !props.compact && (
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    onClick={() => {
+                      setJson(JSON.stringify(form.getValues(), null, 2))
+                      setJsonError('')
+                      setJsonOpen(true)
+                    }}
+                  >
+                    <Code2 aria-hidden='true' />
+                    {t('Advanced JSON')}
+                  </Button>
+                )}
               <Button
                 type='button'
                 variant='outline'
@@ -220,7 +224,7 @@ export function ConfigEditor(props: {
             </ul>
           </div>
         )}
-        {!props.quickReplace && !props.compact && (
+        {!props.executionOnly && !props.quickReplace && !props.compact && (
           <Tabs defaultValue='routes'>
             <TabsList className='h-auto max-w-full flex-wrap justify-start'>
               <TabsTrigger value='quick'>{t('Quick operations')}</TabsTrigger>

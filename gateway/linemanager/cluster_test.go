@@ -47,7 +47,7 @@ func TestClusterStatusContracts(t *testing.T) {
 	require.NoError(t, err)
 	pool.SetMaxOpenConns(1)
 	t.Cleanup(func() { require.NoError(t, pool.Close()) })
-	require.NoError(t, db.AutoMigrate(&ClusterLease{}, &ClusterAdmission{}, &Notification{}, &NotificationDelivery{}, &NotificationCursor{}, &Incident{}))
+	require.NoError(t, db.AutoMigrate(&ClusterLease{}, &ClusterAdmission{}, &Notification{}, &NotificationDelivery{}, &NotificationCursor{}, &Incident{}, &Trace{}))
 	verifyClusterStatusContracts(t, db)
 }
 
@@ -636,6 +636,17 @@ func verifyClusterStatusContracts(t *testing.T, db *gorm.DB) {
 			{ID: namespace + "-foreign", Cluster: namespace + "-other", ChannelID: 99701, State: "active", ExpiresAt: now + 60000},
 		}
 		require.NoError(t, db.Create(&rows).Error)
+		tracePrefix := namespace + "-traffic-"
+		t.Cleanup(func() {
+			assert.NoError(t, db.Where("id IN ?", []string{tracePrefix + "current", tracePrefix + "old", tracePrefix + "future"}).Delete(&Trace{}).Error)
+		})
+		previous, err := a.traffic(t.Context())
+		require.NoError(t, err)
+		require.NoError(t, db.Create(&[]Trace{
+			{ID: tracePrefix + "current", CreatedAt: now/1000 - 5, AttemptsCount: 2},
+			{ID: tracePrefix + "old", CreatedAt: now/1000 - 120},
+			{ID: tracePrefix + "future", CreatedAt: now/1000 + 120},
+		}).Error)
 		for i, manager := range []*Manager{a, b} {
 			manager.execution.selections = int64(11 + i)
 			manager.execution.rejected = int64(i)
@@ -644,6 +655,13 @@ func verifyClusterStatusContracts(t *testing.T, db *gorm.DB) {
 			require.NoError(t, countErr)
 			assert.EqualValues(t, 2, active)
 			assert.EqualValues(t, 1, queued)
+			traffic, err := manager.traffic(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, previous.RequestsLastMinute+1, traffic.RequestsLastMinute)
+			assert.Equal(t, []channelTraffic{{99701, 1, 1}, {99702, 1, 0}}, traffic.Channels)
+			assert.EqualValues(t, 2, traffic.Inflight)
+			assert.EqualValues(t, 1, traffic.Queued)
+			assert.False(t, traffic.RedistributionSupported)
 			status := manager.ExecutionStatus()
 			assert.Equal(t, false, status["single_instance"])
 			assert.Equal(t, "cluster", status["admission_scope"])
@@ -654,6 +672,15 @@ func verifyClusterStatusContracts(t *testing.T, db *gorm.DB) {
 			assert.EqualValues(t, i, status["admission_rejections"])
 			assert.Equal(t, "node_since_process_start", status["counter_scope"])
 		}
+		local := &Manager{db: db}
+		local.execution.channels = map[int]*channelAdmission{101: {queued: 7}, 99: {active: 3}}
+		traffic, err := local.traffic(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, previous.RequestsLastMinute+1, traffic.RequestsLastMinute)
+		assert.Equal(t, []channelTraffic{{99, 3, 0}, {101, 0, 7}}, traffic.Channels)
+		assert.EqualValues(t, 3, traffic.Inflight)
+		assert.EqualValues(t, 7, traffic.Queued)
+		assert.True(t, traffic.RedistributionSupported)
 	})
 
 	t.Run("mail-worker-uses-database-controller-lease", func(t *testing.T) {
@@ -708,6 +735,8 @@ func verifyClusterStatusContracts(t *testing.T, db *gorm.DB) {
 		}))
 		defer db.Callback().Query().Remove(callback)
 		_, _, err := a.SharedAdmissionCounts(context.Background())
+		require.Error(t, err)
+		_, err = a.traffic(t.Context())
 		require.Error(t, err)
 		status := a.ExecutionStatus()
 		assert.Equal(t, false, status["admission_available"])

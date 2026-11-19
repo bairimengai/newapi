@@ -34,12 +34,14 @@ import type { NativeChannel, Page, Trace } from '../types'
 import { AttemptModels } from './attempt-models'
 import { ChannelAnomalyChart } from './channel-anomaly-chart'
 import { TraceDetail } from './trace-panel'
+import { TrafficPanel } from './traffic-panel'
 
 export function MonitorOverview(props: {
   channels: UseQueryResult<NativeChannel[]>
   onHealth: () => void
   onRotation: () => void
   onExceptions: () => void
+  onQueueSettings: () => void
 }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
@@ -94,6 +96,7 @@ export function MonitorOverview(props: {
   ]
   return (
     <div className='space-y-4'>
+      <TrafficPanel channels={channels} onSettings={props.onQueueSettings} />
       <div className='grid items-start gap-4 lg:grid-cols-2'>
         <section
           className='bg-card min-w-0 rounded-xl border'

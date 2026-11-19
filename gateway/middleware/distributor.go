@@ -690,6 +690,18 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 			)
 		}
 	}
+	// A queued request can change channels before its first dispatch. Clear
+	// optional channel fields that the replacement may leave unset.
+	if previous := common.GetContextKeyInt(c, constant.ContextKeyChannelId); previous != 0 && previous != channel.Id {
+		common.SetContextKey(c, constant.ContextKeyChannelOrganization, "")
+		common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, 0)
+		for _, field := range []string{"api_version", "region", "plugin", "bot_id"} {
+			c.Set(field, "")
+		}
+		if c.GetString("expected_task_plugin_key") == "" {
+			c.Set("task_plugin_key", "")
+		}
+	}
 	common.SetContextKey(c, constant.ContextKeyChannelId, channel.Id)
 	common.SetContextKey(c, constant.ContextKeyChannelName, channel.Name)
 	common.SetContextKey(c, constant.ContextKeyChannelType, channel.Type)

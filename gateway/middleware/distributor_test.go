@@ -26,6 +26,21 @@ type streamedBodyStorage struct {
 	common.BodyStorage
 }
 
+func TestReplacementChannelDoesNotInheritOptionalProviderFields(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	org := "first-channel-org"
+	first := &model.Channel{Id: 11, Type: constant.ChannelTypeGemini, Key: "first-key", Other: "first-version", OpenAIOrganization: &org}
+	next := &model.Channel{Id: 12, Type: constant.ChannelTypeOpenAI, Key: "second-key"}
+	require.Nil(t, SetupContextForSelectedChannel(c, first, "a"))
+	require.Equal(t, org, common.GetContextKeyString(c, constant.ContextKeyChannelOrganization))
+	require.Equal(t, first.Other, c.GetString("api_version"))
+	require.Nil(t, SetupContextForSelectedChannel(c, next, "a"))
+	require.Empty(t, common.GetContextKeyString(c, constant.ContextKeyChannelOrganization))
+	require.Empty(t, c.GetString("api_version"))
+	require.Equal(t, next.Key, common.GetContextKeyString(c, constant.ContextKeyChannelKey))
+}
+
 func (streamedBodyStorage) Bytes() ([]byte, error) {
 	return nil, errors.New("disk body must be read through readers")
 }

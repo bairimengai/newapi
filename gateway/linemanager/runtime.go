@@ -23,25 +23,26 @@ const requestKey = "line_manager_request"
 const TargetModelKey = "line_manager_target_model"
 
 type Request struct {
-	Manager        *Manager
-	Session        *routekit.Session
-	Config         Config
-	Revision       int64
-	Alias          string
-	Group          string
-	Target         routekit.Target
-	Pending        bool
-	Started        time.Time
-	Attempts       []Attempt
-	Epochs         map[string]uint64
-	Cancel         context.CancelFunc
-	finished       bool
-	Termination    string
-	Channels       map[int]*model.Channel
-	context        context.Context
-	execution      *attemptExecution
-	retryDelay     time.Duration
-	pendingAttempt *Attempt
+	Manager          *Manager
+	Session          *routekit.Session
+	Config           Config
+	Revision         int64
+	Alias            string
+	Group            string
+	Target           routekit.Target
+	Pending          bool
+	Started          time.Time
+	Attempts         []Attempt
+	Epochs           map[string]uint64
+	Cancel           context.CancelFunc
+	finished         bool
+	Termination      string
+	Channels         map[int]*model.Channel
+	context          context.Context
+	execution        *attemptExecution
+	releaseAdmission func()
+	retryDelay       time.Duration
+	pendingAttempt   *Attempt
 }
 
 func RequestOf(c *gin.Context) *Request {
@@ -450,6 +451,10 @@ func (r *Request) Finish(c *gin.Context) {
 		return
 	}
 	r.finished = true
+	if r.releaseAdmission != nil {
+		r.releaseAdmission()
+		r.releaseAdmission = nil
+	}
 	unfinished := r.pendingAttempt != nil
 	if unfinished {
 		pending := *r.pendingAttempt

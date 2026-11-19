@@ -379,11 +379,11 @@ var upgrader = websocket.Upgrader{
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
 	if request := linemanager.RequestOf(c); request != nil {
-		channel, err := request.Next(c)
+		channel, err := request.NextForRelay(c)
 		if err != nil {
 			return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeGetChannelFailed, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
 		}
-		if request.Target.Attempt > 1 {
+		if request.Target.Attempt > 1 || channel.Id != common.GetContextKeyInt(c, constant.ContextKeyChannelId) {
 			if setupErr := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName); setupErr != nil {
 				return nil, setupErr
 			}

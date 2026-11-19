@@ -19,23 +19,24 @@ type lineState struct {
 
 // Session is one user request. It permits at most one outstanding dispatch.
 // Its configuration snapshot is immutable; live eligibility is rechecked for
-// every attempt. A consumed dispatch permit cannot be refunded.
+// every attempt. Only a selection redirected before dispatch may be released.
 type Session struct {
-	mu            sync.Mutex
-	router        *Router
-	snapshot      *snapshot
-	metadata      Metadata
-	eligible      Eligibility
-	deprioritized Eligibility
-	lineIDs       []string
-	lineIndex     int
-	current       *lineState
-	counts        Counts
-	failedModels  map[string]bool
-	last          Target
-	inFlight      bool
-	written       bool
-	done          error
+	mu              sync.Mutex
+	router          *Router
+	snapshot        *snapshot
+	metadata        Metadata
+	eligible        Eligibility
+	deprioritized   Eligibility
+	lineIDs         []string
+	lineIndex       int
+	current         *lineState
+	counts          Counts
+	failedModels    map[string]bool
+	skippedChannels map[int]bool
+	last            Target
+	inFlight        bool
+	written         bool
+	done            error
 }
 
 func (s *Session) Metadata() Metadata { return s.metadata }
@@ -202,7 +203,7 @@ func (s *Session) selectChannel(ctx context.Context, ls *lineState) (bool, error
 	candidates := []Channel{}
 	models := map[int][]Model{}
 	for _, ch := range ls.pool.Channels {
-		if ls.visited[ch.ID] {
+		if ls.visited[ch.ID] || s.skippedChannels[ch.ID] {
 			continue
 		}
 		ms := s.availableModels(ls, ch)
@@ -279,6 +280,31 @@ func (s *Session) selectChannel(ctx context.Context, ls *lineState) (bool, error
 	}
 	ls.modelIndex = 0
 	return true, nil
+}
+
+// RedirectBeforeDispatch releases a selection that was still waiting for local
+// admission. No upstream attempt took place. Exclude this channel throughout
+// the request, even if a fallback line includes it.
+func (s *Session) RedirectBeforeDispatch(target Target) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.written {
+		return ErrResponseWritten
+	}
+	if !s.inFlight || s.last != target {
+		return ErrStaleAttempt
+	}
+	if s.skippedChannels == nil {
+		s.skippedChannels = make(map[int]bool)
+	}
+	s.skippedChannels[target.ChannelID] = true
+	s.counts.Total--
+	s.counts.Candidates[CandidateKey(target.ChannelID, target.Model)]--
+	s.counts.Channels[target.ChannelID]--
+	s.counts.Lines[target.LineID]--
+	s.current.channel = nil
+	s.inFlight = false
+	return nil
 }
 
 // Record closes the outstanding dispatch. Retryable is an explicit decision by

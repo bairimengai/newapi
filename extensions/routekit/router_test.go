@@ -60,6 +60,30 @@ func first(t *testing.T, r *Router) Target {
 	return v
 }
 
+func TestRedistributedSelectionUsesOnlyRealDispatchBudget(t *testing.T) {
+	firstLine := config(channel(1, "a1", "a2"))
+	firstLine.Lines[0].Budget = Budget{Candidate: 1, Channel: 1, Line: 1, Total: 1}
+	firstLine.Lines[0].Fallbacks = []string{"backup"}
+	firstLine.Lines = append(firstLine.Lines, Line{ID: "backup", Version: 1, Enabled: true,
+		Pools: []Pool{{Alias: "a", Mode: Sequential, Channels: []Channel{channel(1, "a3"), channel(2, "b")}}}})
+	s := begin(t, router(t, firstLine))
+	one := next(t, s)
+	if err := s.RedirectBeforeDispatch(one); err != nil {
+		t.Fatal(err)
+	}
+	two := next(t, s)
+	if two.ChannelID != 2 || two.Attempt != 1 || s.Counts().Failures != 0 {
+		t.Fatalf("redirect dispatched or penalized the skipped channel: %+v %+v", two, s.Counts())
+	}
+	if err := s.RedirectBeforeDispatch(one); !errors.Is(err, ErrStaleAttempt) {
+		t.Fatal(err)
+	}
+	s.MarkResponseWritten()
+	if err := s.RedirectBeforeDispatch(two); !errors.Is(err, ErrResponseWritten) {
+		t.Fatal(err)
+	}
+}
+
 func TestResolveAndNativeBoundaries(t *testing.T) {
 	b := Bindings{Global: "global", Groups: map[string]string{"vip": "group"}, Tokens: map[string]string{"1": "token"}}
 	for _, tc := range []struct{ token, group, want, source string }{{"1", "vip", "token", "token"}, {"2", "vip", "group", "group"}, {"2", "standard", "global", "global"}} {
