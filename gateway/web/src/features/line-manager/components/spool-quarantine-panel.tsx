@@ -34,6 +34,7 @@ import {
 } from '@/lib/server-error-message'
 
 import { readManager } from '../api'
+import { diagnosticLabel } from '../diagnostic-label'
 import { ManagerPagination } from './manager-pagination'
 
 type QuarantineItem = {
@@ -126,7 +127,11 @@ export function SpoolQuarantinePanel() {
             header: t('Bytes'),
             cell: (row) => formatNumber(row.size),
           },
-          { id: 'reason', header: t('Reason'), cell: (row) => row.reason },
+          {
+            id: 'reason',
+            header: t('Reason'),
+            cell: (row) => diagnosticLabel(t, row.reason),
+          },
           {
             id: 'retry',
             header: t('Retries'),

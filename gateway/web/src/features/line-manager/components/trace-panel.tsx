@@ -119,7 +119,9 @@ function traceParams(filter: Filters): TraceQuery {
   }
 }
 
-export function TracePanel(props: { anomalies?: boolean; live?: boolean } = {}) {
+export function TracePanel(
+  props: { anomalies?: boolean; live?: boolean } = {}
+) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [draft, setDraft] = useState(emptyFilters)
@@ -606,7 +608,7 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
               {t('Group')}: {trace.group_name || t('Not recorded')}
             </p>
             <p>
-              {t('Binding source')}: {trace.binding_source || t('Not recorded')}
+              {t('Binding source')}: {t(trace.binding_source || 'Not recorded')}
             </p>
             <p>
               {t('Actual line')}: {trace.actual_line_id || t('Not recorded')}
@@ -696,7 +698,10 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
                       ['Returned model', attempt.returned_model],
                       ['Upstream request ID', attempt.upstream_request_id],
                       ['Upstream status', attempt.upstream_status || undefined],
-                      ['Selection reason', attempt.selection_reason],
+                      [
+                        'Selection reason',
+                        t(attempt.selection_reason || 'Not recorded'),
+                      ],
                       [
                         'Protocol',
                         protocolLabels[attempt.protocol ?? '']

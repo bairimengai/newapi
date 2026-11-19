@@ -32,6 +32,7 @@ import { formatTimestamp } from '@/lib/format'
 
 import { getVersions, readManager, rollbackConfig } from '../api'
 import type { ConfigRevision, Incident, Page, Version } from '../types'
+import { EventEvidence } from './event-evidence'
 
 export function HistoryPanel(props: {
   snapshot: ConfigRevision
@@ -240,7 +241,7 @@ export function IncidentPanel() {
             header: t('Details'),
             cell: (row) => (
               <div className='max-w-xl text-sm break-words whitespace-pre-wrap'>
-                {row.detail}
+                <EventEvidence detail={row.detail} />
                 {row.request_id && (
                   <p className='mt-2 font-mono text-xs'>{row.request_id}</p>
                 )}

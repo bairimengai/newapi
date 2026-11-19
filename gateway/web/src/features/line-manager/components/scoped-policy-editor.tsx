@@ -290,7 +290,8 @@ export function ScopedPolicyEditor() {
         >
           <div className='flex flex-wrap justify-between gap-2'>
             <p>
-              {o.scope} · {o.line_id} / {o.alias} / {o.channel_id} / {o.model}
+              {t(o.scope)} · {o.line_id} / {o.alias} / {o.channel_id} /{' '}
+              {o.model}
             </p>
             <Button
               type='button'

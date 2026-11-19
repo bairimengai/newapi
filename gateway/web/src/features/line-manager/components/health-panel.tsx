@@ -40,6 +40,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber, formatTimestamp } from '@/lib/format'
 
 import { changeState, getStates } from '../api'
+import { diagnosticLabel } from '../diagnostic-label'
 import type { HealthState, StateAction } from '../types'
 
 export function HealthPanel(props: {
@@ -222,7 +223,7 @@ export function HealthPanel(props: {
             header: t('Reason'),
             cell: (row) => (
               <div className='max-w-80 text-xs break-words whitespace-pre-wrap'>
-                {row.reason || '—'}
+                {diagnosticLabel(t, row.reason)}
               </div>
             ),
           },

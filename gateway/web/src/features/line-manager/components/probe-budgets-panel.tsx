@@ -150,7 +150,7 @@ export function ProbeBudgetsPanel() {
             getRowKey={(row) => row.id}
             emptyContent={t('No budget reservations')}
             columns={[
-              { id: 'scope', header: t('Scope'), cell: (row) => row.scope },
+              { id: 'scope', header: t('Scope'), cell: (row) => t(row.scope) },
               {
                 id: 'calls',
                 header: t('Calls used'),

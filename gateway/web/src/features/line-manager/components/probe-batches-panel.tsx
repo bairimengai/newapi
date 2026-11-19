@@ -33,6 +33,7 @@ import { formatTimestamp } from '@/lib/format'
 import { getServerErrorMessage } from '@/lib/server-error-message'
 
 import { getStates } from '../api'
+import { diagnosticLabel } from '../diagnostic-label'
 import {
   getProbeBatches,
   getProbeBatch,
@@ -209,7 +210,11 @@ export function ProbeBatchesPanel() {
               cell: (row) =>
                 `${row.planned} / ${row.actual} / ${row.successes}`,
             },
-            { id: 'reason', header: t('Reason'), cell: (row) => row.reason },
+            {
+              id: 'reason',
+              header: t('Reason'),
+              cell: (row) => diagnosticLabel(t, row.reason),
+            },
           ]}
         />
       )}
@@ -228,7 +233,11 @@ export function ProbeBatchesPanel() {
                 header: t('Action'),
                 cell: (row) => t(row.action),
               },
-              { id: 'reason', header: t('Reason'), cell: (row) => row.reason },
+              {
+                id: 'reason',
+                header: t('Reason'),
+                cell: (row) => diagnosticLabel(t, row.reason),
+              },
               {
                 id: 'time',
                 header: t('Time'),

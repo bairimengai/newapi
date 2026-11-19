@@ -27,6 +27,7 @@ import { Field, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { formatNumber, formatTimestamp } from '@/lib/format'
 
+import { diagnosticLabel } from '../diagnostic-label'
 import { getProbeTasks, getProbeTask, getProbeAttempts } from '../probes-api'
 import { ManagerPagination } from './manager-pagination'
 
@@ -149,7 +150,11 @@ export function ProbeTasksPanel() {
             cell: (row) =>
               `${formatNumber(row.planned)} / ${formatNumber(row.actual)} / ${formatNumber(row.successes)}`,
           },
-          { id: 'reason', header: t('Reason'), cell: (row) => row.reason },
+          {
+            id: 'reason',
+            header: t('Reason'),
+            cell: (row) => diagnosticLabel(t, row.reason),
+          },
         ]}
       />
       <ManagerPagination
@@ -215,7 +220,11 @@ export function ProbeTasksPanel() {
               cell: (row) =>
                 `${formatNumber(row.reserved_tokens)} / ${formatNumber(row.accounted_tokens)}`,
             },
-            { id: 'reason', header: t('Reason'), cell: (row) => row.reason },
+            {
+              id: 'reason',
+              header: t('Reason'),
+              cell: (row) => diagnosticLabel(t, row.reason),
+            },
           ]}
         />
       )}

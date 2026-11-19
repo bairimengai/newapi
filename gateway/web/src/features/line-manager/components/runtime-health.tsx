@@ -23,6 +23,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 
 import { getStates } from '../api'
+import { diagnosticLabel } from '../diagnostic-label'
 import type { Config, HealthState, Line } from '../types'
 
 export function RuntimeHealth(props: {
@@ -107,7 +108,9 @@ export function RuntimeHealth(props: {
                 {t(state.status)}
               </Badge>
               {state.reason && (
-                <span className='break-all'>{t(state.reason)}</span>
+                <span className='break-all'>
+                  {diagnosticLabel(t, state.reason)}
+                </span>
               )}
             </div>
           ))}

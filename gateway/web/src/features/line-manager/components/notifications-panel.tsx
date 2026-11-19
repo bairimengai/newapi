@@ -46,6 +46,7 @@ import {
   type NotificationCase,
   type NotificationDelivery,
 } from '../notifications-api'
+import { EventEvidence } from './event-evidence'
 import { IncidentPanel } from './history-panel'
 
 export function NotificationEventsPanel() {
@@ -393,9 +394,9 @@ export function NotificationsPanel(props: {
                   <p>
                     {formatTimestamp(event.created_at)} · {t(event.kind)}
                   </p>
-                  <p className='mt-1 break-all whitespace-pre-wrap'>
-                    {event.detail}
-                  </p>
+                  <div className='mt-1 break-all whitespace-pre-wrap'>
+                    <EventEvidence detail={event.detail} />
+                  </div>
                   {event.request_id && (
                     <p className='mt-1 font-mono text-xs'>{event.request_id}</p>
                   )}

@@ -32,6 +32,7 @@ import { formatTimestamp } from '@/lib/format'
 import { getServerErrorMessage } from '@/lib/server-error-message'
 
 import { readManager } from '../api'
+import { diagnosticLabel } from '../diagnostic-label'
 import { mutateProbe } from '../probes-api'
 import { ManagerPagination } from './manager-pagination'
 
@@ -312,7 +313,11 @@ export function ProbeCostPanel() {
             {
               id: 'reason',
               header: t('Reason'),
-              cell: (row) => <span className='break-words'>{row.reason}</span>,
+              cell: (row) => (
+                <span className='break-words'>
+                  {diagnosticLabel(t, row.reason)}
+                </span>
+              ),
             },
             {
               id: 'time',
@@ -332,7 +337,7 @@ export function ProbeCostPanel() {
               budgets.isPending ? t('Loading...') : t('No budget reservations')
             }
             columns={[
-              { id: 'scope', header: t('Scope'), cell: (row) => row.scope },
+              { id: 'scope', header: t('Scope'), cell: (row) => t(row.scope) },
               {
                 id: 'amount',
                 header: t('Reserved or verified supplier cost'),
