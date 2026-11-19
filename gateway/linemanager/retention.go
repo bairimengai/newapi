@@ -11,7 +11,7 @@ import (
 func archiveQuery(db *gorm.DB, kind string, before int64) *gorm.DB {
 	switch kind {
 	case "probes":
-		unsettled := db.Model(&ProbeAttempt{}).Select("task_id").Where("status IN ?", []string{"reserved", "unknown_usage", "interrupted"})
+		unsettled := db.Model(&ProbeAttempt{}).Select("task_id").Where("status IN ? OR cost_status = ?", []string{"reserved", "unknown_usage", "interrupted"}, "reserved")
 		return db.Model(&ProbeTask{}).Where("finished_at > 0 AND finished_at < ? AND status NOT IN ? AND id NOT IN (?)", before, []string{"running", "queued", "paused"}, unsettled)
 	case "notifications":
 		active := db.Model(&Notification{}).Select("case_id").Where("status IN ?", []string{"pending", "sending"})
@@ -37,6 +37,9 @@ func (m *Manager) cleanArchives(db *gorm.DB, cfg DiagnosticsConfig, now time.Tim
 		for remaining > 0 {
 			beforeProcessed := processed
 			err := db.Transaction(func(tx *gorm.DB) error {
+				if err := m.controllerFence(tx); err != nil {
+					return err
+				}
 				q := archiveQuery(tx, item.kind, now.Add(-time.Duration(item.days)*24*time.Hour).Unix()).Order("id").Limit(remaining)
 				switch item.kind {
 				case "probes":

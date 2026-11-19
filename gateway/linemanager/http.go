@@ -22,6 +22,10 @@ func Register(group *gin.RouterGroup) {
 			c.AbortWithStatusJSON(503, gin.H{"success": false, "message": "Line manager is unavailable"})
 			return
 		}
+		if err := Default.refreshClusterConfig(c.Request.Context()); err != nil {
+			c.AbortWithStatusJSON(503, gin.H{"success": false, "message": "Shared configuration is temporarily unavailable"})
+			return
+		}
 		c.Next()
 	})
 	RegisterPresets(group)
@@ -32,11 +36,15 @@ func Register(group *gin.RouterGroup) {
 	RegisterExports(group)
 	RegisterExecutionMetrics(group)
 	RegisterSpoolManagement(group)
+	RegisterCluster(group)
+	RegisterCapacity(group)
+	group.GET("/protocols", func(c *gin.Context) { ok(c, ProtocolCapabilities()) })
+	group.GET("/logs/:id/tasks", func(c *gin.Context) { Default.ProtocolTaskStatusHTTP(c) })
 	group.GET("/config", func(c *gin.Context) { ok(c, Default.Snapshot()) })
 	group.GET("/status", func(c *gin.Context) {
 		Default.mu.RLock()
 		defer Default.mu.RUnlock()
-		ok(c, gin.H{"ready": true, "revision": Default.snapshot.Revision, "worker_running": Default.workerRunning, "single_instance": true})
+		ok(c, gin.H{"ready": true, "revision": Default.snapshot.Revision, "worker_running": Default.workerRunning, "single_instance": !Default.clustered()})
 	})
 	group.GET("/channels", func(c *gin.Context) {
 		var channels []model.Channel

@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/sjson"
 	"local/newapi/healthkit"
@@ -52,16 +53,23 @@ func RequestOf(c *gin.Context) *Request {
 	return request
 }
 func SupportedPath(path string) bool {
-	return path == "/v1/chat/completions" || path == "/pg/chat/completions" || path == "/v1/responses" || path == "/v1/messages" || strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent")
+	return ProtocolForPath(path).Kind != ""
 }
 
 // Begin is called AFTER native token/model and group checks, and only for the
 // four text protocols. Explicitly pinned requests retain native routing.
 func Begin(c *gin.Context, alias string, groups []string) (selected *model.Channel, failure error) {
-	if Default == nil || !SupportedPath(c.Request.URL.Path) {
+	if Default == nil || ProtocolForRequest(c).Kind == "" {
 		return nil, nil
 	}
 	m := Default
+	if err := m.refreshClusterConfig(c.Request.Context()); err != nil {
+		snapshot := m.Snapshot()
+		line, _ := routekit.Resolve(snapshot.Config.Routing.Bindings, strconv.Itoa(common.GetContextKeyInt(c, constant.ContextKeyTokenId)), common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
+		if line != "" {
+			return nil, ErrCoordination
+		}
+	}
 	group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 	autoGroup := group == "auto"
 	tokenID := strconv.Itoa(common.GetContextKeyInt(c, constant.ContextKeyTokenId))
@@ -194,6 +202,9 @@ func Begin(c *gin.Context, alias string, groups []string) (selected *model.Chann
 		if err != nil || ch == nil || frozen == nil || ch.Status != common.ChannelStatusEnabled || ch.Key == "" || ch.Key != frozen.Key || !m.EligibleState(t) {
 			return false
 		}
+		if allowed, _ := model.ChannelSatisfiesFilters(ch, t.Model, service.GetChannelConstraints(c).Filters); !allowed {
+			return false
+		}
 		if r.Group != "auto" {
 			return groupContains(ch.Group, r.Group)
 		}
@@ -289,7 +300,15 @@ func (r *Request) Next(c *gin.Context) (*model.Channel, error) {
 	if ch.Status != common.ChannelStatusEnabled || !r.Manager.EligibleState(r.Target) {
 		return nil, errors.New("selected channel became unavailable")
 	}
-	for key, epoch := range r.Manager.Epochs(r.Target) {
+	epochs := r.Manager.Epochs(r.Target)
+	if r.Manager.clustered() {
+		for _, key := range r.Manager.targetHealthKeys(r.Target) {
+			if _, ok := epochs[key]; !ok {
+				return nil, ErrCoordination
+			}
+		}
+	}
+	for key, epoch := range epochs {
 		if _, exists := r.Epochs[key]; !exists {
 			r.Epochs[key] = epoch
 		}
@@ -327,6 +346,7 @@ func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError)
 	var qualityError *QualityError
 	qualityRejected := apiErr != nil && errors.As(apiErr, &qualityError)
 	evidence := o.Evidence(apiErr == nil || qualityRejected)
+	evidence = r.ProtocolEvidence(c, o, evidence, apiErr)
 	if errors.Is(r.context.Err(), context.Canceled) {
 		evidence.Cancelled = true
 	}
@@ -334,7 +354,7 @@ func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError)
 		evidence.Error = "upstream request exceeded the line deadline"
 		evidence.Attribution = "upstream"
 	}
-	if o.stream && !evidence.Completed && !evidence.Cancelled && evidence.Error == "" && !evidence.ObservationIncomplete {
+	if ProtocolForRequest(c).Kind == "text" && o.stream && !evidence.Completed && !evidence.Cancelled && evidence.Error == "" && !evidence.ObservationIncomplete {
 		evidence.Error = "upstream stream ended without a completion event"
 		evidence.Attribution = "upstream"
 	}
@@ -352,7 +372,7 @@ func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError)
 		evidence.Error = attemptCause.Error()
 		evidence.Attribution = "upstream"
 	}
-	assessment := healthkit.Assess(qualityRule(r.Config.PolicyFor(r.Target).Quality), evidence)
+	assessment := healthkit.Assess(ProtocolQualityRule(o, qualityRule(r.Config.PolicyFor(r.Target).Quality)), evidence)
 	if o.assessment.Outcome != "" && (apiErr == nil || qualityRejected) && evidence.Error == "" && !evidence.Cancelled {
 		assessment = o.assessment
 	}
@@ -396,6 +416,7 @@ func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError)
 		entry.ErrorCode = string(apiErr.GetErrorCode())
 	}
 	entry.Phase = "completed"
+	ApplyProtocolAttempt(c, o, &entry)
 	r.Attempts = append(r.Attempts, entry)
 	r.pendingAttempt = nil
 	// Each completed attempt survives a crash during a later retry. If progress
@@ -412,7 +433,7 @@ func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError)
 		c.Request = c.Request.WithContext(r.context)
 	}
 	r.retryDelay = retryDelay(r.Config.Execution, len(r.Attempts), o.retryAfter)
-	retryable := progressErr == nil && apiErr != nil && (!types.IsSkipRetryError(apiErr) || attemptTimedOut) && r.context.Err() == nil && !entry.ResponseWritten && evidence.Attribution != "caller"
+	retryable := progressErr == nil && apiErr != nil && (!types.IsSkipRetryError(apiErr) || attemptTimedOut) && r.context.Err() == nil && !entry.ResponseWritten && evidence.Attribution != "caller" && r.ProtocolRetryAllowed(c, o, apiErr)
 	_ = r.Session.Record(routekit.Result{Attempt: r.Target.Attempt, Success: apiErr == nil, Retryable: retryable, ResponseWritten: entry.ResponseWritten})
 	if len(r.Attempts) > 1 {
 		previous := r.Attempts[len(r.Attempts)-2]
@@ -514,7 +535,11 @@ func (r *Request) Finish(c *gin.Context) {
 
 func (r *Request) traceBase(c *gin.Context) Trace {
 	metadata := r.Session.Metadata()
-	return Trace{ID: c.GetString(common.RequestIdKey), CreatedAt: r.Started.Unix(), UserID: common.GetContextKeyInt(c, constant.ContextKeyUserId), TokenID: common.GetContextKeyInt(c, constant.ContextKeyTokenId), Alias: r.Alias, LineID: metadata.BoundLine, Revision: r.Revision, GroupName: r.Group, BindingSource: metadata.BindingSource}
+	node := ""
+	if r.Manager.clustered() {
+		node = r.Manager.cluster.boot
+	}
+	return Trace{NodeID: node, ID: c.GetString(common.RequestIdKey), CreatedAt: r.Started.Unix(), UserID: common.GetContextKeyInt(c, constant.ContextKeyUserId), TokenID: common.GetContextKeyInt(c, constant.ContextKeyTokenId), Alias: r.Alias, LineID: metadata.BoundLine, Revision: r.Revision, GroupName: r.Group, BindingSource: metadata.BindingSource}
 }
 
 func (r *Request) incidentContext(a Attempt) (string, uint64, int64) {

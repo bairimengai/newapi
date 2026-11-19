@@ -54,6 +54,7 @@ type Observer struct {
 	tools              map[string]*observedTool
 	toolBytes          int
 	initialHeaders     http.Header
+	protocol           protocolObservation
 }
 
 type observedTool struct {
@@ -125,6 +126,10 @@ func toolArguments(value gjson.Result) string {
 
 func StartObservation(c *gin.Context, stream bool) *Observer {
 	o := &Observer{ResponseWriter: c.Writer, started: time.Now(), stream: stream, status: http.StatusOK, initialHeaders: c.Writer.Header().Clone()}
+	o.protocol.kind = ProtocolForRequest(c).Kind
+	if r := RequestOf(c); r != nil {
+		o.execution = r.execution
+	}
 	c.Set(observerKey, o)
 	c.Writer = o
 	return o
@@ -195,6 +200,7 @@ func (o *Observer) Commit() error {
 	if o.buffer.Len() == 0 {
 		return nil
 	}
+	o.observeProtocolBody(o.buffer.Bytes())
 	o.ResponseWriter.WriteHeader(o.status)
 	_, err := o.ResponseWriter.Write(o.buffer.Bytes())
 	o.buffer.Reset()
@@ -232,8 +238,10 @@ func (b *observedBody) Read(data []byte) (int, error) {
 			b.o.execution.upstreamDone()
 		}
 		b.o.mu.Lock()
+		b.o.protocol.ended = true
 		if !b.o.stream {
 			b.o.inspect(b.o.upstream.Bytes())
+			b.o.observeProtocolBody(b.o.upstream.Bytes())
 		}
 		b.o.mu.Unlock()
 	}
@@ -249,6 +257,7 @@ func ObserveUpstream(c *gin.Context, response *http.Response) {
 	if o := observation(c); o != nil && response != nil && response.Body != nil {
 		o.mu.Lock()
 		o.upstreamStatus = response.StatusCode
+		o.protocol.contentType = strings.ToLower(response.Header.Get("Content-Type"))
 		o.retryAfter = parseRetryAfter(response.Header.Get("Retry-After"), time.Now())
 		for _, key := range []string{"X-Request-Id", "Request-Id", "X-Amzn-Requestid"} {
 			if value := response.Header.Get(key); value != "" {
@@ -275,6 +284,7 @@ func (o *Observer) readUpstream(data []byte) {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.protocol.bytes += int64(len(data))
 	if o.firstPacket == nil {
 		ms := time.Since(o.started).Milliseconds()
 		o.firstPacket = &ms
@@ -315,6 +325,7 @@ func (o *Observer) readUpstream(data []byte) {
 	}
 }
 func (o *Observer) inspect(data []byte) {
+	o.observeProtocolBody(data)
 	if !gjson.ValidBytes(data) {
 		return
 	}

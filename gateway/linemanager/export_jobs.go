@@ -126,7 +126,9 @@ func (m *Manager) CreateExportJob(actorID int, requestID string, filters map[str
 func (m *Manager) RecoverExports() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return m.db.WithContext(ctx).Model(&ExportJob{}).Where("status = ?", "running").Updates(map[string]any{"status": "failed", "lease_until": 0, "error": "process ended before export completed; create a new job", "csv": "", "completed_at": time.Now().Unix()}).Error
+	return m.fencedMutation(ctx, func(tx *gorm.DB) error {
+		return tx.Model(&ExportJob{}).Where("status = ?", "running").Updates(map[string]any{"status": "failed", "lease_until": 0, "error": "process ended before export completed; create a new job", "csv": "", "completed_at": time.Now().Unix()}).Error
+	})
 }
 
 // Unknown usage is not a measured zero. Both CSV endpoints share this rule.
@@ -229,39 +231,49 @@ func (m *Manager) RunOneExport() error {
 	now := time.Now().Unix()
 	claimCtx, claimCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer claimCancel()
-	db := m.db.WithContext(claimCtx)
-	if err := db.Model(&ExportJob{}).Where("expires_at <= ? AND status <> ?", now, "expired").Updates(map[string]any{"status": "expired", "lease_until": 0, "csv": "", "error": "export result expired"}).Error; err != nil {
-		return err
-	}
-	// If both the result write and its failure marker were unavailable, the
-	// persisted lease releases the job on a later worker tick. Retries only run
-	// the frozen read-only export and are bounded, never inference requests.
-	for _, exhausted := range []bool{true, false} {
-		query := db.Model(&ExportJob{}).Where("status = ? AND lease_until <= ?", "running", now)
-		updates := map[string]any{"lease_until": 0, "csv": "", "bytes": 0, "exported_rows": 0}
-		if exhausted {
-			query = query.Where("run_attempts >= ?", 3)
-			updates["status"], updates["error"], updates["completed_at"] = "failed", "export result persistence lease expired after three attempts; create a new job", now
-		} else {
-			query = query.Where("run_attempts < ?", 3)
-			updates["status"], updates["error"] = "queued", "previous export lease expired; retrying the frozen filters"
-		}
-		if err := query.Updates(updates).Error; err != nil {
+	var item ExportJob
+	claimed := false
+	err := m.fencedMutation(claimCtx, func(db *gorm.DB) error {
+		if err := db.Model(&ExportJob{}).Where("expires_at <= ? AND status <> ?", now, "expired").Updates(map[string]any{"status": "expired", "lease_until": 0, "csv": "", "error": "export result expired"}).Error; err != nil {
 			return err
 		}
-	}
-	var item ExportJob
-	if err := db.Omit("CSV").Where("status = ?", "queued").Order("id ASC").First(&item).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		// If both the result write and its failure marker were unavailable, the
+		// persisted lease releases the job on a later worker tick. Retries only run
+		// the frozen read-only export and are bounded, never inference requests.
+		for _, exhausted := range []bool{true, false} {
+			query := db.Model(&ExportJob{}).Where("status = ? AND lease_until <= ?", "running", now)
+			updates := map[string]any{"lease_until": 0, "csv": "", "bytes": 0, "exported_rows": 0}
+			if exhausted {
+				query = query.Where("run_attempts >= ?", 3)
+				updates["status"], updates["error"], updates["completed_at"] = "failed", "export result persistence lease expired after three attempts; create a new job", now
+			} else {
+				query = query.Where("run_attempts < ?", 3)
+				updates["status"], updates["error"] = "queued", "previous export lease expired; retrying the frozen filters"
+			}
+			if err := query.Updates(updates).Error; err != nil {
+				return err
+			}
+		}
+		if err := db.Omit("CSV").Where("status = ?", "queued").Order("id ASC").First(&item).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		claim := db.Model(&ExportJob{}).Where("id = ? AND status = ? AND run_attempts = ?", item.ID, "queued", item.RunAttempts).Updates(map[string]any{"status": "running", "snapshot_at": now, "lease_until": now + 90, "run_attempts": item.RunAttempts + 1})
+		if claim.Error != nil {
+			return claim.Error
+		}
+		if claim.RowsAffected != 1 {
 			return nil
 		}
+		claimed = true
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	claim := db.Model(&ExportJob{}).Where("id = ? AND status = ? AND run_attempts = ?", item.ID, "queued", item.RunAttempts).Updates(map[string]any{"status": "running", "snapshot_at": now, "lease_until": now + 90, "run_attempts": item.RunAttempts + 1})
-	if claim.Error != nil {
-		return claim.Error
-	}
-	if claim.RowsAffected != 1 {
+	if !claimed {
 		return nil
 	}
 	item.SnapshotAt = now
@@ -281,13 +293,17 @@ func (m *Manager) RunOneExport() error {
 	}
 	persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer persistCancel()
-	if err := m.db.WithContext(persistCtx).Model(&ExportJob{}).Where("id = ? AND status = ? AND run_attempts = ?", item.ID, "running", item.RunAttempts).Updates(updates).Error; err != nil {
+	if err := m.fencedMutation(persistCtx, func(tx *gorm.DB) error {
+		return tx.Model(&ExportJob{}).Where("id = ? AND status = ? AND run_attempts = ?", item.ID, "running", item.RunAttempts).Updates(updates).Error
+	}); err != nil {
 		// For example, a database packet cap may be lower than our CSV cap.
 		// Keep failure explicit rather than leaving a result-less job completed.
 		persistCancel()
 		failureCtx, failureCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer failureCancel()
-		_ = m.db.WithContext(failureCtx).Model(&ExportJob{}).Where("id = ? AND status = ? AND run_attempts = ?", item.ID, "running", item.RunAttempts).Updates(map[string]any{"status": "failed", "lease_until": 0, "completed_at": time.Now().Unix(), "error": "export result could not be persisted; no download is available", "csv": "", "bytes": 0}).Error
+		_ = m.fencedMutation(failureCtx, func(tx *gorm.DB) error {
+			return tx.Model(&ExportJob{}).Where("id = ? AND status = ? AND run_attempts = ?", item.ID, "running", item.RunAttempts).Updates(map[string]any{"status": "failed", "lease_until": 0, "completed_at": time.Now().Unix(), "error": "export result could not be persisted; no download is available", "csv": "", "bytes": 0}).Error
+		})
 		return err
 	}
 	return nil

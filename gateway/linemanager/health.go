@@ -25,7 +25,12 @@ const nativeHealthOwner = "line_manager:"
 func (m *Manager) healthTransaction(fn func(*gorm.DB) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return m.db.WithContext(ctx).Transaction(fn)
+	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := m.controllerFence(tx); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
 }
 
 func healthKeys(channelID int, name string) []string {
@@ -125,6 +130,9 @@ func (m *Manager) initHealth() error {
 		return err
 	}
 	m.engine = engine
+	if m.clustered() {
+		return nil
+	}
 	// A restart cannot prove whether a reserved network call reached upstream.
 	// Preserve all budget reservations and never replay these calls.
 	if err = m.healthTransaction(func(tx *gorm.DB) error {
@@ -147,6 +155,22 @@ func (m *Manager) initHealth() error {
 }
 
 func (m *Manager) States() []StateRecord {
+	if m.clustered() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var records []StateRecord
+		if err := m.db.WithContext(ctx).Order("scope, channel_id, model").Find(&records).Error; err != nil {
+			common.SysError("line shared states: " + err.Error())
+			return nil
+		}
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		for i := range records {
+			entity := HealthEntity{Scope: records[i].Scope, LineID: records[i].LineID, Alias: records[i].Alias, ChannelID: records[i].ChannelID, Model: records[i].Model}
+			records[i].EffectiveMinSamples = m.snapshot.Config.policyForEntity(entity).Health.MinSamples
+		}
+		return records
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	result := make([]StateRecord, 0, len(m.states))
@@ -215,6 +239,11 @@ func (m *Manager) persistHealthLocked(states []healthkit.State, events []healthk
 	}
 	cfg := m.snapshot.Config.Notifications
 	err := m.healthTransaction(func(tx *gorm.DB) error {
+		if m.clustered() {
+			if err := fenceLease(tx, m.cluster.healthFence); err != nil {
+				return err
+			}
+		}
 		for i := range records {
 			if old, exists := m.states[records[i].Key]; exists && old.Payload != "" && old.Epoch != records[i].Epoch {
 				window := HealthWindow{ID: fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%d", old.Key, old.Epoch)))), Key: old.Key, Epoch: old.Epoch, ArchivedAt: now.Unix(), Payload: old.Payload}
@@ -296,6 +325,11 @@ func (m *Manager) Epochs(target routekit.Target) map[string]uint64 {
 		common.SysError("line manager force expiry: " + err.Error())
 		return map[string]uint64{}
 	}
+	end, err := m.beginHealthChange()
+	if err != nil {
+		return map[string]uint64{}
+	}
+	defer end()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	keys := []string{}
@@ -305,6 +339,7 @@ func (m *Manager) Epochs(target routekit.Target) map[string]uint64 {
 	}
 	if err := m.ensureHealthLocked(keys, time.Now()); err != nil {
 		common.SysError("line manager health snapshot: " + err.Error())
+		return map[string]uint64{}
 	}
 	result := map[string]uint64{}
 	for _, key := range keys {
@@ -315,6 +350,30 @@ func (m *Manager) Epochs(target routekit.Target) map[string]uint64 {
 
 func (m *Manager) EligibleState(target routekit.Target) bool {
 	keys := m.targetHealthKeys(target)
+	if m.clustered() {
+		records, err := m.sharedStates(keys)
+		if err != nil {
+			return false
+		}
+		for _, record := range records {
+			if record.Status == string(healthkit.Forced) && record.ForceUntil > 0 && record.ForceUntil <= time.Now().Unix() {
+				if err := m.tickHealth(time.Now()); err != nil {
+					return false
+				}
+				records, err = m.sharedStates(keys)
+				if err != nil {
+					return false
+				}
+				break
+			}
+		}
+		for _, record := range records {
+			if record.Status == string(healthkit.Disabled) {
+				return false
+			}
+		}
+		return true
+	}
 	if err := m.expireForcedKeys(keys); err != nil {
 		return false
 	}
@@ -329,6 +388,18 @@ func (m *Manager) EligibleState(target routekit.Target) bool {
 }
 func (m *Manager) Deprioritized(target routekit.Target) bool {
 	keys := m.targetHealthKeys(target)
+	if m.clustered() {
+		records, err := m.sharedStates(keys)
+		if err != nil {
+			return true
+		}
+		for _, record := range records {
+			if record.Status == string(healthkit.Deprioritized) {
+				return true
+			}
+		}
+		return false
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, key := range keys {
@@ -340,6 +411,11 @@ func (m *Manager) Deprioritized(target routekit.Target) bool {
 }
 
 func (m *Manager) Action(key, action string, duration int, reason string) error {
+	end, err := m.beginHealthChange()
+	if err != nil {
+		return err
+	}
+	defer end()
 	m.mu.RLock()
 	entity, err := m.entityLocked(key)
 	m.mu.RUnlock()
@@ -460,6 +536,12 @@ func aggregateOutcomes(attempts []Attempt, scope string) map[string]healthkit.Ou
 }
 
 func (m *Manager) ObserveRequest(requestID string, attempts []Attempt, epochs map[string]uint64, cfg Config) {
+	end, err := m.beginHealthChange()
+	if err != nil {
+		common.SysError("line manager shared health unavailable: " + err.Error())
+		return
+	}
+	defer end()
 	m.mu.Lock()
 	outcomes := map[string]healthkit.Outcome{}
 	rank := map[healthkit.Outcome]int{healthkit.Success: 5, healthkit.Failure: 4, healthkit.Unknown: 3, healthkit.Cancelled: 2, healthkit.CallerError: 1}
@@ -486,7 +568,7 @@ func (m *Manager) ObserveRequest(requestID string, attempts []Attempt, epochs ma
 			}
 			outcome := attemptOutcome(attempt)
 			if attempt.Evidence != nil {
-				outcome = healthkit.Assess(qualityRule(policy.Quality), *attempt.Evidence).Outcome
+				outcome = healthkit.Assess(ProtocolQualityForKind(attempt.Protocol, qualityRule(policy.Quality)), *attempt.Evidence).Outcome
 			} else if cfg.Policies.Enabled && (entity.Scope == "channel" || entity.Scope == "model") {
 				// A local short/empty-output verdict is not proof of a global fault.
 				outcome = healthkit.Unknown
@@ -530,7 +612,7 @@ func (m *Manager) ObserveRequest(requestID string, attempts []Attempt, epochs ma
 			events = append(events, *event)
 		}
 	}
-	err := m.persistHealthLocked(states, events, requestID, "")
+	err = m.persistHealthLocked(states, events, requestID, "")
 	if err != nil {
 		_ = m.engine.Restore(before)
 		for _, key := range keys {
@@ -551,6 +633,12 @@ func (m *Manager) ObserveRequest(requestID string, attempts []Attempt, epochs ma
 // Restore uses the native compare-and-swap other_info helper, so a concurrent
 // manual operation replacing its reason cannot be overwritten by recovery.
 func (m *Manager) syncNativeHealth(state healthkit.State, allowManualEnable bool) {
+	if m.clustered() {
+		if err := m.syncClusterNativeHealth(state, allowManualEnable); err != nil {
+			common.SysError("line manager shared native status: " + err.Error())
+		}
+		return
+	}
 	id, name, err := parseHealthKey(state.Key)
 	if err != nil || name != "" {
 		return

@@ -30,16 +30,26 @@ import { formatNumber, formatTimestamp } from '@/lib/format'
 
 import { readManager } from '../api'
 import type { Config } from '../types'
+import { ClusterProtocolPanel } from './cluster-protocol-panel'
 import { PolicyWindowsPanel } from './policy-windows-panel'
 import { ProbeBatchesPanel } from './probe-batches-panel'
 import { ProbeBudgetsPanel } from './probe-budgets-panel'
+import { ProbeCostPanel } from './probe-cost-panel'
 import { ProbeTasksPanel } from './probe-tasks-panel'
+import {
+  ExecutionStatusPanel,
+  SpoolScopeNote,
+  type ExecutionStatus,
+} from './runtime-scopes'
 import { SpoolQuarantinePanel } from './spool-quarantine-panel'
+import { StorageCapacityPanel } from './storage-capacity-panel'
 
 type Operations = {
+  execution?: ExecutionStatus
   database_available?: boolean
   pending_backfill: number | null
   spool: {
+    node?: string
     enabled: boolean
     ready: boolean
     pending: number
@@ -98,6 +108,11 @@ export function OperationsPanel({ config }: { config: Config }) {
   }
   return (
     <div className='space-y-5'>
+      <ClusterProtocolPanel />
+      <StorageCapacityPanel />
+      {diagnostic.data?.execution && (
+        <ExecutionStatusPanel data={diagnostic.data.execution} />
+      )}
       <Button variant='outline' onClick={refresh}>
         {t('Refresh operations')}
       </Button>
@@ -122,7 +137,9 @@ export function OperationsPanel({ config }: { config: Config }) {
           <div className='grid gap-3 text-sm sm:grid-cols-3'>
             {Object.entries(diagnostic.data.spool)
               .filter(
-                ([, v]) => typeof v === 'number' || typeof v === 'boolean'
+                ([key, v]) =>
+                  key !== 'single_instance' &&
+                  (typeof v === 'number' || typeof v === 'boolean')
               )
               .map(([key, value]) => (
                 <p key={key}>
@@ -133,11 +150,10 @@ export function OperationsPanel({ config }: { config: Config }) {
                 </p>
               ))}
           </div>
-          <p className='text-muted-foreground text-sm'>
-            {t(
-              'Pending files and counters survive restart. Quarantined records preserve failed evidence for inspection and controlled retry.'
-            )}
-          </p>
+          <SpoolScopeNote
+            enabled={diagnostic.data.spool.enabled}
+            node={diagnostic.data.spool.node}
+          />
           {diagnostic.data.spool.counter_persistence_error && (
             <p role='alert'>
               {t('Counter persistence error')}:{' '}
@@ -209,6 +225,7 @@ export function OperationsPanel({ config }: { config: Config }) {
       <ProbeBatchesPanel />
       <SpoolQuarantinePanel />
       <ProbeBudgetsPanel />
+      <ProbeCostPanel />
       <ProbeTasksPanel />
       {diagnostic.data && (
         <StaticDataTable

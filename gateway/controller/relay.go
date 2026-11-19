@@ -250,6 +250,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if lineRequest != nil {
 			if err := lineRequest.StartAttempt(c); err != nil {
 				newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeBadResponse, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+				if errors.Is(err, linemanager.ErrAccessRevoked) {
+					newAPIError = types.NewErrorWithStatusCode(linemanager.ErrAccessRevoked, types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+				}
 				break
 			}
 			lineObservation = linemanager.StartObservation(c, relayInfo.IsStream)
@@ -665,12 +668,41 @@ func executeTaskSubmissionWith(
 	c *gin.Context,
 	relayInfo *relaycommon.RelayInfo,
 	submit taskSubmitAttempt,
-) (*taskSubmissionOutcome, *taskdto.TaskError) {
+) (outcome *taskSubmissionOutcome, finalTaskErr *taskdto.TaskError) {
 	policy := service.RequestPolicy(c)
 	diagnostics := newTaskPluginSubmitDiagnostics(c)
 	diagnostics.start(relayInfo)
 	var result *relay.TaskSubmitResult
 	var taskErr *taskdto.TaskError
+	lineRequest := linemanager.RequestOf(c)
+	var lineObservation *linemanager.Observer
+	defer func() {
+		if lineRequest == nil {
+			return
+		}
+		recovered := recover()
+		if recovered != nil {
+			finalTaskErr = service.TaskErrorWrapperLocal(errors.New("task submission ended unexpectedly"), "task_submit_failed", http.StatusInternalServerError)
+		}
+		if lineObservation != nil {
+			var finalErr *types.NewAPIError
+			if finalTaskErr != nil {
+				finalErr = taskSubmissionAPIError(finalTaskErr)
+			} else if commitErr := lineObservation.Commit(); commitErr != nil {
+				finalErr = types.NewError(commitErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+				finalTaskErr = service.TaskErrorWrapperLocal(commitErr, "task_response_failed", http.StatusBadGateway)
+				outcome = nil
+			}
+			lineRequest.Record(c, lineObservation, finalErr)
+			lineObservation.Restore(c)
+		}
+		if finalTaskErr != nil {
+			lineRequest.Termination = linemanager.SanitizeError(finalTaskErr.Message, c)
+		}
+		if recovered != nil {
+			panic(recovered)
+		}
+	}()
 	durable := false
 	stage := "start"
 	defer func() {
@@ -717,6 +749,9 @@ func executeTaskSubmissionWith(
 			return nil, taskErr
 		}
 	}
+	if lineRequest != nil && relayInfo.OriginModelName != lineRequest.Alias {
+		return nil, service.TaskErrorWrapperLocal(errors.New("request plugin changed a line-bound model"), "invalid_request", http.StatusBadRequest)
+	}
 
 	retryParam := &service.RetryParam{
 		Ctx:         c,
@@ -726,7 +761,11 @@ func executeTaskSubmissionWith(
 		Retry:       common.GetPointer(0),
 	}
 
-	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+	maxRetries := common.RetryTimes
+	if lineRequest != nil {
+		maxRetries = lineRequest.Session.Metadata().Budget.Total - 1
+	}
+	for ; retryParam.GetRetry() <= maxRetries; retryParam.IncreaseRetry() {
 		stage = "select_channel"
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("before_attempt", retryParam.GetRetry()+1)
@@ -769,7 +808,21 @@ func executeTaskSubmissionWith(
 		c.Request.Body = io.NopCloser(bodyStorage)
 
 		stage = "submit"
+		if lineRequest != nil {
+			if startErr := lineRequest.StartAttempt(c); startErr != nil {
+				taskErr = service.TaskErrorWrapperLocal(startErr, "line_admission_failed", http.StatusServiceUnavailable)
+				if errors.Is(startErr, linemanager.ErrAccessRevoked) {
+					taskErr = service.TaskErrorWrapperLocal(linemanager.ErrAccessRevoked, string(types.ErrorCodeAccessDenied), http.StatusForbidden)
+					taskErr.NoRetry = true
+				}
+				break
+			}
+			lineObservation = linemanager.StartObservation(c, false)
+		}
 		result, taskErr = submit(c, relayInfo)
+		if lineObservation != nil && result != nil && (result.UpstreamTaskID != "" || result.Immediate != nil) {
+			linemanager.ObserveTaskAcceptance(c, "", result.UpstreamTaskID)
+		}
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
@@ -783,6 +836,16 @@ func executeTaskSubmissionWith(
 		taskAPIError := taskSubmissionAPIError(taskErr)
 		relayInfo.LastError = taskAPIError
 		decision := decideTaskRetry(c, taskErr, common.RetryTimes-retryParam.GetRetry())
+		if lineObservation != nil {
+			lineRetry := lineRequest.Record(c, lineObservation, taskAPIError)
+			lineObservation.Restore(c)
+			lineObservation = nil
+			decision = service.PolicyDecision{Action: "stop", Source: "line", Reason: "submission_outcome_not_safe_to_replay"}
+			if lineRetry {
+				decision.Action = "retry"
+				decision.Reason = "upstream_submission_rejected"
+			}
+		}
 		service.RecordPolicyFailure(c, channel.Id, taskAPIError, decision)
 		if !taskErr.LocalError {
 			processChannelError(c,
@@ -932,6 +995,9 @@ func executeTaskSubmissionWith(
 		return nil, taskErr
 	}
 	durable = true
+	if lineObservation != nil {
+		linemanager.ObserveTaskAcceptance(c, task.TaskID, result.UpstreamTaskID)
+	}
 	requestplugin.TaskCreated(c)
 	if immediateTerminal {
 		// Reported once settled, whatever the settlement did.

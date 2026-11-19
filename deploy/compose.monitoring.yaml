@@ -1,0 +1,97 @@
+# Linux server overlay: compose.yaml + this file, --profile monitoring.
+# Monitoring ports remain loopback-only; use SSH forwarding for dashboards.
+services:
+  new-api:
+    environment:
+      LINE_MANAGER_MONITOR_ADDR: ':9100'
+      LINE_MANAGER_MONITOR_TOKEN_FILE: /run/secrets/monitor_token
+      LINE_MANAGER_MONITOR_RECIPIENTS: ${MONITOR_RECIPIENTS:-}
+    secrets:
+      - monitor_token
+    networks:
+      - default
+      - monitoring
+
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:-prom/prometheus:v3.13.5}
+    profiles: [monitoring]
+    restart: unless-stopped
+    command: [--config.file=/etc/prometheus/prometheus.yml, --storage.tsdb.path=/prometheus, --storage.tsdb.retention.time=15d, --storage.tsdb.retention.size=2GB]
+    mem_limit: 384m
+    cpus: 0.5
+    ports: ['127.0.0.1:${PROMETHEUS_PORT:-9091}:9090']
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/rules.yml:/etc/prometheus/rules.yml:ro
+      - prometheus_data:/prometheus
+    secrets: [monitor_token]
+    networks: [monitoring, monitoring-ui]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+
+  alertmanager:
+    image: ${ALERTMANAGER_IMAGE:-prom/alertmanager:v0.35.0}
+    profiles: [monitoring]
+    restart: unless-stopped
+    command: [--config.file=/etc/alertmanager/alertmanager.yml, --storage.path=/alertmanager, --cluster.listen-address=]
+    mem_limit: 96m
+    cpus: 0.25
+    ports: ['127.0.0.1:${ALERTMANAGER_PORT:-9094}:9093']
+    volumes:
+      - ${ALERTMANAGER_CONFIG_FILE:-./monitoring/alertmanager.yml}:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    secrets: [monitor_token]
+    networks: [monitoring, default]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+
+  grafana:
+    image: ${GRAFANA_IMAGE:-grafana/grafana:13.3.1}
+    profiles: [monitoring]
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-monitoradmin}
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_password
+      GF_AUTH_ANONYMOUS_ENABLED: 'false'
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+      GF_ANALYTICS_REPORTING_ENABLED: 'false'
+      GF_ANALYTICS_CHECK_FOR_UPDATES: 'false'
+    mem_limit: 256m
+    cpus: 0.5
+    ports: ['127.0.0.1:${GRAFANA_PORT:-3100}:3000']
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    secrets: [grafana_password]
+    networks: [monitoring, monitoring-ui]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+
+  node-exporter:
+    image: ${NODE_EXPORTER_IMAGE:-prom/node-exporter:v1.12.1@sha256:1b4e4438faca4dd7e001dd445d161a4a2091b0fededa84093b3a8dfeae1f1be0}
+    profiles: [monitoring]
+    restart: unless-stopped
+    command: [--path.rootfs=/host, --path.procfs=/host/proc, --path.sysfs=/host/sys, --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|var/lib/docker/.+)($$|/)]
+    mem_limit: 64m
+    cpus: 0.25
+    volumes: ['/:/host:ro,rslave']
+    networks: [monitoring]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+
+networks:
+  monitoring:
+    internal: true
+  monitoring-ui:
+    # A normal bridge is needed for Docker's loopback port publishing.
+    # Services still publish exclusively on 127.0.0.1.
+volumes:
+  prometheus_data:
+  alertmanager_data:
+  grafana_data:
+secrets:
+  monitor_token:
+    file: ${MONITOR_TOKEN_FILE:?Generate a random monitor token outside the repository}
+  grafana_password:
+    file: ${GRAFANA_PASSWORD_FILE:?Generate a Grafana password outside the repository}

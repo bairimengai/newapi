@@ -192,6 +192,10 @@ func main() {
 	// switch are enforced inside the runner and each handler's Enabled().
 	controller.RegisterScheduledSystemTasks()
 	if linemanager.Default != nil {
+		if err := linemanager.Default.StartMonitoring(context.Background()); err != nil {
+			common.FatalLog("line manager monitoring: " + err.Error())
+			return
+		}
 		linemanager.Default.StartWorker(controller.ProbeManagedChannel)
 	}
 	service.StartSystemTaskRunner()

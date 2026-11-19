@@ -1,0 +1,5 @@
+# Append to the cluster + monitoring overlays and enable --profile control-ha.
+services:
+  prometheus:
+    volumes:
+      - ./monitoring/prometheus-cluster-ha.yml:/etc/prometheus/prometheus.yml:ro

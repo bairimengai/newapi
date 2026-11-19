@@ -93,6 +93,8 @@ type TraceSpoolStatus struct {
 	LastError               string `json:"last_error"`
 	CounterPersistenceError string `json:"counter_persistence_error"`
 	CounterScope            string `json:"counter_scope"`
+	StorageScope            string `json:"storage_scope"`
+	Node                    string `json:"node,omitempty"`
 	SingleInstance          bool   `json:"single_instance"`
 }
 
@@ -342,9 +344,13 @@ func (m *Manager) traceSpool() (*traceSpool, error) {
 	return value.(*traceSpool), nil
 }
 func (m *Manager) SpoolStatus() TraceSpoolStatus {
+	node := ""
+	if m.clustered() {
+		node = m.cluster.node
+	}
 	s, err := m.traceSpool()
 	if err != nil {
-		return TraceSpoolStatus{Enabled: true, LastError: err.Error(), CounterScope: "unavailable", SingleInstance: true}
+		return TraceSpoolStatus{Enabled: true, LastError: err.Error(), CounterScope: "unavailable", StorageScope: "node", Node: node, SingleInstance: !m.clustered()}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -352,7 +358,10 @@ func (m *Manager) SpoolStatus() TraceSpoolStatus {
 	if s.directory == "" {
 		scope = "since_process_start_spool_disabled"
 	}
-	result := TraceSpoolStatus{Enabled: s.directory != "", Ready: s.directory != "" && !s.unavailable && s.counterError == "", Pending: len(s.entries), Quarantined: len(s.quarantine), QuarantineTotal: s.quarantineTotal, Bytes: s.bytes, Reserved: len(s.reserved), ReservedBytes: int64(len(s.reserved)) * s.maxRecordBytes, MaxFiles: s.maxFiles, MaxBytes: s.maxBytes, MaxRecordBytes: s.maxRecordBytes, WriteFailures: s.writeFailures, ReplayFailures: s.replayFailures, Lost: s.lost, Replayed: s.replayed, LastError: s.lastError, CounterPersistenceError: s.counterError, CounterScope: scope, SingleInstance: true}
+	if m.clustered() {
+		scope = "node_" + scope
+	}
+	result := TraceSpoolStatus{Enabled: s.directory != "", Ready: s.directory != "" && !s.unavailable && s.counterError == "", Pending: len(s.entries), Quarantined: len(s.quarantine), QuarantineTotal: s.quarantineTotal, Bytes: s.bytes, Reserved: len(s.reserved), ReservedBytes: int64(len(s.reserved)) * s.maxRecordBytes, MaxFiles: s.maxFiles, MaxBytes: s.maxBytes, MaxRecordBytes: s.maxRecordBytes, WriteFailures: s.writeFailures, ReplayFailures: s.replayFailures, Lost: s.lost, Replayed: s.replayed, LastError: s.lastError, CounterPersistenceError: s.counterError, CounterScope: scope, StorageScope: "node", Node: node, SingleInstance: !m.clustered()}
 	for _, entry := range s.entries {
 		result.OldestSeconds = max(result.OldestSeconds, time.Now().Unix()-entry.CreatedAt)
 	}

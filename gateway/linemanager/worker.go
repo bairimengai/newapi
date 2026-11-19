@@ -13,8 +13,8 @@ import (
 
 // StartWorker runs bounded workers for state deadlines, mail, diagnostics,
 // exports and probes. Long exports have their own worker and transaction limit.
-// Slow network probes cannot block force expiry or email. Production requires
-// one authoritative process until shared state/lease coordination is provided.
+// Slow network probes cannot block force expiry or email. In cluster mode only
+// the fenced control leader runs shared jobs; each node replays its own spool.
 func (m *Manager) StartWorker(probe func(context.Context, int, string) healthkit.Evidence) {
 	m.mu.Lock()
 	if m.workerRunning {
@@ -35,7 +35,8 @@ func (m *Manager) StartWorker(probe func(context.Context, int, string) healthkit
 			}
 		}()
 		var workers sync.WaitGroup
-		launch := func(run func()) {
+		m.startClusterCoordinator(ctx)
+		launch := func(run func(context.Context), local bool) {
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
@@ -46,40 +47,58 @@ func (m *Manager) StartWorker(probe func(context.Context, int, string) healthkit
 					case <-ctx.Done():
 						return
 					case <-ticker.C:
-						run()
+						if local {
+							run(ctx)
+							continue
+						}
+						workCtx, release, allowed := m.clusterWork(ctx)
+						if allowed {
+							run(workCtx)
+							release()
+						}
 					}
 				}
 			}()
 		}
 		lastNativeSync := time.Now()
-		launch(func() {
+		launch(func(context.Context) {
 			_ = m.tickHealth(time.Now())
 			if time.Since(lastNativeSync) >= 30*time.Second {
 				m.reconcileNativeHealth()
 				lastNativeSync = time.Now()
 			}
-		})
-		launch(m.deliverOneIncident)
-		launch(func() {
+		}, false)
+		launch(func(context.Context) { m.deliverOneIncident() }, false)
+		launch(func(context.Context) {
 			if err := m.RunOneExport(); err != nil {
 				common.SysError("line manager export worker: " + err.Error())
 			}
-		})
+		}, false)
 		lastMaintenance := time.Now()
-		launch(func() {
+		launch(func(context.Context) {
 			if err := m.ReplayTraceSpool(10); err != nil {
 				common.SysError("line manager diagnostic replay: " + err.Error())
 			}
+		}, true)
+		launch(func(workCtx context.Context) {
 			if time.Since(lastMaintenance) >= time.Minute {
 				m.RunDiagnosticMaintenance()
+				if err := m.CaptureCapacity(workCtx, time.Now()); err != nil {
+					common.SysError("line capacity sample: " + err.Error())
+				}
+				if err := m.recoverExpiredNodes(workCtx); err != nil {
+					common.SysError("line stale node recovery: " + err.Error())
+				}
 				lastMaintenance = time.Now()
 			}
-		})
+		}, false)
 		if probe != nil {
-			launch(func() { m.runRecovery(ctx, probe) })
+			launch(func(workCtx context.Context) { m.runRecovery(workCtx, probe) }, false)
 		}
 		// Reconcile owned native status after restoring persistent overlays.
-		m.reconcileNativeHealth()
+		if !m.clustered() {
+			m.reconcileNativeHealth()
+		}
 		workers.Wait()
 	}()
 }
@@ -114,6 +133,11 @@ func (m *Manager) StopWorker() {
 }
 
 func (m *Manager) tickHealth(now time.Time) error {
+	end, err := m.beginHealthChange()
+	if err != nil {
+		return err
+	}
+	defer end()
 	m.mu.Lock()
 	before := m.engine.SnapshotAll()
 	events := m.engine.Tick(now)
@@ -128,7 +152,7 @@ func (m *Manager) tickHealth(now time.Time) error {
 		m.mu.Unlock()
 		return nil
 	}
-	err := m.persistHealthLocked(changed, events, "", "")
+	err = m.persistHealthLocked(changed, events, "", "")
 	if err != nil {
 		_ = m.engine.Restore(before)
 	}

@@ -1,6 +1,7 @@
 package routekit
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -12,15 +13,26 @@ type smoothState struct {
 	current   map[int]int64
 }
 
-// Router is concurrency-safe. Cursors are process-local: callers must not claim
-// global round-robin across replicas without replacing this coordination layer.
+// Router is concurrency-safe. Cursors are local by default; a host-provided
+// Coordinator supplies atomic cross-process cursors and explicit failure.
 type Router struct {
-	active   atomic.Pointer[snapshot]
-	mu       sync.Mutex
-	hashes   map[string]string
-	cursors  map[string]int
-	weighted map[string]*smoothState
+	coordinator Coordinator
+	active      atomic.Pointer[snapshot]
+	mu          sync.Mutex
+	hashes      map[string]string
+	cursors     map[string]int
+	weighted    map[string]*smoothState
 }
+
+// Coordinator supplies atomic cross-process cursors. Failure stops dispatch;
+// it never silently changes globally coordinated routing to local routing.
+type Coordinator interface {
+	PickChannel(context.Context, Line, Pool, []Channel) (Channel, error)
+	ModelOrder(context.Context, Line, Pool, Channel, []Model) ([]Model, error)
+}
+
+// SetCoordinator is called before this Router serves requests.
+func (r *Router) SetCoordinator(c Coordinator) { r.coordinator = c }
 
 func New(c Config) (*Router, error) {
 	r := &Router{hashes: map[string]string{}, cursors: map[string]int{}, weighted: map[string]*smoothState{}}
@@ -101,7 +113,10 @@ func (r *Router) Begin(req Request, eligible Eligibility) (*Session, error) {
 
 // pickChannel updates global state only for the first selection on this line in
 // a request. Retries scan the remaining configured members without advancing it.
-func (r *Router) pickChannel(l Line, p Pool, candidates []Channel) Channel {
+func (r *Router) pickChannel(ctx context.Context, l Line, p Pool, candidates []Channel) (Channel, error) {
+	if r.coordinator != nil {
+		return r.coordinator.PickChannel(ctx, l, p, candidates)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	stateKey := key(l.ID, l.Version, p.Alias, candidates[0].Priority, "channel")
@@ -129,7 +144,7 @@ func (r *Router) pickChannel(l Line, p Pool, candidates []Channel) Channel {
 			}
 		}
 		state.current[chosen.ID] -= total
-		return chosen
+		return chosen, nil
 	}
 	allowed := map[int]Channel{}
 	for _, c := range candidates {
@@ -140,13 +155,16 @@ func (r *Router) pickChannel(l Line, p Pool, candidates []Channel) Channel {
 		idx := (start + offset) % len(p.Channels)
 		if ch, ok := allowed[p.Channels[idx].ID]; ok {
 			r.cursors[stateKey] = (idx + 1) % len(p.Channels)
-			return ch
+			return ch, nil
 		}
 	}
 	panic("routekit: nonempty candidates must belong to pool")
 }
 
-func (r *Router) modelOrder(l Line, p Pool, ch Channel, eligible []Model) []Model {
+func (r *Router) modelOrder(ctx context.Context, l Line, p Pool, ch Channel, eligible []Model) ([]Model, error) {
+	if r.coordinator != nil {
+		return r.coordinator.ModelOrder(ctx, l, p, ch, eligible)
+	}
 	allowed := map[string]bool{}
 	for _, m := range eligible {
 		allowed[m.Name] = true
@@ -173,5 +191,5 @@ func (r *Router) modelOrder(l Line, p Pool, ch Channel, eligible []Model) []Mode
 			result = append(result, m)
 		}
 	}
-	return result
+	return result, nil
 }

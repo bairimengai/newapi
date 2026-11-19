@@ -7,19 +7,35 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/linemanager"
 	"github.com/QuantumNous/new-api/middleware"
 
 	"github.com/gin-gonic/gin"
 )
 
 func SetRouter(router *gin.Engine, assets WebAssets) {
+	if linemanager.ControlOnly() {
+		router.Use(func(c *gin.Context) {
+			path := c.Request.URL.Path
+			if !strings.HasPrefix(path, "/api/") && (c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead || strings.EqualFold(c.GetHeader("Upgrade"), "websocket") || strings.HasPrefix(path, "/v1") || strings.HasPrefix(path, "/pg/")) {
+				c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"message": "This process handles control operations; use a gateway endpoint for inference", "type": "control_only"}})
+				return
+			}
+			c.Next()
+		})
+	}
 	SetApiRouter(router)
 	SetDashboardRouter(router)
-	SetRelayRouter(router)
-	SetTaskPluginProtocolRouter(router)
-	SetVideoRouter(router)
-	SetTaskRouter(router)
-	pluginDispatcher := SetPluginRouter(router)
+	if !linemanager.ControlOnly() {
+		SetRelayRouter(router)
+		SetTaskPluginProtocolRouter(router)
+		SetVideoRouter(router)
+		SetTaskRouter(router)
+	}
+	var pluginDispatcher gin.HandlerFunc = func(c *gin.Context) {}
+	if !linemanager.ControlOnly() {
+		pluginDispatcher = SetPluginRouter(router)
+	}
 	frontendBaseUrl := os.Getenv("FRONTEND_BASE_URL")
 	if common.IsMasterNode && frontendBaseUrl != "" {
 		frontendBaseUrl = ""

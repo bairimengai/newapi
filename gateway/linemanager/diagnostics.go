@@ -91,6 +91,9 @@ func (m *Manager) BackfillAttempts(limit int) (int, error) {
 			}
 		}
 		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := m.controllerFence(tx); err != nil {
+				return err
+			}
 			if err := saveAttempts(tx, trace); err != nil {
 				return err
 			}
@@ -181,6 +184,9 @@ func (m *Manager) CleanDiagnostics(d DiagnosticsConfig, now time.Time) (int, err
 		return 0, err
 	}
 	err = db.Transaction(func(tx *gorm.DB) error {
+		if err := m.controllerFence(tx); err != nil {
+			return err
+		}
 		for _, row := range rows {
 			if err := tx.Where("trace_id = ?", row.ID).Delete(&AttemptRecord{}).Error; err != nil {
 				return err

@@ -152,14 +152,14 @@ export function DiagnosticSettings() {
               label='Daily probe cost ceiling (micros)'
               numeric
               min={0}
-              help='Any positive cost ceiling currently blocks probes because a strict supplier cost bound is unavailable.'
+              help='A positive cost ceiling requires a valid supplier-agreed per-call cap for every probe target. Missing or expired contracts pause probes.'
             />
             <ConfigInput
               name='probes.target_daily_cost_micros'
               label='Per-target probe cost ceiling (micros)'
               numeric
               min={0}
-              help='Any positive cost ceiling currently blocks probes because a strict supplier cost bound is unavailable.'
+              help='A positive cost ceiling requires a valid supplier-agreed per-call cap for every probe target. Missing or expired contracts pause probes.'
             />
             <ConfigInput
               name='probes.timezone'

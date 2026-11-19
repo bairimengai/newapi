@@ -64,6 +64,11 @@ func (m *Manager) createProbeBatch(input ProbeBatchInput, actor int) (ProbeBatch
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return ProbeBatch{}, nil, err
 	}
+	endHealth, healthErr := m.beginHealthChange()
+	if healthErr != nil {
+		return ProbeBatch{}, nil, healthErr
+	}
+	defer endHealth()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// Repeat after serializing local creation: concurrent HTTP retries with the
@@ -213,7 +218,7 @@ func (m *Manager) runProbeBatches(ctx context.Context, probe func(context.Contex
 		if active != 1 {
 			return nil
 		}
-		result := tx.Model(&ProbeTask{}).Where("id = ? AND status = ?", task.ID, "queued").Update("status", "running")
+		result := tx.Model(&ProbeTask{}).Where("id = ? AND status = ?", task.ID, "queued").Updates(map[string]any{"status": "running", "controller_epoch": m.currentControllerEpoch()})
 		claimed = result.RowsAffected == 1
 		return result.Error
 	})
@@ -222,6 +227,11 @@ func (m *Manager) runProbeBatches(ctx context.Context, probe func(context.Contex
 	}
 	task.Status = "running"
 	snapshot := m.Snapshot()
+	endHealth, healthErr := m.beginHealthChange()
+	if healthErr != nil {
+		_ = m.finishProbeSlice(task, "blocked", "shared health coordination unavailable")
+		return
+	}
 	m.mu.Lock()
 	entity, entityErr := m.entityLocked(task.Key)
 	if entityErr == nil {
@@ -229,6 +239,7 @@ func (m *Manager) runProbeBatches(ctx context.Context, probe func(context.Contex
 	}
 	state := m.engine.Snapshot(task.Key)
 	m.mu.Unlock()
+	endHealth()
 	status, reason := "stale", "state epoch or configuration changed"
 	if entityErr == nil && snapshot.Revision == task.Revision && state.Epoch == task.Epoch && !state.Manual {
 		status, reason = m.recoverTask(ctx, probe, snapshot, entity, state, snapshot.Config.policyForEntity(entity), recoveryTargets(snapshot.Config, entity), &task, true)

@@ -69,6 +69,12 @@ export type NotificationStatus = {
   failed_last_hour: number
   unknown_last_hour: number
   worker_running: boolean
+  worker_scope: 'process' | 'cluster_controller_lease'
+  worker_state: 'running' | 'stopped' | 'unavailable'
+  worker_lease_expires_at?: number
+  counter_scope: 'database' | 'cluster_database'
+  single_instance: boolean
+  delivery_semantics: string
 }
 export type NotificationDetail = {
   notification: Notification

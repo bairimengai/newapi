@@ -1,12 +1,16 @@
 package relay
 
 import (
+	"context"
 	"fmt"
+	"net/url"
 	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/linemanager"
 	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -17,6 +21,19 @@ import (
 
 func WssHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
+	if err := helper.ModelMappedHelper(c, info, nil); err != nil {
+		return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
+	}
+	if linemanager.RequestOf(c) != nil {
+		path, err := url.Parse(info.RequestURLPath)
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+		}
+		query := path.Query()
+		query.Set("model", info.UpstreamModelName)
+		path.RawQuery = query.Encode()
+		info.RequestURLPath = path.String()
+	}
 
 	adaptor := GetAdaptor(info.ApiType)
 	if adaptor == nil {
@@ -36,6 +53,13 @@ func WssHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.
 	if resp != nil {
 		info.TargetWs = resp.(*websocket.Conn)
 		defer info.TargetWs.Close()
+		// Session cancellation closes both sockets; once connected, the line
+		// manager never reconnects or replays messages on another channel.
+		stopContext := context.AfterFunc(c.Request.Context(), func() {
+			_ = info.TargetWs.Close()
+			_ = info.ClientWs.Close()
+		})
+		defer stopContext()
 		var closeOnce sync.Once
 		unregister := wsmanager.Register(info.ChannelId, wsmanager.KindRealtime, func(reason string) {
 			closeOnce.Do(func() {
@@ -56,6 +80,11 @@ func WssHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 		return newAPIError
 	}
-	service.PostWssConsumeQuota(c, info, info.UpstreamModelName, usage.(*dto.RealtimeUsage), nil)
+	billingModel := info.UpstreamModelName
+	if linemanager.RequestOf(c) != nil {
+		billingModel = info.OriginModelName
+	}
+	service.PostWssConsumeQuota(c, info, billingModel, usage.(*dto.RealtimeUsage), nil)
+	linemanager.ObserveRealtimeUsage(c, usage.(*dto.RealtimeUsage))
 	return nil
 }

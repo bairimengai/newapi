@@ -17,10 +17,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Code2, Eye, Save } from 'lucide-react'
 import { useState } from 'react'
-import { FormProvider, useForm } from 'react-hook-form'
+import { FormProvider, useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -46,6 +46,7 @@ import { ExecutionSettings } from './execution-settings'
 import { LineEditor } from './line-editor'
 import { ModelDirectory } from './model-directory'
 import { BindingEditor, PolicyEditor } from './policy-editor'
+import { ProbeCostEditor } from './probe-cost-editor'
 import { QuickOperations } from './quick-operations'
 import { ScopedPolicyEditor } from './scoped-policy-editor'
 
@@ -55,11 +56,13 @@ export function ConfigEditor(props: {
   onSaved: (value: ConfigRevision) => void
 }) {
   const { t } = useTranslation()
+  const queryClient = useQueryClient()
   const form = useForm<Config>({
     defaultValues: props.snapshot.config,
     resolver: zodResolver(configSchema),
     mode: 'onBlur',
   })
+  const probes = useWatch({ control: form.control, name: 'probes' })
   const [preview, setPreview] = useState<{
     result: Preview
     config: Config
@@ -93,7 +96,14 @@ export function ConfigEditor(props: {
       setPreview(null)
       form.reset(snapshot.config)
       props.onSaved(snapshot)
-      toast.success(t('Line configuration published'))
+      toast.success(
+        t(
+          'Line configuration saved. Check gateway loading status for cluster activation.'
+        )
+      )
+      void queryClient.invalidateQueries({
+        queryKey: ['line-manager', 'cluster'],
+      })
     },
   })
   const onPreview = form.handleSubmit(
@@ -222,6 +232,31 @@ export function ConfigEditor(props: {
           </TabsContent>
           <TabsContent value='policies' className='pt-3' keepMounted>
             <PolicyEditor />
+            <ProbeCostEditor
+              value={{
+                cost_currency: probes?.cost_currency,
+                cost_contracts: probes?.cost_contracts ?? [],
+              }}
+              onChange={(patch) =>
+                form.setValue(
+                  'probes',
+                  {
+                    timezone: 'Asia/Shanghai',
+                    daily_calls: 1000,
+                    daily_tokens: 0,
+                    daily_cost_micros: 0,
+                    target_daily_calls: 100,
+                    target_daily_tokens: 0,
+                    target_daily_cost_micros: 0,
+                    max_output_tokens: 64,
+                    input_token_reserve: 4096,
+                    ...form.getValues('probes'),
+                    ...patch,
+                  },
+                  { shouldDirty: true, shouldValidate: true }
+                )
+              }
+            />
             <ExecutionSettings />
             <ScopedPolicyEditor />
             <DiagnosticSettings />

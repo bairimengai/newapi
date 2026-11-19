@@ -1,0 +1,67 @@
+groups:
+  - name: newapi-operations
+    rules:
+      - alert: NewAPIGatewayUnavailable
+        expr: up{job="newapi"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations: {summary: 'New API 监控入口连续两分钟不可达'}
+      - alert: NewAPIDatabaseUnavailable
+        expr: newapi_database_up == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: 'New API 数据库连接失败'}
+      - alert: NewAPIHostDiskLow
+        expr: node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs"} < 0.15
+        for: 10m
+        labels: {severity: warning}
+        annotations: {summary: '服务器文件系统可用空间低于 15%'}
+      - alert: NewAPIHostMemoryLow
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.1
+        for: 10m
+        labels: {severity: warning}
+        annotations: {summary: '服务器可用内存低于 10%'}
+      - alert: NewAPIQueueBacklog
+        expr: newapi_line_channel_queued > 10
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: '渠道请求排队持续超过 10 个'}
+      - alert: NewAPIContainerMemoryHigh
+        expr: newapi_container_memory_current_bytes / newapi_container_memory_limit_bytes > 0.85
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: '网关容器内存使用超过限制的 85%'}
+      - alert: NewAPIDiagnosticBacklog
+        expr: newapi_line_spool_oldest_seconds > 300
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: '诊断补偿文件超过五分钟未回填'}
+      - alert: NewAPIDiagnosticLoss
+        expr: increase(newapi_line_spool_lost_total[10m]) > 0
+        labels: {severity: critical}
+        annotations: {summary: '诊断持久队列报告丢失记录'}
+      - alert: NewAPIMailBacklog
+        expr: newapi_line_mail_pending > 10 or newapi_line_mail_failed > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations: {summary: '渠道通知邮件积压或发送失败'}
+      - alert: NewAPIProbeBudgetBlocked
+        expr: newapi_line_probe_budget_blocked_24h > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: '最近一天存在因预算限制暂停的恢复探测'}
+      - alert: NewAPIStorageGrowth
+        expr: predict_linear(newapi_diagnostic_estimated_bytes[6h], 30 * 86400) > 2 * newapi_diagnostic_estimated_bytes and newapi_diagnostic_estimated_bytes > 104857600
+        for: 30m
+        labels: {severity: warning}
+        annotations: {summary: '按现有净增长估算，30 天后诊断数据可能超过当前两倍；这是估算值'}
+      - alert: NewAPISelectionSlow
+        expr: histogram_quantile(0.95, sum by (le, instance) (rate(newapi_line_selection_seconds_bucket[5m]))) > 0.05
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: '线路选择 P95 超过 50 毫秒'}
+      - alert: NewAPIMonitorTargetUnavailable
+        expr: up{job=~"node|alertmanager"} == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: '运行监控采集目标不可达'}

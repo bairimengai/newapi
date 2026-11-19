@@ -23,7 +23,7 @@ import urllib.request
 
 BASE_URL = "http://127.0.0.1:13005"
 PUBLIC_ORIGIN = "https://api.ydyczzpt.tech"
-EXPECTED_VERSION = "v1.0.0-rc.51-lines.3"
+EXPECTED_VERSION = "v1.0.0-rc.51-lines.4"
 MOCK_MODEL = "rainyun-mock-model"
 FIXTURE_PREFIX = "Rainyun smoke "
 WORKSPACE = Path(__file__).resolve().parent.parent
@@ -139,7 +139,7 @@ class SmokeRun:
         status = self.client.api("GET", "/api/status", auth=False)
         require(status.get("version") == EXPECTED_VERSION, "Unexpected gateway version; no setup was attempted")
         self.receipt["version"] = status["version"]
-        self.passed("expected lines.3 gateway at the dedicated tunnel")
+        self.passed("expected " + EXPECTED_VERSION + " gateway at the dedicated endpoint")
         setup = self.client.api("GET", "/api/setup", auth=False)
         if not setup.get("status"):
             require(not setup.get("root_init"), "Partially initialized server has an existing root; refusing to take over setup")
@@ -321,12 +321,18 @@ class SmokeRun:
         for channel_id in self.created_channels:
             try:
                 self.client.api("POST", f"/api/channel/{channel_id}/status", {"status": 2})
+                channels = self.client.api("GET", "/api/line-manager/channels")
+                stored = next((channel for channel in channels if channel["id"] == channel_id), None)
+                require(stored is not None and stored.get("status") == 2,
+                        "Fixture channel disable did not persist in the authoritative database")
                 self.receipt["cleanup"].append(f"fixture channel {channel_id} manually disabled")
             except Exception:
                 failures.append(f"fixture channel {channel_id} disable failed")
         if self.token_id:
             try:
                 self.client.api("PUT", "/api/token/?status_only=true", {"id": self.token_id, "status": 2})
+                stored = self.client.api("GET", f"/api/token/{self.token_id}")
+                require(stored.get("status") == 2, "Fixture token disable did not persist")
                 self.receipt["cleanup"].append("fixture token disabled")
             except Exception:
                 failures.append("fixture token disable failed")
@@ -483,13 +489,16 @@ class RestartVerification(SmokeRun):
 
 
 def main():
+    global EXPECTED_VERSION
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--expected-version", default=EXPECTED_VERSION, help="Exact release to verify; older receipts require their original version")
     parser.add_argument("--credential-file", required=True, help="External JSON with username/password/base_url")
     parser.add_argument("--result-file", required=True, help="New, external sanitized receipt path")
     parser.add_argument("--allow-isolated-fixture-write", action="store_true", help="Authorize native setup, fixture configuration, mock call and cleanup")
     parser.add_argument("--skip-mock-call", action="store_true", help="Only initialize, query and verify configuration CAS/rollback")
     parser.add_argument("--verify-receipt", help="Read-only restart verification of a passed external receipt; only native login/logout and GET requests")
     args = parser.parse_args()
+    EXPECTED_VERSION = args.expected_version
     run = None
     try:
         require(args.allow_isolated_fixture_write or args.verify_receipt,

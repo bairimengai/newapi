@@ -82,8 +82,8 @@ func TestStoreIntegration(t *testing.T) {
 		require.True(t, before.Migrator().HasTable(&ConfigHead{}))
 		previousHadAttemptIndex = before.Migrator().HasTable(&AttemptRecord{})
 		if previousHadAttemptIndex {
-			// lines.2 already indexes attempts, but has no durable attempt phase.
-			require.False(t, before.Migrator().HasColumn(&AttemptRecord{}, "phase"))
+			// Older indexed releases may lack phase; lines.3 already has it.
+			// Preserve both representations instead of assuming the older schema.
 			var priorRows int64
 			require.NoError(t, before.Model(&AttemptRecord{}).Where("trace_id = ?", "prior-extension-upgrade").Count(&priorRows).Error)
 			require.EqualValues(t, 2, priorRows)
@@ -362,6 +362,11 @@ func TestStoreIntegration(t *testing.T) {
 	verifyAnalyticsNativeBillingContract(t, manager)
 	verifyExtendedRetentionContract(t, manager)
 	verifyExportDatabaseContract(t, manager)
+	verifyCapacity(t, manager)
+	verifyProbeCostDatabase(t, manager)
+	verifyClusterNativeDatabase(t, manager)
+	verifyAccessDatabase(t, manager)
+	verifyClusterContracts(t, model.DB)
 	t.Logf("PASS %s/%s: full native migrations + two restarts, native rows/indexes, CAS, atomic rollback, HTTP rollback, trace query, durable health/outbox, >64 KiB payloads (config=%d trace=%d state=%d incident=%d)", engine, scenario, len(head.Payload), len(largeTrace.Payload), len(largeState.Payload), len(largeIncident.Detail))
 }
 

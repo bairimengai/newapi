@@ -102,6 +102,9 @@ func Distribute() func(c *gin.Context) {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectErr *service.ChannelSelectError
 			if !pinned {
+				if shouldSelectChannel && c.GetInt("relay_mode") == relayconstant.RelayModeVideoSubmit && c.GetString("resolved_task_model") != "" {
+					linemanager.MarkTaskProtocol(c)
+				}
 				groups := []string{usingGroup}
 				if usingGroup == "auto" {
 					groups = service.GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))

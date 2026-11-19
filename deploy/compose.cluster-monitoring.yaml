@@ -1,0 +1,21 @@
+# Combine, in order: compose.yaml, compose.cluster.yaml,
+# compose.monitoring.yaml, compose.cluster-monitoring.yaml.
+services:
+  new-api-2:
+    environment: &cluster_monitor_environment
+      LINE_MANAGER_MONITOR_ADDR: ':9100'
+      LINE_MANAGER_MONITOR_TOKEN_FILE: /run/secrets/monitor_token
+      LINE_MANAGER_MONITOR_RECIPIENTS: ${MONITOR_RECIPIENTS:-}
+    secrets: [monitor_token]
+    networks: [default, monitoring]
+  line-control:
+    environment: *cluster_monitor_environment
+    secrets: [monitor_token]
+    networks: [default, monitoring]
+  line-control-2:
+    environment: *cluster_monitor_environment
+    secrets: [monitor_token]
+    networks: [default, monitoring]
+  prometheus:
+    volumes:
+      - ./monitoring/prometheus-cluster.yml:/etc/prometheus/prometheus.yml:ro

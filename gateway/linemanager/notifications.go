@@ -357,6 +357,9 @@ func (m *Manager) restoreIncident(eventID string, incident Incident) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := m.controllerFence(tx); err != nil {
+			return err
+		}
 		receipt := IncidentReceipt{ID: eventID, Fingerprint: fingerprint}
 		claim := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&receipt)
 		if claim.Error != nil {
@@ -534,6 +537,9 @@ func (m *Manager) queueNotificationsContext(ctx context.Context, now time.Time) 
 	for processed := 0; processed < 100; processed++ {
 		empty := false
 		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := m.controllerFence(tx); err != nil {
+				return err
+			}
 			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&NotificationCursor{ID: 1}).Error; err != nil {
 				return err
 			}
@@ -733,6 +739,9 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 		return nil
 	}
 	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := m.controllerFence(tx); err != nil {
+			return err
+		}
 		var expired []Notification
 		if err := tx.Where("status = ? AND due_at <= ?", "sending", now.Unix()).Limit(100).Find(&expired).Error; err != nil {
 			return err
@@ -791,6 +800,9 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 	}
 	delivery := NotificationDelivery{NotificationID: item.ID, TryNumber: item.Tries + 1, StartedAt: now.Unix(), Status: "sending", Recipients: LargeText(encoded)}
 	err = db.Transaction(func(tx *gorm.DB) error {
+		if err := m.controllerFence(tx); err != nil {
+			return err
+		}
 		claimed := tx.Model(&Notification{}).Where("id = ? AND status = ? AND tries = ?", item.ID, "pending", item.Tries).Updates(map[string]any{"status": "sending", "due_at": now.Add(5 * time.Minute).Unix(), "tries": item.Tries + 1})
 		if claimed.Error != nil {
 			return claimed.Error
@@ -820,6 +832,9 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 	completionCtx, completionCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer completionCancel()
 	return m.db.WithContext(completionCtx).Transaction(func(tx *gorm.DB) error {
+		if err := m.controllerFence(tx); err != nil {
+			return err
+		}
 		if err := tx.Model(&NotificationDelivery{}).Where("id = ? AND status = ?", delivery.ID, "sending").Updates(map[string]any{"status": deliveryStatus, "finished_at": time.Now().Unix(), "error": lastError}).Error; err != nil {
 			return err
 		}
@@ -839,6 +854,9 @@ func (m *Manager) ResendNotification(id uint64, actorID int, requestID, note str
 	}
 	idempotency := notificationHash(fmt.Sprintf("%d:%s", actorID, requestID))
 	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := m.controllerFence(tx); err != nil {
+			return err
+		}
 		var existing NotificationResend
 		err := tx.First(&existing, "id = ?", idempotency).Error
 		if err == nil {
@@ -896,6 +914,10 @@ type NotificationStatus struct {
 	FailedLastHour       int64  `json:"failed_last_hour"`
 	UnknownLastHour      int64  `json:"unknown_last_hour"`
 	WorkerRunning        bool   `json:"worker_running"`
+	WorkerScope          string `json:"worker_scope"`
+	WorkerState          string `json:"worker_state"`
+	WorkerLeaseExpiresAt int64  `json:"worker_lease_expires_at,omitempty"`
+	CounterScope         string `json:"counter_scope"`
 	SingleInstance       bool   `json:"single_instance"`
 	DeliverySemantics    string `json:"delivery_semantics"`
 }
@@ -905,8 +927,29 @@ func (m *Manager) NotificationStatus(now time.Time) (NotificationStatus, error) 
 	defer cancel()
 	db := m.db.WithContext(ctx)
 	m.mu.RLock()
-	status := NotificationStatus{Enabled: m.snapshot.Config.Notifications.Enabled, WorkerRunning: m.workerRunning, SingleInstance: true, DeliverySemantics: "at_least_once_smtp_accepted"}
+	status := NotificationStatus{Enabled: m.snapshot.Config.Notifications.Enabled, WorkerRunning: m.workerRunning, SingleInstance: !m.clustered(), WorkerScope: "process", CounterScope: "database", DeliverySemantics: "at_least_once_smtp_accepted"}
 	m.mu.RUnlock()
+	status.WorkerState = "stopped"
+	if status.WorkerRunning {
+		status.WorkerState = "running"
+	}
+	if m.clustered() {
+		status.WorkerRunning = false
+		status.WorkerState, status.WorkerScope, status.CounterScope = "unavailable", "cluster_controller_lease", "cluster_database"
+		databaseNow, err := databaseMillis(db)
+		if err != nil {
+			return status, err
+		}
+		var lease ClusterLease
+		err = db.Where("id = ? AND expires_at > ? AND owner <> ?", clusterKey(m.cluster.namespace, "controller"), databaseNow, "").First(&lease).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return status, err
+		}
+		status.WorkerState = "stopped"
+		if err == nil {
+			status.WorkerRunning, status.WorkerState, status.WorkerLeaseExpiresAt = true, "running", lease.ExpiresAt
+		}
+	}
 	for _, item := range []struct {
 		value string
 		count *int64

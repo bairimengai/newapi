@@ -41,6 +41,7 @@ import { diagnosticSummary, hasKnownUsage } from '../trace-diagnostics'
 import type { Page, Trace } from '../types'
 import { AnalyticsPanel } from './analytics-panel'
 import { ExportJobsPanel } from './export-jobs-panel'
+import { NativeTaskResults } from './native-task-results'
 
 const extraFilters = [
   ['line_id', 'Line ID'],
@@ -55,11 +56,27 @@ const extraFilters = [
 ] as const
 const statuses: Record<string, string> = {
   running: 'Running',
-  success: 'Success',
-  failed: 'Failure',
+  success: 'Request succeeded',
+  failed: 'Request failed',
   interrupted: 'Interrupted',
   cancelled: 'Cancelled',
   unknown: 'Unknown',
+}
+const resultStates: Record<string, string> = {
+  accepted: 'Task accepted; generation is not complete.',
+  accepted_unpersisted: 'Task accepted; local task record is unavailable.',
+  completed: 'Response completed',
+  session_closed: 'Session closed',
+  unknown: 'Unknown',
+  execution_unknown: 'Upstream execution is uncertain',
+  rejected: 'Request rejected',
+}
+const protocolLabels: Record<string, string> = {
+  text: 'Text',
+  image: 'Image',
+  audio: 'Audio',
+  task: 'Asynchronous task',
+  realtime: 'Realtime session',
 }
 type Filters = Partial<
   Record<(typeof extraFilters)[number][0] | 'status', string>
@@ -437,7 +454,7 @@ export function TracePanel() {
                   <Badge variant={row.success ? 'outline' : 'destructive'}>
                     {t(
                       statuses[row.status ?? ''] ||
-                        (row.success ? 'Success' : 'Failure')
+                        (row.success ? 'Request succeeded' : 'Request failed')
                     )}
                   </Badge>
                 ),
@@ -616,6 +633,9 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
             </p>
           </div>
           <NativeBilling id={trace.id} />
+          {trace.attempts?.some((attempt) => attempt.protocol === 'task') && (
+            <NativeTaskResults key={trace.id} id={trace.id} />
+          )}
           {trace.details_expired && (
             <p role='status'>
               {t(
@@ -645,8 +665,16 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
                   <span className='font-medium'>
                     {t('Channel')} #{attempt.channel_id} → {attempt.model}
                   </span>
-                  <Badge variant={attempt.success ? 'outline' : 'destructive'}>
-                    {attempt.success ? t('Success') : t('Failure')}
+                  <Badge
+                    variant={attempt.success ? 'outline' : 'destructive'}
+                    className='h-auto max-w-full text-left whitespace-normal'
+                  >
+                    {t(
+                      resultStates[attempt.result_state ?? ''] ||
+                        (attempt.success
+                          ? 'Request succeeded'
+                          : 'Request failed')
+                    )}
                   </Badge>
                   <span className='text-muted-foreground text-xs'>
                     HTTP {attempt.status} · {attempt.line_id}
@@ -666,6 +694,14 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
                       ['Upstream request ID', attempt.upstream_request_id],
                       ['Upstream status', attempt.upstream_status || undefined],
                       ['Selection reason', attempt.selection_reason],
+                      [
+                        'Protocol',
+                        protocolLabels[attempt.protocol ?? '']
+                          ? t(protocolLabels[attempt.protocol ?? ''])
+                          : undefined,
+                      ],
+                      ['Native task ID', attempt.task_id],
+                      ['Upstream task ID', attempt.upstream_task_id],
                     ] as const
                   ).map(([label, value]) => (
                     <div key={label}>
@@ -675,6 +711,16 @@ function TraceDetail(props: { id: string | null; onClose: () => void }) {
                       </dd>
                     </div>
                   ))}
+                  {attempt.protocol === 'realtime' && (
+                    <div>
+                      <dt className='text-muted-foreground'>
+                        {t('Upstream session established')}
+                      </dt>
+                      <dd>
+                        {attempt.session_established ? t('Yes') : t('No')}
+                      </dd>
+                    </div>
+                  )}
                   <div>
                     <dt className='text-muted-foreground'>
                       {t('First packet')}

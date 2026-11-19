@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"local/newapi/routekit"
@@ -84,6 +86,14 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 			firstHeldBalance.Store(int64(held.Quota))
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if badMode.Load() == 8 {
+			assert.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).Update("status", common.TokenStatusDisabled).Error)
+		}
+		if badMode.Load() == 7 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"generation not accepted","type":"rate_limit_error"}}`)
+			return
+		}
 		if badMode.Load() == 3 {
 			select {
 			case <-r.Context().Done():
@@ -128,6 +138,28 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 	defer bad.Close()
 	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		goodCalls.Add(1)
+		if goodMode.Load() == 3 || goodMode.Load() == 4 || goodMode.Load() == 5 {
+			assert.Equal(t, "lm-real", r.URL.Query().Get("model"))
+			upgrader := websocket.Upgrader{}
+			conn, upgradeErr := upgrader.Upgrade(w, r, nil)
+			if !assert.NoError(t, upgradeErr) {
+				return
+			}
+			defer conn.Close()
+			if goodMode.Load() == 4 {
+				assert.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.done"}`)))
+				_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+				_, _, _ = conn.ReadMessage()
+				return
+			}
+			if goodMode.Load() == 5 {
+				return // Deliberately omit the websocket close handshake.
+			}
+			assert.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.done","response":{"usage":{"total_tokens":5,"input_tokens":3,"output_tokens":2,"input_token_details":{"text_tokens":3},"output_token_details":{"text_tokens":2}}}}`)))
+			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			_, _, _ = conn.ReadMessage()
+			return
+		}
 		var held model.User
 		if assert.NoError(t, db.First(&held, user.Id).Error) {
 			secondHeldBalance.Store(int64(held.Quota))
@@ -137,6 +169,10 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 			assert.Contains(t, string(body), `"model":"lm-real"`)
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if goodMode.Load() == 2 {
+			_, _ = io.WriteString(w, `{"created":1,"data":[{"url":"https://example.invalid/generated.png"}]}`)
+			return
+		}
 		if goodMode.Load() == 1 {
 			w.WriteHeader(503)
 			_, _ = io.WriteString(w, `{"error":{"message":"second unavailable"}}`)
@@ -206,6 +242,128 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 	engine.ServeHTTP(blocked, denied)
 	assert.Equal(t, http.StatusForbidden, blocked.Code)
 	assert.Equal(t, int32(1), goodCalls.Load())
+
+	t.Run("image-alias-retries-rejection-and-keeps-one-native-bill", func(t *testing.T) {
+		prices := ratio_setting.ModelPrice2JSONString()
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"lm-alias":0.001}`))
+		t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices)) })
+		engine.POST("/v1/images/generations", middleware.TokenAuth(), middleware.Distribute(), func(c *gin.Context) { Relay(c, types.RelayFormatOpenAIImage) })
+		badMode.Store(7)
+		goodMode.Store(2)
+		beforeGood, beforeBad := goodCalls.Load(), badCalls.Load()
+		request := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"lm-alias","prompt":"a blue square","n":1,"size":"1024x1024"}`))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer sk-"+token.Key)
+		request.Header.Set("X-Test-Request-Id", "line-image-retry")
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		assert.Contains(t, response.Body.String(), "generated.png")
+		assert.Equal(t, beforeBad+1, badCalls.Load())
+		assert.Equal(t, beforeGood+1, goodCalls.Load())
+		var imageTrace linemanager.Trace
+		require.NoError(t, db.First(&imageTrace, "id = ?", "line-image-retry").Error)
+		assert.True(t, imageTrace.Success)
+		assert.Equal(t, 2, imageTrace.AttemptsCount)
+		assert.Nil(t, imageTrace.FirstTextMS)
+		assert.Equal(t, "unknown", imageTrace.UsageSource, "native per-image billing placeholders must not become observed tokens")
+		var imageLogs []model.Log
+		require.Eventually(t, func() bool {
+			_ = db.Where("request_id = ? AND type = ?", "line-image-retry", model.LogTypeConsume).Find(&imageLogs).Error
+			return len(imageLogs) == 1
+		}, 3*time.Second, 10*time.Millisecond)
+		assert.Equal(t, "lm-alias", imageLogs[0].ModelName)
+		assert.Equal(t, channels[1].Id, imageLogs[0].ChannelId)
+
+		// A generic 502 may follow accepted generation. It must not spend on
+		// another channel merely because no downstream bytes were written.
+		badMode.Store(0)
+		beforeGood = goodCalls.Load()
+		request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"lm-alias","prompt":"a blue square","n":1}`))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer sk-"+token.Key)
+		request.Header.Set("X-Test-Request-Id", "line-image-uncertain")
+		response = httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		assert.GreaterOrEqual(t, response.Code, 400)
+		assert.Equal(t, beforeGood, goodCalls.Load())
+		var uncertain linemanager.Trace
+		require.NoError(t, db.First(&uncertain, "id = ?", "line-image-uncertain").Error)
+		assert.Equal(t, 1, uncertain.AttemptsCount)
+		badMode.Store(0)
+		goodMode.Store(0)
+	})
+
+	t.Run("realtime-rejected-handshake-switches-once-and-keeps-alias-price", func(t *testing.T) {
+		ratios := ratio_setting.CompletionRatio2JSONString()
+		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"lm-alias":1,"lm-real":100}`))
+		t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(ratios)) })
+		engine.GET("/v1/realtime", middleware.TokenAuth(), middleware.Distribute(), func(c *gin.Context) { Relay(c, types.RelayFormatOpenAIRealtime) })
+		server := httptest.NewServer(engine)
+		defer server.Close()
+		badMode.Store(7)
+		goodMode.Store(3)
+		beforeBad, beforeGood := badCalls.Load(), goodCalls.Load()
+		header := http.Header{"Authorization": []string{"Bearer sk-" + token.Key}, "X-Test-Request-Id": []string{"line-realtime"}}
+		conn, _, dialErr := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/realtime?model=lm-alias", header)
+		require.NoError(t, dialErr)
+		defer conn.Close()
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+		_, response, readErr := conn.ReadMessage()
+		require.NoError(t, readErr)
+		assert.Contains(t, string(response), `"type":"response.done"`)
+		require.NoError(t, conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "finished"), time.Now().Add(time.Second)))
+		_ = conn.Close()
+		var realtimeTrace linemanager.Trace
+		require.Eventually(t, func() bool {
+			return db.First(&realtimeTrace, "id = ?", "line-realtime").Error == nil && realtimeTrace.Status != "running"
+		}, 5*time.Second, 10*time.Millisecond)
+		assert.True(t, realtimeTrace.Success, realtimeTrace.Error)
+		assert.Equal(t, 2, realtimeTrace.AttemptsCount)
+		assert.Equal(t, int64(2), realtimeTrace.OutputTokens)
+		assert.Equal(t, "estimated", realtimeTrace.UsageSource)
+		assert.Nil(t, realtimeTrace.FirstTextMS)
+		assert.Equal(t, beforeBad+1, badCalls.Load())
+		assert.Equal(t, beforeGood+1, goodCalls.Load())
+		var realtimeLogs []model.Log
+		require.Eventually(t, func() bool {
+			_ = db.Where("request_id = ? AND type = ?", "line-realtime", model.LogTypeConsume).Find(&realtimeLogs).Error
+			return len(realtimeLogs) == 1
+		}, 3*time.Second, 10*time.Millisecond)
+		assert.Equal(t, "lm-alias", realtimeLogs[0].ModelName)
+		assert.Equal(t, 5, realtimeLogs[0].Quota, "actual model's 100x completion price must not replace alias pricing")
+		badMode.Store(0)
+		goodMode.Store(0)
+	})
+
+	for _, mode := range []int32{4, 5} {
+		t.Run(fmt.Sprintf("realtime-upstream-failure-%d-is-not-success", mode), func(t *testing.T) {
+			badMode.Store(7)
+			goodMode.Store(mode)
+			id := fmt.Sprintf("line-realtime-broken-%d", mode)
+			server := httptest.NewServer(engine)
+			defer server.Close()
+			header := http.Header{"Authorization": []string{"Bearer sk-" + token.Key}, "X-Test-Request-Id": []string{id}}
+			beforeGood := goodCalls.Load()
+			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/realtime?model=lm-alias", header)
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+			_, _, err = conn.ReadMessage()
+			require.Error(t, err)
+			var trace linemanager.Trace
+			require.Eventually(t, func() bool {
+				return db.First(&trace, "id = ?", id).Error == nil && trace.Status != "running"
+			}, 5*time.Second, 10*time.Millisecond)
+			assert.False(t, trace.Success)
+			assert.Equal(t, "failure", trace.Quality)
+			assert.Equal(t, "interrupted", trace.Status)
+			assert.Equal(t, beforeGood+1, goodCalls.Load(), "an established session must not reconnect")
+			assert.Equal(t, "unknown", trace.UsageSource)
+			badMode.Store(0)
+			goodMode.Store(0)
+		})
+	}
 
 	for _, scenario := range []struct {
 		name            string
@@ -359,6 +517,42 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		}, 3*time.Second, 10*time.Millisecond)
 		var consumed int64
 		require.NoError(t, db.Model(&model.Log{}).Where("request_id = ? AND type = ?", "retry-after-cancel", model.LogTypeConsume).Count(&consumed).Error)
+		assert.Zero(t, consumed)
+	})
+	t.Run("token-revoked-during-first-attempt-stops-retry-with-403", func(t *testing.T) {
+		cfg.Execution = linemanager.ExecutionConfig{DisableBackoff: true}
+		_, err := manager.Publish(manager.Snapshot().Revision, cfg, user.Id, "token revocation fixture")
+		require.NoError(t, err)
+		badMode.Store(8)
+		goodMode.Store(0)
+		t.Cleanup(func() {
+			require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).Update("status", common.TokenStatusEnabled).Error)
+		})
+		var before model.User
+		var beforeToken model.Token
+		require.NoError(t, db.First(&before, user.Id).Error)
+		require.NoError(t, db.First(&beforeToken, token.Id).Error)
+		badBefore, goodBefore := badCalls.Load(), goodCalls.Load()
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"lm-alias","messages":[{"role":"user","content":"hello"}],"max_tokens":8}`))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer sk-"+token.Key)
+		request.Header.Set("X-Test-Request-Id", "line-token-revoked")
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		assert.Equal(t, http.StatusForbidden, response.Code, response.Body.String())
+		assert.Contains(t, response.Body.String(), `"code":"access_denied"`)
+		assert.NotContains(t, response.Body.String(), token.Key)
+		assert.Equal(t, badBefore+1, badCalls.Load())
+		assert.Equal(t, goodBefore, goodCalls.Load(), "a revoked key must not reach the backup channel")
+		require.Eventually(t, func() bool {
+			var after model.User
+			var afterToken model.Token
+			_ = db.First(&after, user.Id).Error
+			_ = db.First(&afterToken, token.Id).Error
+			return after.Quota == before.Quota && afterToken.RemainQuota == beforeToken.RemainQuota
+		}, 3*time.Second, 10*time.Millisecond)
+		var consumed int64
+		require.NoError(t, db.Model(&model.Log{}).Where("request_id = ? AND type = ?", "line-token-revoked", model.LogTypeConsume).Count(&consumed).Error)
 		assert.Zero(t, consumed)
 	})
 	t.Run("channel-admission-rejection-refunds", func(t *testing.T) {

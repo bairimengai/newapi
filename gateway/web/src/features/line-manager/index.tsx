@@ -28,6 +28,7 @@ import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 
 import { getChannels, getConfig, getStatus } from './api'
+import { ClusterProtocolPanel } from './components/cluster-protocol-panel'
 import { ConfigEditor } from './components/config-editor'
 import { HealthPanel } from './components/health-panel'
 import { HistoryPanel } from './components/history-panel'
@@ -58,6 +59,12 @@ export function LineManager() {
     void client.invalidateQueries({ queryKey: ['line-manager', 'status'] })
     void client.invalidateQueries({ queryKey: ['line-manager', 'incidents'] })
   }
+  let workerStatus = t('Recovery worker stopped')
+  if (status.data?.single_instance === false) {
+    workerStatus = t('Background jobs run on control nodes')
+  } else if (status.data?.worker_running) {
+    workerStatus = t('Recovery worker running')
+  }
   return (
     <SectionPageLayout stackActionsOnMobile>
       <SectionPageLayout.Title>{t('Line Manager')}</SectionPageLayout.Title>
@@ -77,9 +84,13 @@ export function LineManager() {
       <SectionPageLayout.Content>
         <div className='space-y-4 pb-6'>
           <div className='flex flex-wrap items-center gap-2 rounded-lg border p-3 text-sm'>
-            <Badge variant='outline'>{t('Single-instance deployment')}</Badge>
             {status.data && (
               <>
+                <Badge variant='outline'>
+                  {status.data.single_instance
+                    ? t('Single-instance deployment')
+                    : t('Cluster deployment')}
+                </Badge>
                 <Badge
                   variant={status.data.ready ? 'secondary' : 'destructive'}
                 >
@@ -87,11 +98,7 @@ export function LineManager() {
                     ? t('Routing ready')
                     : t('Routing unavailable')}
                 </Badge>
-                <span className='text-muted-foreground'>
-                  {status.data.worker_running
-                    ? t('Recovery worker running')
-                    : t('Recovery worker stopped')}
-                </span>
+                <span className='text-muted-foreground'>{workerStatus}</span>
               </>
             )}
             {status.isError && (
@@ -129,7 +136,14 @@ export function LineManager() {
                   {t('Version history')}
                 </TabsTrigger>
               </TabsList>
-              <TabsContent value='config' className='pt-3' keepMounted>
+              <TabsContent
+                value='config'
+                className='space-y-4 pt-3'
+                keepMounted
+              >
+                {status.data?.single_instance === false && (
+                  <ClusterProtocolPanel showProtocols={false} />
+                )}
                 <ConfigEditor
                   key={config.data.revision}
                   snapshot={config.data}

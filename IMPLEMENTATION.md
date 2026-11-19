@@ -1,6 +1,6 @@
 # 实现与验证记录
 
-当前源码版本：`v1.0.0-rc.51-lines.3`，最新实现和验收见 [v1.5 构筑记录](docs/build-v1.5.md)。本文件保留 lines.1 的基础设计和历史验证。基线是官方 New API `v1.0.0-rc.51`（候选发布版本），不是自行命名的官方稳定版。源码来源、固定提交及下载校验见 `gateway/UPSTREAM-PROVENANCE.json`。保留上游许可证、NOTICE 和品牌。
+当前源码版本：`v1.0.0-rc.51-lines.4`，最新实现和验收见 [v1.5 构筑记录](docs/build-v1.5.md)。本文件保留 lines.1 的基础设计和历史验证。基线是官方 New API `v1.0.0-rc.51`（候选发布版本），不是自行命名的官方稳定版。源码来源、固定提交及下载校验见 `gateway/UPSTREAM-PROVENANCE.json`。保留上游许可证、NOTICE 和品牌。
 
 ## 工程结构
 

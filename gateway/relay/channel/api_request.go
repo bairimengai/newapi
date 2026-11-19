@@ -501,6 +501,11 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		dialer.TLSClientConfig = common2.InsecureTLSConfig
 	}
 	targetConn, resp, err := dialer.DialContext(c.Request.Context(), fullRequestURL, targetHeader)
+	if resp != nil {
+		linemanager.ObserveProtocolHandshake(c, resp.StatusCode, err == nil && targetConn != nil)
+	} else if err == nil && targetConn != nil {
+		linemanager.ObserveProtocolHandshake(c, http.StatusSwitchingProtocols, true)
+	}
 	if err != nil {
 		statusCode := http.StatusInternalServerError
 		if resp != nil {

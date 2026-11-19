@@ -179,6 +179,22 @@ export const configSchema = z
       .optional(),
     probes: z
       .object({
+        cost_currency: z
+          .union([z.literal(''), z.string().regex(/^[A-Z]{3}$/)])
+          .optional(),
+        cost_contracts: z
+          .array(
+            z.object({
+              channel_id: positive,
+              model: z.string().min(1).max(200),
+              channel_fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+              max_cost_micros: z.number().int().min(1).max(1e12),
+              reference: z.string().trim().min(1).max(1000),
+              valid_until: z.number().int().positive(),
+            })
+          )
+          .max(1000)
+          .nullish(),
         timezone: z.string(),
         daily_calls: z.number().int().min(0).max(1e12),
         daily_tokens: z.number().int().min(0).max(1e12),
@@ -373,6 +389,11 @@ export type Status = {
 }
 export type Page<T> = { items: T[]; total: number }
 export type Attempt = {
+  protocol?: string
+  result_state?: string
+  task_id?: string
+  upstream_task_id?: string
+  session_established?: boolean
   phase?: string
   channel_name?: string
   returned_model?: string

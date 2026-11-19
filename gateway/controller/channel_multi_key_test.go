@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +15,64 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func TestManualChannelStatusEndpointsVerifyPersistence(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}))
+	common.MemoryCacheEnabled = true
+	for _, batch := range []bool{false, true} {
+		for _, scenario := range []string{"cache-missing", "already-persisted", "write-failed"} {
+			t.Run(fmt.Sprintf("batch=%t/%s", batch, scenario), func(t *testing.T) {
+				model.InitChannelCache()
+				status := common.ChannelStatusEnabled
+				if scenario == "already-persisted" {
+					status = common.ChannelStatusManuallyDisabled
+				}
+				channel := model.Channel{Name: t.Name(), Key: "fixture-status-key", Status: status, Models: "test-model", Group: "default"}
+				require.NoError(t, channel.Insert())
+				t.Cleanup(func() { require.NoError(t, channel.Delete()) })
+				if scenario == "write-failed" {
+					model.InitChannelCache()
+					const callback = "test:manual-channel-status-write-failed"
+					require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+						if tx.Statement.Table == "channels" {
+							tx.AddError(errors.New("injected status write failure"))
+						}
+					}))
+					t.Cleanup(func() { require.NoError(t, model.DB.Callback().Update().Remove(callback)) })
+				}
+				body, err := common.Marshal(map[string]any{"status": common.ChannelStatusManuallyDisabled, "ids": []int{channel.Id}})
+				require.NoError(t, err)
+				response := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(response)
+				c.Set("id", rootID)
+				c.Set("role", common.RoleRootUser)
+				c.Params = gin.Params{{Key: "id", Value: fmt.Sprint(channel.Id)}}
+				c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/status", bytes.NewReader(body))
+				c.Request.Header.Set("Content-Type", "application/json")
+				if batch {
+					BatchUpdateChannelStatus(c)
+				} else {
+					UpdateChannelStatus(c)
+				}
+				var result struct {
+					Success bool `json:"success"`
+				}
+				require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+				assert.Equal(t, scenario != "write-failed", result.Success)
+				stored, err := model.GetChannelById(channel.Id, false)
+				require.NoError(t, err)
+				wanted := common.ChannelStatusManuallyDisabled
+				if scenario == "write-failed" {
+					wanted = common.ChannelStatusEnabled
+				}
+				assert.Equal(t, wanted, stored.Status)
+			})
+		}
+	}
+}
 
 func TestMultiKeyEnableRestoresOnlyExhaustedChannels(t *testing.T) {
 	previousDB, previousLogDB := model.DB, model.LOG_DB

@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/linemanager"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -43,12 +44,24 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	writeClient := func(message []byte) error {
 		clientWriteMu.Lock()
 		defer clientWriteMu.Unlock()
-		return helper.WssString(c, clientConn, string(message))
+		err := helper.WssString(c, clientConn, string(message))
+		if err != nil {
+			linemanager.ObserveRealtimeFailure(c, "caller")
+		}
+		return err
 	}
 	writeTarget := func(message []byte) error {
 		targetWriteMu.Lock()
 		defer targetWriteMu.Unlock()
-		return helper.WssString(c, targetConn, string(message))
+		err := helper.WssString(c, targetConn, string(message))
+		if err != nil {
+			if c.Request.Context().Err() != nil {
+				linemanager.ObserveRealtimeFailure(c, "caller")
+			} else {
+				linemanager.ObserveRealtimeFailure(c, "upstream")
+			}
+		}
+		return err
 	}
 	plugins := requestplugin.NewRealtime(c, info, func(message []byte) {
 		if err := writeClient(message); err != nil {
@@ -84,6 +97,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 				_, message, err := clientConn.ReadMessage()
 				if err != nil {
 					if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+						linemanager.ObserveRealtimeFailure(c, "caller")
 						errChan <- fmt.Errorf("error reading from client: %v", err)
 					}
 					close(clientClosed)
@@ -93,6 +107,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 				realtimeEvent := &dto.RealtimeEvent{}
 				err = common.Unmarshal(message, realtimeEvent)
 				if err != nil {
+					linemanager.ObserveRealtimeFailure(c, "caller")
 					errChan <- fmt.Errorf("error unmarshalling message: %v", err)
 					return
 				}
@@ -157,6 +172,11 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 				_, message, err := targetConn.ReadMessage()
 				if err != nil {
 					if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+						if c.Request.Context().Err() != nil {
+							linemanager.ObserveRealtimeFailure(c, "caller")
+						} else {
+							linemanager.ObserveRealtimeFailure(c, "upstream")
+						}
 						errChan <- fmt.Errorf("error reading from target: %v", err)
 					}
 					close(targetClosed)
@@ -166,13 +186,31 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 				realtimeEvent := &dto.RealtimeEvent{}
 				err = common.Unmarshal(message, realtimeEvent)
 				if err != nil {
+					linemanager.ObserveRealtimeFailure(c, "upstream")
 					errChan <- fmt.Errorf("error unmarshalling message: %v", err)
 					return
 				}
 
+				if realtimeEvent.Type == dto.RealtimeEventTypeError {
+					source := "unknown"
+					if realtimeEvent.Error != nil {
+						switch realtimeEvent.Error.Type {
+						case "invalid_request_error":
+							source = "caller"
+						case "server_error":
+							source = "upstream"
+						}
+					}
+					linemanager.ObserveRealtimeFailure(c, source)
+				}
 				// quota is what a response.done was charged.
 				quota := 0
 				if realtimeEvent.Type == dto.RealtimeEventTypeResponseDone {
+					if realtimeEvent.Response == nil {
+						linemanager.ObserveRealtimeFailure(c, "upstream")
+						errChan <- fmt.Errorf("response.done is missing its response object")
+						return
+					}
 					realtimeUsage := realtimeEvent.Response.Usage
 					if realtimeUsage != nil {
 						usage.TotalTokens += realtimeUsage.TotalTokens
@@ -260,10 +298,13 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	case <-clientClosed:
 	case <-targetClosed:
 	case err := <-errChan:
+		linemanager.ObserveRealtimeFailure(c, "unknown")
 		//return service.OpenAIErrorWrapper(err, "realtime_error", http.StatusInternalServerError), nil
 		logger.LogError(c, common.LogText("realtime error: %s", err.Error()))
 	case <-c.Done():
+		linemanager.ObserveRealtimeFailure(c, "caller")
 	}
+	linemanager.EndRealtimeObservation(c)
 
 	if usage.TotalTokens != 0 {
 		_, _ = preConsumeUsage(c, info, usage, sumUsage)

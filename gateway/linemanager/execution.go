@@ -3,7 +3,6 @@ package linemanager
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"runtime"
@@ -17,7 +16,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Limits apply to this gateway process. Zero preserves native transport limits.
+// Admission is per process in standalone mode and shared in cluster mode.
+// Zero preserves native transport limits; attempt deadlines are request-local.
 type ExecutionConfig struct {
 	RetryBaseMS            int  `json:"retry_base_ms"`
 	RetryMaxMS             int  `json:"retry_max_ms"`
@@ -257,8 +257,12 @@ func (a *attemptExecution) close() {
 }
 
 func (r *Request) beginExecution(c *gin.Context) error {
-	release, err := r.Manager.execution.acquire(r.context, r.Target.ChannelID, r.Config.Execution)
+	release, err := r.Manager.acquireSharedAdmission(r.context, r.Target.ChannelID, r.Config.Execution)
 	if err != nil {
+		return err
+	}
+	if err := r.RevalidateAccess(c); err != nil {
+		release()
 		return err
 	}
 	// Queuing may outlive a native manual disable, key rotation or health
@@ -334,39 +338,65 @@ func (m *Manager) recordSelection(start time.Time) {
 func (m *Manager) ExecutionStatus() gin.H {
 	x := &m.execution
 	x.mu.Lock()
-	defer x.mu.Unlock()
 	active, queued := 0, 0
 	for _, s := range x.channels {
 		active += s.active
 		queued += s.queued
 	}
+	rejected, selections, selectionNS := x.rejected, x.selections, x.selectionNS
+	x.mu.Unlock()
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
-	status := gin.H{"single_instance": true, "counter_scope": "since_process_start", "limited_channel_inflight": active, "channel_queued": queued, "admission_rejections": x.rejected, "selections": x.selections, "selection_total_ms": float64(x.selectionNS) / 1e6, "process_heap_bytes": mem.HeapAlloc, "goroutines": runtime.NumGoroutine(), "system": common.GetSystemStatus()}
+	status := gin.H{"single_instance": !m.clustered(), "counter_scope": "node_since_process_start", "admission_scope": "node", "admission_available": true, "limited_channel_inflight": active, "channel_queued": queued, "admission_rejections": rejected, "selections": selections, "selection_total_ms": float64(selectionNS) / 1e6, "process_heap_bytes": mem.HeapAlloc, "goroutines": runtime.NumGoroutine(), "system": common.GetSystemStatus()}
+	if m.clustered() {
+		status["node"], status["admission_scope"] = m.cluster.node, "cluster"
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		sharedActive, sharedQueued, err := m.SharedAdmissionCounts(ctx)
+		cancel()
+		if err != nil {
+			status["admission_available"] = false
+			status["limited_channel_inflight"], status["channel_queued"] = nil, nil
+			status["admission_error"] = "shared admission counts unavailable"
+		} else {
+			status["limited_channel_inflight"], status["channel_queued"] = sharedActive, sharedQueued
+		}
+	}
 	if db, err := m.db.DB(); err == nil {
 		status["database_pool"] = db.Stats()
 	}
 	return status
 }
+
+// SharedAdmissionCounts reads one database snapshot of currently valid leases.
+// An error means unknown, never zero. Local process counters remain separate.
+func (m *Manager) SharedAdmissionCounts(ctx context.Context) (active, queued int64, err error) {
+	if !m.clustered() {
+		return 0, 0, errors.New("shared admission requires cluster mode")
+	}
+	db := m.db.WithContext(ctx)
+	now, err := databaseMillis(db)
+	if err != nil {
+		return 0, 0, err
+	}
+	var counts []struct {
+		State string
+		Count int64
+	}
+	err = db.Model(&ClusterAdmission{}).Select("state, COUNT(*) AS count").Where("cluster = ? AND expires_at > ? AND state IN ?", m.cluster.namespace, now, []string{"active", "queued"}).Group("state").Find(&counts).Error
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, item := range counts {
+		if item.State == "active" {
+			active = item.Count
+		} else if item.State == "queued" {
+			queued = item.Count
+		}
+	}
+	return active, queued, nil
+}
 func RegisterExecutionMetrics(group *gin.RouterGroup) {
 	group.GET("/metrics", func(c *gin.Context) {
-		m := Default
-		x := &m.execution
-		x.mu.Lock()
-		active, queued := 0, 0
-		for _, s := range x.channels {
-			active += s.active
-			queued += s.queued
-		}
-		var out strings.Builder
-		fmt.Fprintf(&out, "# TYPE newapi_line_selection_seconds histogram\nnewapi_line_selection_seconds_count %d\nnewapi_line_selection_seconds_sum %g\n", x.selections, float64(x.selectionNS)/1e9)
-		for i, limit := range []string{"0.001", "0.005", "0.01", "0.02", "0.05", "0.1", "1"} {
-			fmt.Fprintf(&out, "newapi_line_selection_seconds_bucket{le=%q} %d\n", limit, x.selectionBuckets[i])
-		}
-		fmt.Fprintf(&out, "newapi_line_selection_seconds_bucket{le=\"+Inf\"} %d\nnewapi_line_channel_inflight %d\nnewapi_line_channel_queued %d\nnewapi_line_admission_rejections_total %d\n", x.selections, active, queued, x.rejected)
-		x.mu.Unlock()
-		spool := m.SpoolStatus()
-		fmt.Fprintf(&out, "newapi_line_spool_pending %d\nnewapi_line_spool_bytes %d\nnewapi_line_spool_oldest_seconds %d\nnewapi_line_spool_lost_total %d\n", spool.Pending, spool.Bytes, spool.OldestSeconds, spool.Lost)
-		c.Data(http.StatusOK, "text/plain; version=0.0.4; charset=utf-8", []byte(out.String()))
+		c.Data(http.StatusOK, "text/plain; version=0.0.4; charset=utf-8", []byte(Default.MonitorMetrics(c.Request.Context())))
 	})
 }

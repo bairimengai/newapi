@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -14,6 +15,73 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestManualChannelStatusUsesAuthoritativeDatabase(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	for _, cacheState := range []string{"missing", "already-target"} {
+		for _, multi := range []bool{false, true} {
+			for _, target := range []int{common.ChannelStatusEnabled, common.ChannelStatusManuallyDisabled} {
+				t.Run(fmt.Sprintf("%s/multi=%t/target=%d", cacheState, multi, target), func(t *testing.T) {
+					initial := common.ChannelStatusEnabled
+					if target == initial {
+						initial = common.ChannelStatusManuallyDisabled
+					}
+					channel := Channel{Name: t.Name(), Key: "key-a", Status: initial, Models: "test-model", Group: "default"}
+					if multi {
+						channel.Key = "key-a\nkey-b"
+						channel.ChannelInfo = ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyStatusList: map[int]int{1: common.ChannelStatusAutoDisabled}}
+					}
+					require.NoError(t, channel.Insert())
+					InitChannelCache()
+					if cacheState == "missing" {
+						channelSyncLock.Lock()
+						delete(channelsIDM, channel.Id)
+						channelSyncLock.Unlock()
+					} else {
+						CacheUpdateChannelStatus(channel.Id, target)
+					}
+					before := channelsRevision(t)
+					require.True(t, UpdateChannelStatus(channel.Id, "", target, "manual operation"))
+					stored, err := GetChannelById(channel.Id, true)
+					require.NoError(t, err)
+					assert.Equal(t, target, stored.Status)
+					assert.Equal(t, "manual operation", stored.GetOtherInfo()["status_reason"])
+					assert.Equal(t, channel.ChannelInfo.MultiKeyStatusList, stored.ChannelInfo.MultiKeyStatusList)
+					cached, err := CacheGetChannel(channel.Id)
+					require.NoError(t, err)
+					assert.Equal(t, target, cached.Status)
+					var ability Ability
+					require.NoError(t, DB.Where("channel_id = ?", channel.Id).First(&ability).Error)
+					assert.Equal(t, target == common.ChannelStatusEnabled, ability.Enabled)
+					assert.Greater(t, channelsRevision(t), before)
+				})
+			}
+		}
+	}
+}
+
+func TestManualChannelStatusPersistenceFailureDoesNotChangeCache(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := Channel{Name: "failed-manual-status", Key: "key-a", Status: common.ChannelStatusEnabled, Models: "test-model", Group: "default"}
+	require.NoError(t, channel.Insert())
+	InitChannelCache()
+	before := channelsRevision(t)
+	const callback = "manual-status-write-failure"
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if strings.HasSuffix(tx.Statement.Table, "channels") {
+			tx.AddError(errors.New("injected channel write failure"))
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, DB.Callback().Update().Remove(callback)) })
+	assert.False(t, UpdateChannelStatus(channel.Id, "", common.ChannelStatusManuallyDisabled, "manual operation"))
+	stored, err := GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+	cached, err := CacheGetChannel(channel.Id)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusEnabled, cached.Status)
+	assert.Equal(t, before, channelsRevision(t))
+}
 
 // channelsRevision is the id of the newest channels sync task, 0 without one.
 func channelsRevision(t *testing.T) int64 {

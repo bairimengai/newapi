@@ -17,21 +17,26 @@ import (
 )
 
 type ProbeConfig struct {
-	Timezone              string `json:"timezone"`
-	DailyCalls            int64  `json:"daily_calls"`
-	DailyTokens           int64  `json:"daily_tokens"`
-	DailyCostMicros       int64  `json:"daily_cost_micros"`
-	TargetDailyCalls      int64  `json:"target_daily_calls"`
-	TargetDailyTokens     int64  `json:"target_daily_tokens"`
-	TargetDailyCostMicros int64  `json:"target_daily_cost_micros"`
-	MaxOutputTokens       int64  `json:"max_output_tokens"`
-	InputTokenReserve     int64  `json:"input_token_reserve"`
+	CostCurrency          string              `json:"cost_currency"`
+	CostContracts         []ProbeCostContract `json:"cost_contracts"`
+	Timezone              string              `json:"timezone"`
+	DailyCalls            int64               `json:"daily_calls"`
+	DailyTokens           int64               `json:"daily_tokens"`
+	DailyCostMicros       int64               `json:"daily_cost_micros"`
+	TargetDailyCalls      int64               `json:"target_daily_calls"`
+	TargetDailyTokens     int64               `json:"target_daily_tokens"`
+	TargetDailyCostMicros int64               `json:"target_daily_cost_micros"`
+	MaxOutputTokens       int64               `json:"max_output_tokens"`
+	InputTokenReserve     int64               `json:"input_token_reserve"`
 }
 
 func DefaultProbeConfig() ProbeConfig {
-	return ProbeConfig{Timezone: "Asia/Shanghai", DailyCalls: 1000, TargetDailyCalls: 100, MaxOutputTokens: 64, InputTokenReserve: 4096}
+	return ProbeConfig{CostCurrency: "USD", Timezone: "Asia/Shanghai", DailyCalls: 1000, TargetDailyCalls: 100, MaxOutputTokens: 64, InputTokenReserve: 4096}
 }
 func (p ProbeConfig) normalized() ProbeConfig {
+	if p.CostCurrency == "" {
+		p.CostCurrency = "USD"
+	}
 	if p.Timezone == "" {
 		p.Timezone = "Asia/Shanghai"
 	}
@@ -45,6 +50,9 @@ func (p ProbeConfig) normalized() ProbeConfig {
 }
 func (p ProbeConfig) Validate() error {
 	p = p.normalized()
+	if err := p.validateCostContracts(); err != nil {
+		return err
+	}
 	if _, err := time.LoadLocation(p.Timezone); err != nil {
 		return errors.New("invalid probe timezone")
 	}
@@ -61,8 +69,9 @@ func (p ProbeConfig) Validate() error {
 
 type probeLimitsKey struct{}
 type ProbeLimits struct {
-	MaxOutputTokens   int64
-	InputTokenReserve int64
+	MaxOutputTokens    int64
+	InputTokenReserve  int64
+	ChannelFingerprint string
 }
 
 func ProbeLimitsFromContext(ctx context.Context) (ProbeLimits, bool) {
@@ -74,24 +83,25 @@ func ContextWithProbeLimits(ctx context.Context, limits ProbeLimits) context.Con
 }
 
 type ProbeTask struct {
-	DetailsExpired bool   `json:"details_expired"`
-	ID             string `gorm:"primaryKey;size:100" json:"id"`
-	BatchID        string `gorm:"size:100;index" json:"batch_id"`
-	Mode           string `gorm:"size:20" json:"mode"`
-	Key            string `gorm:"size:240;index" json:"key"`
-	Epoch          uint64 `json:"epoch"`
-	Revision       int64  `json:"revision"`
-	CreatedAt      int64  `gorm:"index" json:"created_at"`
-	FinishedAt     int64  `json:"finished_at"`
-	NextRunAt      int64  `gorm:"index;default:0" json:"next_run_at"`
-	LastSliceAt    int64  `gorm:"default:0" json:"last_slice_at"`
-	Manual         bool   `json:"manual"`
-	Status         string `gorm:"size:40;index" json:"status"`
-	Planned        int    `json:"planned"`
-	Actual         int    `json:"actual"`
-	Successes      int    `json:"successes"`
-	UnknownUsage   int    `json:"unknown_usage"`
-	Reason         string `gorm:"type:text" json:"reason"`
+	ControllerEpoch int64  `gorm:"default:0" json:"controller_epoch"`
+	DetailsExpired  bool   `json:"details_expired"`
+	ID              string `gorm:"primaryKey;size:100" json:"id"`
+	BatchID         string `gorm:"size:100;index" json:"batch_id"`
+	Mode            string `gorm:"size:20" json:"mode"`
+	Key             string `gorm:"size:240;index" json:"key"`
+	Epoch           uint64 `json:"epoch"`
+	Revision        int64  `json:"revision"`
+	CreatedAt       int64  `gorm:"index" json:"created_at"`
+	FinishedAt      int64  `json:"finished_at"`
+	NextRunAt       int64  `gorm:"index;default:0" json:"next_run_at"`
+	LastSliceAt     int64  `gorm:"default:0" json:"last_slice_at"`
+	Manual          bool   `json:"manual"`
+	Status          string `gorm:"size:40;index" json:"status"`
+	Planned         int    `json:"planned"`
+	Actual          int    `json:"actual"`
+	Successes       int    `json:"successes"`
+	UnknownUsage    int    `json:"unknown_usage"`
+	Reason          string `gorm:"type:text" json:"reason"`
 }
 type ProbeBatch struct {
 	ID          string `gorm:"primaryKey;size:100" json:"id"`
@@ -111,34 +121,44 @@ type ProbeBatch struct {
 func (ProbeBatch) TableName() string { return "line_manager_probe_batches" }
 
 type ProbeAttempt struct {
-	ID              string `gorm:"primaryKey;size:100" json:"id"`
-	TaskID          string `gorm:"index;size:100" json:"task_id"`
-	Key             string `gorm:"size:240;index" json:"key"`
-	ChannelID       int    `json:"channel_id"`
-	Model           string `gorm:"size:200" json:"model"`
-	LineID          string `gorm:"size:120" json:"line_id"`
-	Alias           string `gorm:"size:200" json:"alias"`
-	PolicyVersion   int64  `json:"policy_version"`
-	QualityReason   string `gorm:"size:200" json:"quality_reason"`
-	Day             string `gorm:"size:10;index" json:"day"`
-	CreatedAt       int64  `gorm:"index" json:"created_at"`
-	FinishedAt      int64  `json:"finished_at"`
-	Status          string `gorm:"size:40" json:"status"`
-	Outcome         string `gorm:"size:30" json:"outcome"`
-	UsageSource     string `gorm:"size:30" json:"usage_source"`
-	ReservedTokens  int64  `json:"reserved_tokens"`
-	AccountedTokens int64  `json:"accounted_tokens"`
-	InputTokens     *int64 `json:"input_tokens"`
-	OutputTokens    *int64 `json:"output_tokens"`
-	Reason          string `gorm:"type:text" json:"reason"`
+	ControllerEpoch        int64  `gorm:"default:0" json:"controller_epoch"`
+	CostContractID         string `gorm:"size:64" json:"cost_contract_id"`
+	CostChannelFingerprint string `gorm:"size:64" json:"cost_channel_fingerprint"`
+	CostCurrency           string `gorm:"size:3" json:"cost_currency"`
+	CostStatus             string `gorm:"size:20" json:"cost_status"`
+	ReservedCostMicros     int64  `gorm:"default:0" json:"reserved_cost_micros"`
+	AccountedCostMicros    int64  `gorm:"default:0" json:"accounted_cost_micros"`
+	ID                     string `gorm:"primaryKey;size:100" json:"id"`
+	TaskID                 string `gorm:"index;size:100" json:"task_id"`
+	Key                    string `gorm:"size:240;index" json:"key"`
+	ChannelID              int    `json:"channel_id"`
+	Model                  string `gorm:"size:200" json:"model"`
+	LineID                 string `gorm:"size:120" json:"line_id"`
+	Alias                  string `gorm:"size:200" json:"alias"`
+	PolicyVersion          int64  `json:"policy_version"`
+	QualityReason          string `gorm:"size:200" json:"quality_reason"`
+	Day                    string `gorm:"size:10;index" json:"day"`
+	CreatedAt              int64  `gorm:"index" json:"created_at"`
+	FinishedAt             int64  `json:"finished_at"`
+	Status                 string `gorm:"size:40" json:"status"`
+	Outcome                string `gorm:"size:30" json:"outcome"`
+	UsageSource            string `gorm:"size:30" json:"usage_source"`
+	ReservedTokens         int64  `json:"reserved_tokens"`
+	AccountedTokens        int64  `json:"accounted_tokens"`
+	InputTokens            *int64 `json:"input_tokens"`
+	OutputTokens           *int64 `json:"output_tokens"`
+	Reason                 string `gorm:"type:text" json:"reason"`
 }
 type ProbeBudgetLedger struct {
-	ID      string `gorm:"primaryKey;size:64" json:"id"`
-	Day     string `gorm:"size:10;index" json:"day"`
-	Scope   string `gorm:"size:250" json:"scope"`
-	Calls   int64  `json:"calls"`
-	Tokens  int64  `json:"tokens"`
-	Unknown int64  `json:"unknown"`
+	CostCurrency        string `gorm:"size:3" json:"cost_currency"`
+	CostMicros          int64  `gorm:"default:0" json:"cost_micros"`
+	CostReconciliations int64  `gorm:"default:0" json:"cost_reconciliations"`
+	ID                  string `gorm:"primaryKey;size:64" json:"id"`
+	Day                 string `gorm:"size:10;index" json:"day"`
+	Scope               string `gorm:"size:250" json:"scope"`
+	Calls               int64  `json:"calls"`
+	Tokens              int64  `json:"tokens"`
+	Unknown             int64  `json:"unknown"`
 }
 
 func (ProbeTask) TableName() string         { return "line_manager_probe_tasks" }
@@ -160,19 +180,29 @@ func probeAttemptID(taskID string, number, channelID int, name string) string {
 // Money limits fail closed until an adapter can prove a maximum provider cost.
 func (m *Manager) reserveProbe(task ProbeTask, entity HealthEntity, name string, channelID, number int, p ProbeConfig, now time.Time, targets ...recoveryTarget) (ProbeAttempt, error) {
 	p = p.normalized()
-	if p.DailyCostMicros > 0 || p.TargetDailyCostMicros > 0 {
-		return ProbeAttempt{}, errProbeCostUnbounded
+	contract, contractID, err := m.probeCostReservation(channelID, name, p, now)
+	if err != nil {
+		return ProbeAttempt{}, err
 	}
 	location, _ := time.LoadLocation(p.Timezone)
 	day := now.In(location).Format("2006-01-02")
 	key := entity.Key()
 	attempt := ProbeAttempt{ID: probeAttemptID(task.ID, number, channelID, name), TaskID: task.ID, Key: key, ChannelID: channelID, Model: name, Day: day, CreatedAt: now.Unix(), Status: "reserved", UsageSource: "unknown", ReservedTokens: p.MaxOutputTokens + p.InputTokenReserve, AccountedTokens: p.MaxOutputTokens + p.InputTokenReserve}
+	attempt.ControllerEpoch = m.currentControllerEpoch()
+	if contractID != "" {
+		attempt.CostContractID, attempt.CostCurrency, attempt.CostStatus = contractID, p.CostCurrency, "reserved"
+		attempt.CostChannelFingerprint = contract.ChannelFingerprint
+		attempt.ReservedCostMicros, attempt.AccountedCostMicros = contract.MaxCostMicros, contract.MaxCostMicros
+	}
 	if len(targets) > 0 {
 		attempt.LineID = targets[0].LineID
 		attempt.Alias = targets[0].Alias
 		attempt.PolicyVersion = policyVersion(targets[0].Policy)
 	}
-	err := m.healthTransaction(func(tx *gorm.DB) error {
+	err = m.healthTransaction(func(tx *gorm.DB) error {
+		if err := reserveProbeCostContract(tx, attempt); err != nil {
+			return err
+		}
 		if task.BatchID != "" {
 			result := tx.Model(&ProbeBatch{}).Where("id = ? AND status = ?", task.BatchID, "active").Updates(map[string]any{"updated_at": now.Unix(), "dispatches": gorm.Expr("dispatches + 1")})
 			if result.Error != nil {
@@ -190,9 +220,9 @@ func (m *Manager) reserveProbe(task ProbeTask, entity HealthEntity, name string,
 			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&ledger).Error; err != nil {
 				return err
 			}
-			maxCalls, maxTokens := p.DailyCalls, p.DailyTokens
+			maxCalls, maxTokens, maxCost := p.DailyCalls, p.DailyTokens, p.DailyCostMicros
 			if scope != "global" {
-				maxCalls, maxTokens = p.TargetDailyCalls, p.TargetDailyTokens
+				maxCalls, maxTokens, maxCost = p.TargetDailyCalls, p.TargetDailyTokens, p.TargetDailyCostMicros
 			}
 			q := tx.Model(&ProbeBudgetLedger{}).Where("id = ? AND calls < ? AND tokens <= ?", ledger.ID, int64(1000000000000), int64(1000000000000)-attempt.ReservedTokens)
 			if maxCalls > 0 {
@@ -201,7 +231,15 @@ func (m *Manager) reserveProbe(task ProbeTask, entity HealthEntity, name string,
 			if maxTokens > 0 {
 				q = q.Where("tokens <= ?", maxTokens-attempt.ReservedTokens)
 			}
-			result := q.Updates(map[string]any{"calls": gorm.Expr("calls + 1"), "tokens": gorm.Expr("tokens + ?", attempt.ReservedTokens), "unknown": gorm.Expr("unknown + 1")})
+			values := map[string]any{"calls": gorm.Expr("calls + 1"), "tokens": gorm.Expr("tokens + ?", attempt.ReservedTokens), "unknown": gorm.Expr("unknown + 1")}
+			if contractID != "" {
+				q = q.Where("cost_micros <= ?", int64(1000000000000)-attempt.ReservedCostMicros).Where("(cost_currency = ? OR cost_currency = '' OR cost_currency IS NULL)", p.CostCurrency)
+				if maxCost > 0 {
+					q = q.Where("cost_micros <= ?", maxCost-attempt.ReservedCostMicros)
+				}
+				values["cost_micros"], values["cost_currency"] = gorm.Expr("cost_micros + ?", attempt.ReservedCostMicros), p.CostCurrency
+			}
+			result := q.Updates(values)
 			if result.Error != nil {
 				return result.Error
 			}
@@ -311,6 +349,7 @@ func adjustProbeLedger(tx *gorm.DB, day, scope string, previous, actual int64) e
 }
 func registerProbeHTTP(group *gin.RouterGroup) {
 	registerProbeBatchHTTP(group)
+	registerProbeCostHTTP(group)
 	group.GET("/probes/tasks", func(c *gin.Context) {
 		page, size, err := probePage(c)
 		if err != nil {
@@ -364,7 +403,7 @@ func registerProbeHTTP(group *gin.RouterGroup) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 		defer cancel()
 		q := Default.db.WithContext(ctx).Model(&ProbeAttempt{})
-		for _, field := range []string{"task_id", "status"} {
+		for _, field := range []string{"task_id", "status", "cost_status"} {
 			if value := c.Query(field); value != "" {
 				q = q.Where(clause.Eq{Column: field, Value: value})
 			}
@@ -411,7 +450,7 @@ func registerProbeHTTP(group *gin.RouterGroup) {
 			fail(c, err)
 			return
 		}
-		ok(c, gin.H{"config": cfg, "ledgers": rows, "day": day, "total": total, "page": page, "page_size": size, "token_accounting": "reserved_then_known_usage; unknown remains reserved", "strict_cost_supported": false})
+		ok(c, gin.H{"config": cfg, "ledgers": rows, "day": day, "total": total, "page": page, "page_size": size, "token_accounting": "reserved_then_known_usage; unknown remains reserved", "strict_cost_supported": true, "cost_accounting": "supplier_contract_cap_reserved; independent_verified_bill_required; not_a_gateway_enforced_supplier_charge_limit"})
 	})
 	group.POST("/probes/reconcile", func(c *gin.Context) {
 		var input struct {

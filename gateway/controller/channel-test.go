@@ -607,6 +607,9 @@ func ProbeManagedChannel(ctx context.Context, channelID int, modelName string) h
 	if err != nil || channel.Status == common.ChannelStatusManuallyDisabled || channel.Key == "" {
 		return healthkit.Evidence{Error: "channel unavailable", Attribution: "caller"}
 	}
+	if err := linemanager.ValidateProbeCostChannel(ctx, channel); err != nil {
+		return healthkit.Evidence{Error: err.Error(), Attribution: "caller"}
+	}
 	userID, err := resolveChannelTestUserID(nil)
 	if err != nil {
 		return healthkit.Evidence{Error: "probe user unavailable", Attribution: "unknown"}

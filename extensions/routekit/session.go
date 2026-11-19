@@ -121,7 +121,12 @@ func (s *Session) Next(ctx context.Context) (Target, error) {
 			continue
 		}
 		if ls.channel == nil {
-			if !s.selectChannel(ls) {
+			selected, err := s.selectChannel(ctx, ls)
+			if err != nil {
+				s.done = err
+				return Target{}, err
+			}
+			if !selected {
 				s.advanceLine()
 				continue
 			}
@@ -188,7 +193,7 @@ func (s *Session) availableModels(ls *lineState, ch Channel) []Model {
 	return models
 }
 
-func (s *Session) selectChannel(ls *lineState) bool {
+func (s *Session) selectChannel(ctx context.Context, ls *lineState) (bool, error) {
 	candidates := []Channel{}
 	models := map[int][]Model{}
 	for _, ch := range ls.pool.Channels {
@@ -208,7 +213,7 @@ func (s *Session) selectChannel(ls *lineState) bool {
 		}
 	}
 	if len(candidates) == 0 {
-		return false
+		return false, nil
 	}
 	if s.deprioritized != nil {
 		healthy := []Channel{}
@@ -223,7 +228,11 @@ func (s *Session) selectChannel(ls *lineState) bool {
 	}
 	var chosen Channel
 	if !ls.selected {
-		chosen = s.router.pickChannel(ls.line, ls.pool, candidates)
+		var err error
+		chosen, err = s.router.pickChannel(ctx, ls.line, ls.pool, candidates)
+		if err != nil {
+			return false, err
+		}
 		ls.selected = true
 		for i, ch := range ls.pool.Channels {
 			if ch.ID == chosen.ID {
@@ -247,7 +256,11 @@ func (s *Session) selectChannel(ls *lineState) bool {
 	}
 	ls.visited[chosen.ID] = true
 	ls.channel = &chosen
-	ls.models = s.router.modelOrder(ls.line, ls.pool, chosen, models[chosen.ID])
+	var err error
+	ls.models, err = s.router.modelOrder(ctx, ls.line, ls.pool, chosen, models[chosen.ID])
+	if err != nil {
+		return false, err
+	}
 	if s.deprioritized != nil {
 		healthy, penalized := []Model{}, []Model{}
 		for _, m := range ls.models {
@@ -260,7 +273,7 @@ func (s *Session) selectChannel(ls *lineState) bool {
 		ls.models = append(healthy, penalized...)
 	}
 	ls.modelIndex = 0
-	return true
+	return true, nil
 }
 
 // Record closes the outstanding dispatch. Retryable is an explicit decision by

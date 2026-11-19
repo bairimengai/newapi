@@ -30,7 +30,11 @@ import { Field, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { formatNumber, formatTimestamp } from '@/lib/format'
+import {
+  formatNumber,
+  formatTimestamp,
+  formatTimestampToDate,
+} from '@/lib/format'
 
 import {
   getNotification,
@@ -115,6 +119,18 @@ export function NotificationsPanel(props: {
     value === 'smtp_accepted'
       ? t('SMTP accepted (delivery unconfirmed)')
       : t(value)
+  let workerLabel = t('Mail worker status unavailable')
+  if (health.data?.worker_state === 'running') {
+    workerLabel =
+      health.data.worker_scope === 'cluster_controller_lease'
+        ? t('Mail controller lease active')
+        : t('Mail worker running')
+  } else if (health.data?.worker_state === 'stopped') {
+    workerLabel =
+      health.data.worker_scope === 'cluster_controller_lease'
+        ? t('No active mail controller lease')
+        : t('Mail worker stopped')
+  }
   return (
     <div className='space-y-4'>
       <p className='text-muted-foreground text-sm'>
@@ -122,13 +138,29 @@ export function NotificationsPanel(props: {
           'SMTP acceptance does not confirm delivery or reading. Unknown attempts may have been accepted; manual resend can create duplicate email. Routing is never changed by resend.'
         )}
       </p>
-      {health.data && (
+      {health.data && !health.isError && (
         <div className='flex flex-wrap gap-3 rounded-lg border p-3 text-sm'>
           <Badge variant={health.data.enabled ? 'secondary' : 'outline'}>
             {health.data.enabled
               ? t('Email alerts enabled')
               : t('Email alerts disabled')}
           </Badge>
+          <Badge
+            variant='outline'
+            className='h-auto max-w-full whitespace-normal'
+          >
+            {workerLabel}
+          </Badge>
+          {health.data.worker_state === 'running' &&
+            health.data.worker_lease_expires_at && (
+              <span>
+                {t('Controller lease expires at')}:{' '}
+                {formatTimestampToDate(
+                  health.data.worker_lease_expires_at,
+                  'milliseconds'
+                )}
+              </span>
+            )}
           <span>
             {t('Pending')}: {formatNumber(health.data.pending)}
           </span>
@@ -150,6 +182,13 @@ export function NotificationsPanel(props: {
             {t('Unknown attempts in last hour')}:{' '}
             {formatNumber(health.data.unknown_last_hour ?? 0)}
           </span>
+          {health.data.counter_scope === 'cluster_database' && (
+            <p className='text-muted-foreground w-full'>
+              {t(
+                'Notification counts include all nodes sharing this database.'
+              )}
+            </p>
+          )}
         </div>
       )}
       <div className='flex flex-wrap items-end gap-3'>

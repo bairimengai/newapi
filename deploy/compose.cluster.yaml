@@ -1,0 +1,102 @@
+# Combine with compose.yaml. Separate processes share MySQL/Redis, never spool
+# directories. Do not mix this mode with a live standalone process on that DB.
+services:
+  new-api:
+    depends_on:
+      line-control:
+        condition: service_healthy
+    environment:
+      LINE_MANAGER_ROLE: gateway
+      LINE_MANAGER_CLUSTER_ID: ${LINE_MANAGER_CLUSTER_ID:-newapi}
+      LINE_MANAGER_NODE_ID: gateway-1
+      NODE_TYPE: slave
+      NODE_NAME: new-api-lines-gateway-1
+
+  new-api-2:
+    image: ${NEWAPI_IMAGE:-new-api-lines:local}
+    restart: unless-stopped
+    command: ["--log-dir", "/app/logs"]
+    ports:
+      - "127.0.0.1:${NEWAPI_SECONDARY_PORT:-3002}:3000"
+    environment: &cluster_environment
+      SQL_DSN: "newapi:${MYSQL_PASSWORD:?Generate deploy/.env first}@tcp(mysql:3306)/newapi?charset=utf8mb4&parseTime=True&loc=Local"
+      REDIS_CONN_STRING: "redis://:${REDIS_PASSWORD:?Generate deploy/.env first}@redis:6379/0"
+      SESSION_SECRET: ${SESSION_SECRET:?Generate deploy/.env first}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      SESSION_COOKIE_TRUSTED_URL: ${SESSION_COOKIE_TRUSTED_URL:-}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-none}
+      DEFAULT_LANGUAGE: ${DEFAULT_LANGUAGE:-zh-CN}
+      TZ: ${TZ:-Asia/Shanghai}
+      ERROR_LOG_ENABLED: "true"
+      LINE_MANAGER_ROLE: gateway
+      LINE_MANAGER_CLUSTER_ID: ${LINE_MANAGER_CLUSTER_ID:-newapi}
+      LINE_MANAGER_NODE_ID: gateway-2
+      NODE_TYPE: slave
+      NODE_NAME: new-api-lines-gateway-2
+      LINE_DIAGNOSTIC_SPOOL_DIR: /data/diagnostic-spool
+      SQL_MAX_OPEN_CONNS: "20"
+      SQL_MAX_IDLE_CONNS: "5"
+    volumes:
+      - gateway_2_data:/data
+      - gateway_2_logs:/app/logs
+    depends_on:
+      new-api:
+        condition: service_healthy
+    healthcheck: &cluster_health
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/api/status | grep -Eq '\"success\"[[:space:]]*:[[:space:]]*true'"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    logging: &cluster_logging
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  line-control:
+    image: ${NEWAPI_IMAGE:-new-api-lines:local}
+    restart: unless-stopped
+    command: ["--log-dir", "/app/logs"]
+    environment:
+      <<: *cluster_environment
+      LINE_MANAGER_ROLE: control
+      LINE_MANAGER_NODE_ID: control-1
+      NODE_TYPE: master
+      NODE_NAME: new-api-lines-control-1
+    volumes:
+      - control_data:/data
+      - control_logs:/app/logs
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck: *cluster_health
+    logging: *cluster_logging
+
+  line-control-2:
+    image: ${NEWAPI_IMAGE:-new-api-lines:local}
+    profiles: [control-ha]
+    restart: unless-stopped
+    command: ["--log-dir", "/app/logs"]
+    environment:
+      <<: *cluster_environment
+      LINE_MANAGER_ROLE: control
+      LINE_MANAGER_NODE_ID: control-2
+      NODE_TYPE: master
+      NODE_NAME: new-api-lines-control-2
+    volumes:
+      - control_2_data:/data
+      - control_2_logs:/app/logs
+    depends_on:
+      line-control:
+        condition: service_healthy
+    healthcheck: *cluster_health
+    logging: *cluster_logging
+
+volumes:
+  gateway_2_data:
+  gateway_2_logs:
+  control_data:
+  control_logs:
+  control_2_data:
+  control_2_logs:

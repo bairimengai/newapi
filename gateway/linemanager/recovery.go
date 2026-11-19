@@ -142,31 +142,39 @@ func (m *Manager) runRecovery(ctx context.Context, probe func(context.Context, i
 		if !resuming && record.NextProbe > now.Unix() {
 			continue
 		}
+		endHealth, healthErr := m.beginHealthChange()
+		if healthErr != nil {
+			continue
+		}
 		m.mu.Lock()
 		entity, err := m.entityLocked(record.Key)
 		if err != nil {
 			m.mu.Unlock()
+			endHealth()
 			continue
 		}
 		policy := snapshot.Config.policyForEntity(entity)
 		manual := record.NextProbe == -1 || task.Manual
 		if !manual && (!policy.Recovery.Enabled || !recoveryWindow(policy.Recovery, now)) {
 			m.mu.Unlock()
+			endHealth()
 			continue
 		}
 		if err := m.ensureHealthLocked([]string{record.Key}, now); err != nil {
 			m.mu.Unlock()
+			endHealth()
 			continue
 		}
 		state := m.engine.Snapshot(record.Key)
-		if state.Manual || state.Epoch != record.Epoch {
+		if state.Manual || state.Epoch != record.Epoch || m.snapshot.Revision != snapshot.Revision {
 			m.mu.Unlock()
+			endHealth()
 			continue
 		}
 		next := time.Now().Add(time.Duration(policy.Recovery.IntervalSeconds) * time.Second).Unix()
 		err = m.healthTransaction(func(tx *gorm.DB) error {
 			if resuming {
-				result := tx.Model(&ProbeTask{}).Where("id = ? AND status = ?", task.ID, "queued").Updates(map[string]any{"status": "running", "manual": manual})
+				result := tx.Model(&ProbeTask{}).Where("id = ? AND status = ?", task.ID, "queued").Updates(map[string]any{"status": "running", "manual": manual, "controller_epoch": m.currentControllerEpoch()})
 				if result.Error != nil {
 					return result.Error
 				}
@@ -186,6 +194,7 @@ func (m *Manager) runRecovery(ctx context.Context, probe func(context.Context, i
 		})
 		if err != nil {
 			m.mu.Unlock()
+			endHealth()
 			continue
 		}
 		if !resuming {
@@ -194,9 +203,10 @@ func (m *Manager) runRecovery(ctx context.Context, probe func(context.Context, i
 			m.states[record.Key] = current
 		}
 		m.mu.Unlock()
+		endHealth()
 		targets := recoveryTargets(snapshot.Config, entity)
 		if !resuming {
-			task = ProbeTask{ID: fmt.Sprintf("probe-%d-%x", time.Now().UnixNano(), state.Epoch), Key: record.Key, Epoch: state.Epoch, Revision: snapshot.Revision, CreatedAt: now.Unix(), Status: "running", Mode: "recovery", Manual: manual, Planned: recoveryPlan(targets)}
+			task = ProbeTask{ControllerEpoch: m.currentControllerEpoch(), ID: fmt.Sprintf("probe-%d-%x", time.Now().UnixNano(), state.Epoch), Key: record.Key, Epoch: state.Epoch, Revision: snapshot.Revision, CreatedAt: now.Unix(), Status: "running", Mode: "recovery", Manual: manual, Planned: recoveryPlan(targets)}
 			if err := m.healthTransaction(func(tx *gorm.DB) error { return tx.Create(&task).Error }); err != nil {
 				common.SysError("line manager probe task: " + err.Error())
 				continue
@@ -416,7 +426,7 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 			}
 			actual++
 			p := snapshot.Config.Probes.normalized()
-			probeCtx, cancel := context.WithTimeout(ContextWithProbeLimits(ctx, ProbeLimits{MaxOutputTokens: p.MaxOutputTokens, InputTokenReserve: p.InputTokenReserve}), time.Duration(target.Policy.Recovery.TimeoutSeconds)*time.Second)
+			probeCtx, cancel := context.WithTimeout(ContextWithProbeLimits(ctx, ProbeLimits{MaxOutputTokens: p.MaxOutputTokens, InputTokenReserve: p.InputTokenReserve, ChannelFingerprint: reserved.CostChannelFingerprint}), time.Duration(target.Policy.Recovery.TimeoutSeconds)*time.Second)
 			evidence := probe(probeCtx, target.ChannelID, target.Model)
 			cancel()
 			assessment := healthkit.Assess(qualityRule(target.Policy.Quality), evidence)
@@ -435,15 +445,21 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 				if reason := m.probeTargetBlockReason(entity, target); reason != "" {
 					return "stale", reason
 				}
+				endHealth, healthErr := m.beginHealthChange()
+				if healthErr != nil {
+					return "persistence_failed", "shared health coordination unavailable"
+				}
 				m.mu.Lock()
 				if m.snapshot.Revision != snapshot.Revision {
 					m.mu.Unlock()
+					endHealth()
 					return "stale", "configuration changed during probe"
 				}
 				for _, other := range targets {
 					if other.key() == target.key() || targetPassed(active.Recovery.Targets[other.key()], other.Policy.Recovery) {
 						if reason := m.probeHealthBlockReasonLocked(entity, other); reason != "" {
 							m.mu.Unlock()
+							endHealth()
 							return "stale", reason
 						}
 					}
@@ -452,6 +468,7 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 				result, event, err := m.engine.Recover(entity.Key(), healthkit.Probe{RoundID: task.ID, RequestID: reserved.ID, Epoch: state.Epoch, At: time.Now(), Outcome: assessment.Outcome, CoverageTarget: target.key(), CoverageTargets: coverage, Requirements: requirements, CoverageMode: mode, BypassCooldown: manual})
 				if err != nil {
 					m.mu.Unlock()
+					endHealth()
 					if errors.Is(err, healthkit.ErrStaleEpoch) {
 						return "stale", err.Error()
 					}
@@ -466,6 +483,7 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 					_ = m.engine.Restore(checkpoint)
 				}
 				m.mu.Unlock()
+				endHealth()
 				if err != nil {
 					return "persistence_failed", "health result could not be committed"
 				}

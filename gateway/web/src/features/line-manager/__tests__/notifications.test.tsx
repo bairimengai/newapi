@@ -41,7 +41,16 @@ const notification: Notification = {
   actor_id: 1,
   note: '',
 }
-function renderNotifications(item = notification) {
+function renderNotifications(
+  item = notification,
+  health: {
+    worker_scope?: string
+    worker_state?: string
+    worker_running?: boolean
+    worker_lease_expires_at?: number
+    counter_scope?: string
+  } = {}
+) {
   const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (String(url).endsWith('/status')) {
       return {
@@ -55,6 +64,11 @@ function renderNotifications(item = notification) {
             oldest_pending_seconds: 10,
             unbatched_events: 0,
             unknown_last_hour: 1,
+            worker_running: true,
+            worker_scope: 'process',
+            worker_state: 'running',
+            counter_scope: 'database',
+            ...health,
           },
         },
       }
@@ -108,6 +122,60 @@ afterEach(() => {
 })
 
 describe('notification evidence and resend', () => {
+  it('identifies the cluster mail lease and shared database counters', async () => {
+    renderNotifications(notification, {
+      worker_running: true,
+      worker_scope: 'cluster_controller_lease',
+      worker_state: 'running',
+      worker_lease_expires_at: 1700000000000,
+      counter_scope: 'cluster_database',
+    })
+    expect(
+      await screen.findByText('Mail controller lease active')
+    ).toBeVisible()
+    expect(screen.getByText(/Controller lease expires at:/)).toHaveTextContent(
+      '2023-11-'
+    )
+    expect(
+      screen.getByText(
+        'Notification counts include all nodes sharing this database.'
+      )
+    ).toBeVisible()
+    expect(screen.queryByText('Mail worker running')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['stopped', 'No active mail controller lease'],
+    ['unavailable', 'Mail worker status unavailable'],
+  ])(
+    'does not show a running mail controller when lease state is %s',
+    async (state, label) => {
+      renderNotifications(notification, {
+        worker_running: false,
+        worker_scope: 'cluster_controller_lease',
+        worker_state: state,
+        counter_scope: 'cluster_database',
+      })
+      expect(await screen.findByText(label)).toBeVisible()
+      expect(
+        screen.queryByText('Mail controller lease active')
+      ).not.toBeInTheDocument()
+      expect(
+        screen.queryByText(/Controller lease expires at:/)
+      ).not.toBeInTheDocument()
+    }
+  )
+
+  it('hides a previously active worker when the refreshed status is unavailable', async () => {
+    const { get, user } = renderNotifications()
+    expect(await screen.findByText('Mail worker running')).toBeVisible()
+    get.mockRejectedValue(new Error('status storage unavailable'))
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() =>
+      expect(screen.queryByText('Mail worker running')).not.toBeInTheDocument()
+    )
+  })
+
   it('shows unknown delivery attempts with associated incident evidence without claiming delivery', async () => {
     const { user } = renderNotifications()
     await user.click(

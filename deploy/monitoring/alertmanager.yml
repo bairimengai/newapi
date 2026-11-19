@@ -1,0 +1,25 @@
+# Default bridge reuses live New API SMTP. For whole-gateway outages, generate
+# direct SMTP configuration with configure-smtp.py and mount it instead.
+global:
+  resolve_timeout: 5m
+route:
+  receiver: native-smtp
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+receivers:
+  - name: native-smtp
+    webhook_configs:
+      - url: http://new-api:9100/alerts
+        send_resolved: true
+        max_alerts: 50
+        timeout: 40s
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /run/secrets/monitor_token
+inhibit_rules:
+  - source_matchers: ['alertname="NewAPIGatewayUnavailable"']
+    target_matchers: ['alertname=~"NewAPIDatabaseUnavailable|NewAPIQueueBacklog|NewAPISelectionSlow"']
+    equal: [job, instance]

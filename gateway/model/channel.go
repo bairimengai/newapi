@@ -458,11 +458,18 @@ func UpdateChannelOtherInfoContext(ctx context.Context, channelID int, update fu
 // SyncChannelHealthContext bounds the follow-up native ability/sync writes.
 // The caller holds the per-channel polling mutex through status and cache sync.
 func SyncChannelHealthContext(ctx context.Context, channelID int, enabled, written bool) error {
-	if err := DB.WithContext(ctx).Model(&Ability{}).Where("channel_id = ?", channelID).Update("enabled", enabled).Error; err != nil {
+	return SyncChannelHealthTransaction(DB.WithContext(ctx), channelID, enabled, written)
+}
+
+// SyncChannelHealthTransaction lets coordinated health transitions atomically
+// commit their native status, ability availability and ordinary cache-sync task.
+// It performs database work only; process cache refresh remains after commit.
+func SyncChannelHealthTransaction(tx *gorm.DB, channelID int, enabled, written bool) error {
+	if err := tx.Model(&Ability{}).Where("channel_id = ?", channelID).Update("enabled", enabled).Error; err != nil {
 		return err
 	}
 	if written {
-		return addSyncTask(DB.WithContext(ctx), SyncTopicChannels)
+		return addSyncTask(tx, SyncTopicChannels)
 	}
 	return nil
 }
@@ -908,9 +915,16 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	// failure or the re-enable after a test of the key it used, is left to the
 	// periodic channel sync: the keys of busy channels change status often, and
 	// each bump reloads the whole channel cache on every node.
-	bump := usingKey == "" && status != common.ChannelStatusAutoDisabled
+	manual := usingKey == "" && status != common.ChannelStatusAutoDisabled
+	bump := manual
+	refreshManualCache := false
 	// Runs after the ability update deferred below.
 	defer func() {
+		if refreshManualCache {
+			// A manual write is authoritative even when this node has not loaded
+			// the channel yet. Refresh only after persistence and lock release.
+			InitChannelCache()
+		}
 		if changed && bump {
 			BumpSyncTopic(SyncTopicChannels)
 		}
@@ -927,7 +941,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	pollingLock.Lock()
 	defer pollingLock.Unlock()
 
-	if common.MemoryCacheEnabled {
+	if common.MemoryCacheEnabled && !manual {
 		channelCache, _ := CacheGetChannel(channelId)
 		if channelCache == nil {
 			return false
@@ -1005,6 +1019,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		return updates, nil
 	})
 	shouldUpdateAbilities = shouldUpdateAbilities && written
+	refreshManualCache = manual && err == nil
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		common.SysLog(common.LogText("failed to update channel status: channel_id=%d, status=%d, error=%v", channelId, status, err))
 	}

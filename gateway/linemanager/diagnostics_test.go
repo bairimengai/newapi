@@ -113,6 +113,7 @@ func TestStartedAttemptWithoutResultFinishesUnknownAndNeverPenalizesChannel(t *t
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
 	c.Set(common.RequestIdKey, "unfinished-attempt")
+	authorizeDispatchFixture(t, m, c)
 	r := &Request{Manager: m, Session: session, Config: cfg, Target: target, Started: time.Now(), Alias: "a", Group: "default", Channels: map[int]*model.Channel{1: channel}, context: c.Request.Context(), Epochs: m.Epochs(target)}
 	require.NoError(t, m.StartTrace(r.traceBase(c)))
 	require.NoError(t, r.StartAttempt(c))

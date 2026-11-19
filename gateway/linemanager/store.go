@@ -58,6 +58,7 @@ type StateRecord struct {
 	NextProbe           int64     `json:"next_probe"`
 }
 type Trace struct {
+	NodeID          string    `gorm:"size:100;index" json:"node_id,omitempty"`
 	ID              string    `gorm:"primaryKey;size:100" json:"id"`
 	CreatedAt       int64     `gorm:"index" json:"created_at"`
 	UserID          int       `gorm:"index" json:"user_id"`
@@ -87,32 +88,37 @@ type Trace struct {
 	Attempts        []Attempt `gorm:"-" json:"attempts,omitempty"`
 }
 type Attempt struct {
-	Phase             string              `gorm:"size:24;index" json:"phase"`
-	StartedMS         int64               `json:"started_ms"`
-	Number            int                 `json:"number"`
-	ChannelID         int                 `json:"channel_id"`
-	Model             string              `gorm:"size:200;index" json:"model"`
-	LineID            string              `gorm:"size:120;index" json:"line_id"`
-	Alias             string              `gorm:"size:200" json:"alias"`
-	ChannelName       string              `gorm:"type:text" json:"channel_name"`
-	ReturnedModel     string              `gorm:"size:200;index" json:"returned_model"`
-	UpstreamRequestID string              `gorm:"size:200;index" json:"upstream_request_id"`
-	UpstreamStatus    int                 `json:"upstream_status"`
-	SelectionReason   string              `gorm:"size:80" json:"selection_reason"`
-	Success           bool                `json:"success"`
-	Status            int                 `json:"status"`
-	Error             string              `gorm:"type:text" json:"error"`
-	ErrorCode         string              `gorm:"size:120;index" json:"error_code"`
-	ElapsedMS         int64               `json:"elapsed_ms"`
-	FirstPacketMS     *int64              `json:"first_packet_ms"`
-	FirstTextMS       *int64              `json:"first_text_ms"`
-	InputTokens       int64               `json:"input_tokens"`
-	OutputTokens      int64               `json:"output_tokens"`
-	UsageSource       string              `json:"usage_source"`
-	ResponseWritten   bool                `json:"response_written"`
-	Quality           string              `json:"quality"`
-	QualityReason     string              `json:"quality_reason"`
-	Evidence          *healthkit.Evidence `gorm:"-" json:"-"`
+	Protocol           string              `gorm:"size:30" json:"protocol"`
+	ResultState        string              `gorm:"size:30" json:"result_state"`
+	TaskID             string              `gorm:"size:200" json:"task_id,omitempty"`
+	UpstreamTaskID     string              `gorm:"size:200" json:"upstream_task_id,omitempty"`
+	SessionEstablished bool                `json:"session_established"`
+	Phase              string              `gorm:"size:24;index" json:"phase"`
+	StartedMS          int64               `json:"started_ms"`
+	Number             int                 `json:"number"`
+	ChannelID          int                 `json:"channel_id"`
+	Model              string              `gorm:"size:200;index" json:"model"`
+	LineID             string              `gorm:"size:120;index" json:"line_id"`
+	Alias              string              `gorm:"size:200" json:"alias"`
+	ChannelName        string              `gorm:"type:text" json:"channel_name"`
+	ReturnedModel      string              `gorm:"size:200;index" json:"returned_model"`
+	UpstreamRequestID  string              `gorm:"size:200;index" json:"upstream_request_id"`
+	UpstreamStatus     int                 `json:"upstream_status"`
+	SelectionReason    string              `gorm:"size:80" json:"selection_reason"`
+	Success            bool                `json:"success"`
+	Status             int                 `json:"status"`
+	Error              string              `gorm:"type:text" json:"error"`
+	ErrorCode          string              `gorm:"size:120;index" json:"error_code"`
+	ElapsedMS          int64               `json:"elapsed_ms"`
+	FirstPacketMS      *int64              `json:"first_packet_ms"`
+	FirstTextMS        *int64              `json:"first_text_ms"`
+	InputTokens        int64               `json:"input_tokens"`
+	OutputTokens       int64               `json:"output_tokens"`
+	UsageSource        string              `json:"usage_source"`
+	ResponseWritten    bool                `json:"response_written"`
+	Quality            string              `json:"quality"`
+	QualityReason      string              `json:"quality_reason"`
+	Evidence           *healthkit.Evidence `gorm:"-" json:"-"`
 }
 
 type AttemptRecord struct {
@@ -145,6 +151,7 @@ func (Trace) TableName() string       { return "line_manager_traces" }
 func (Incident) TableName() string    { return "line_manager_incidents" }
 
 type Manager struct {
+	cluster        *clusterRuntime
 	execution      executionControl
 	maintenanceMu  sync.Mutex
 	mu             sync.RWMutex
@@ -167,6 +174,8 @@ func Migrate(db *gorm.DB) error {
 	models = append(models, healthModels()...)
 	models = append(models, notificationModels()...)
 	models = append(models, exportModels()...)
+	models = append(models, probeCostModels()...)
+	models = append(models, &ClusterLease{}, &ClusterNode{}, &ClusterCursor{}, &ClusterAdmission{}, &ClusterIdentity{}, &CapacitySample{})
 	if err := db.AutoMigrate(models...); err != nil {
 		return err
 	}
@@ -197,7 +206,10 @@ func Open(db *gorm.DB) (*Manager, error) {
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		payload, _ := common.Marshal(DefaultConfig())
 		head = ConfigHead{ID: 1, Payload: LargeText(payload)}
-		if err = db.Create(&head).Error; err != nil {
+		if err = db.Clauses(clause.OnConflict{DoNothing: true}).Create(&head).Error; err != nil {
+			return nil, err
+		}
+		if err = db.First(&head, 1).Error; err != nil {
 			return nil, err
 		}
 	} else if err != nil {
@@ -216,6 +228,12 @@ func Open(db *gorm.DB) (*Manager, error) {
 		return nil, err
 	}
 	m := &Manager{db: db, snapshot: Snapshot{Revision: head.Revision, Config: cfg}, router: r, states: map[string]StateRecord{}, stop: make(chan struct{})}
+	if err = m.initCluster(); err != nil {
+		return nil, err
+	}
+	if m.clustered() {
+		r.SetCoordinator(m)
+	}
 	if err = m.InitTraceSpool(); err != nil {
 		return nil, err
 	}
@@ -229,16 +247,20 @@ func Open(db *gorm.DB) (*Manager, error) {
 	if err = m.initHealth(); err != nil {
 		return nil, err
 	}
-	if err = m.RecoverExports(); err != nil {
-		return nil, err
+	if !m.clustered() {
+		if err = m.RecoverExports(); err != nil {
+			return nil, err
+		}
 	}
 	// Single-instance startup cannot infer outcomes for interrupted requests.
 	// Register uncertainty without replaying inference, billing or health samples.
-	if err = m.db.Model(&Trace{}).Where("status = ?", "running").Updates(map[string]any{"status": "unknown", "error": "process ended before a final diagnostic record"}).Error; err != nil {
-		return nil, err
-	}
-	if err = m.db.Model(&AttemptRecord{}).Where("phase = ?", "running").Updates(map[string]any{"phase": "unknown", "quality": "unknown", "error": "process ended before the attempt outcome was recorded"}).Error; err != nil {
-		return nil, err
+	if !m.clustered() {
+		if err = m.db.Model(&Trace{}).Where("status = ?", "running").Updates(map[string]any{"status": "unknown", "error": "process ended before a final diagnostic record"}).Error; err != nil {
+			return nil, err
+		}
+		if err = m.db.Model(&AttemptRecord{}).Where("phase = ?", "running").Updates(map[string]any{"phase": "unknown", "quality": "unknown", "error": "process ended before the attempt outcome was recorded"}).Error; err != nil {
+			return nil, err
+		}
 	}
 	return m, nil
 }
@@ -248,6 +270,14 @@ func (m *Manager) Snapshot() Snapshot {
 	return Snapshot{Revision: m.snapshot.Revision, Config: cloneConfig(m.snapshot.Config)}
 }
 func (m *Manager) Publish(expected int64, cfg Config, actor int, note string) (Snapshot, error) {
+	if m.clustered() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := m.refreshClusterConfig(ctx)
+		cancel()
+		if err != nil {
+			return Snapshot{}, err
+		}
+	}
 	NormalizeNotificationSubscriptions(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return Snapshot{}, err

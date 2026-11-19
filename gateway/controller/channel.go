@@ -1546,6 +1546,13 @@ func UpdateChannelStatus(c *gin.Context) {
 		"status":  req.Status,
 		"changed": changed,
 	})
+	if !changed {
+		stored, err := model.GetChannelById(id, false)
+		if err != nil || stored.Status != req.Status {
+			common.ApiErrorT(c, "Failed to update channel")
+			return
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1561,11 +1568,17 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 	}
 	changedCount := 0
 	var disabledIDs []int
+	var failedIDs []int
 	for _, id := range req.Ids {
 		if model.UpdateChannelStatus(id, "", req.Status, "manual batch operation") {
 			changedCount++
 			if req.Status != common.ChannelStatusEnabled {
 				disabledIDs = append(disabledIDs, id)
+			}
+		} else {
+			stored, err := model.GetChannelById(id, false)
+			if err != nil || stored.Status != req.Status {
+				failedIDs = append(failedIDs, id)
 			}
 		}
 	}
@@ -1576,10 +1589,15 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 		closeActiveChannelWebSockets(disabledIDs)
 	}
 	recordManageAudit(c, "channel.status_update_batch", map[string]any{
-		"count":  changedCount,
-		"total":  len(req.Ids),
-		"status": req.Status,
+		"count":      changedCount,
+		"total":      len(req.Ids),
+		"status":     req.Status,
+		"failed_ids": failedIDs,
 	})
+	if len(failedIDs) > 0 {
+		common.ApiErrorT(c, "Failed to update channel")
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
