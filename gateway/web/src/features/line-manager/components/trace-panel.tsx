@@ -548,7 +548,7 @@ export function TracePanel(
   )
 }
 
-function TraceDetail(props: { id: string | null; onClose: () => void }) {
+export function TraceDetail(props: { id: string | null; onClose: () => void }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const query = useQuery({

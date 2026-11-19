@@ -1,5 +1,18 @@
 {
   "translation": {
+    "Add a channel to a model pool before replacing it.": "Add a channel to a model pool before replacing it.",
+    "Back to overview": "Back to overview",
+    "More records": "More records",
+    "Succeeded after retry": "Succeeded after retry",
+    "Exceptions in the last 24 hours": "Exceptions in the last 24 hours",
+    "No abnormal requests recorded in this period.": "No abnormal requests recorded in this period.",
+    "View exception log": "View exception log",
+    "Channel status": "Channel status",
+    "Native channels enabled: {{enabled}} of {{total}}": "Native channels enabled: {{enabled}} of {{total}}",
+    "No disabled or deprioritized targets recorded.": "No disabled or deprioritized targets recorded.",
+    "No channels configured.": "No channels configured.",
+    "{{count}} more targets": "{{count}} more targets",
+    "View channel status": "View channel status",
     "Too many requests. Try again in {{seconds}} seconds.": "Too many requests. Try again in {{seconds}} seconds.",
     "Channel monitor": "Channel monitor",
     "Abnormal requests": "Abnormal requests",

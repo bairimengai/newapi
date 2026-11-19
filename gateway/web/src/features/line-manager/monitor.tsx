@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
+import { ArrowLeft, ChevronDown } from 'lucide-react'
 import { lazy, Suspense, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -25,7 +26,12 @@ import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout'
 import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { ChannelsProvider } from '@/features/channels/components/channels-provider'
 import {
   ADMIN_PERMISSION_ACTIONS,
@@ -38,6 +44,7 @@ import { getConfig, getChannels } from './api'
 import { ConfigEditor } from './components/config-editor'
 import { HealthPanel } from './components/health-panel'
 import { HistoryPanel } from './components/history-panel'
+import { MonitorOverview } from './components/monitor-overview'
 import { NotificationEventsPanel } from './components/notifications-panel'
 import { OperationsPanel } from './components/operations-panel'
 import { TracePanel } from './components/trace-panel'
@@ -49,11 +56,28 @@ const ChannelDrawer = lazy(async () => ({
   ).ChannelMutateDrawer,
 }))
 
+const views = {
+  health: 'Affected channels and models',
+  exceptions: 'Abnormal requests',
+  traces: 'Rotation log',
+  edit: 'Replace channel',
+  events: 'Events',
+  operations: 'Operations',
+  versions: 'Version history',
+} as const
+
+type MonitorView = 'overview' | keyof typeof views
+
 export function LineMonitor() {
   const { t } = useTranslation()
   const client = useQueryClient()
   const user = useAuthStore((s) => s.auth.user)
   const [openedEditor, setOpenedEditor] = useState(false)
+  const [view, setView] = useState<MonitorView>('overview')
+  const navigate = (next: MonitorView) => {
+    if (next === 'edit') setOpenedEditor(true)
+    setView(next)
+  }
   const [create, setCreate] = useState(false)
   const config = useQuery({
     queryKey: ['line-manager', 'config'],
@@ -62,6 +86,7 @@ export function LineMonitor() {
   const channels = useQuery({
     queryKey: ['line-manager', 'channels'],
     queryFn: getChannels,
+    refetchInterval: view === 'overview' ? 30000 : false,
   })
   const saved = (snapshot: ConfigRevision) => {
     client.setQueryData(['line-manager', 'config'], snapshot)
@@ -80,17 +105,23 @@ export function LineMonitor() {
   )
   return (
     <SectionPageLayout stackActionsOnMobile>
-      <SectionPageLayout.Title>{t('Channel monitor')}</SectionPageLayout.Title>
+      <SectionPageLayout.Title>
+        {view === 'overview' ? t('Channel monitor') : t(views[view])}
+      </SectionPageLayout.Title>
       <SectionPageLayout.Actions>
+        {view !== 'overview' && (
+          <Button variant='outline' onClick={() => navigate('overview')}>
+            <ArrowLeft />
+            {t('Back to overview')}
+          </Button>
+        )}
+        {view !== 'edit' && (
+          <Button onClick={() => navigate('edit')}>
+            {t('Replace channel')}
+          </Button>
+        )}
         <Button
           variant='outline'
-          render={
-            <Link to='/usage-logs/$section' params={{ section: 'common' }} />
-          }
-        >
-          {t('Native usage logs')}
-        </Button>
-        <Button
           disabled={
             !hasPermission(
               user,
@@ -102,90 +133,110 @@ export function LineMonitor() {
         >
           {t('Create Channel')}
         </Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger render={<Button variant='ghost' />}>
+            {t('More records')}
+            <ChevronDown />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align='end'>
+            {(
+              [
+                'exceptions',
+                'health',
+                'traces',
+                'events',
+                'operations',
+                'versions',
+              ] as const
+            ).map((key) => (
+              <DropdownMenuItem key={key} onClick={() => navigate(key)}>
+                {t(views[key])}
+              </DropdownMenuItem>
+            ))}
+            <DropdownMenuItem render={<Link to='/line-manager' />}>
+              {t('Line Manager')}
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              render={
+                <Link
+                  to='/usage-logs/$section'
+                  params={{ section: 'common' }}
+                />
+              }
+            >
+              {t('Native usage logs')}
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
-        <Tabs
-          defaultValue='exceptions'
-          onValueChange={(value) => {
-            if (value === 'edit') setOpenedEditor(true)
-          }}
-          className='min-w-0 space-y-3 pb-6'
-        >
-          <TabsList className='h-auto max-w-full flex-wrap justify-start'>
-            <TabsTrigger value='exceptions'>
-              {t('Abnormal requests')}
-            </TabsTrigger>
-            <TabsTrigger value='health'>
-              {t('Affected channels and models')}
-            </TabsTrigger>
-            <TabsTrigger value='traces'>{t('Rotation log')}</TabsTrigger>
-            <TabsTrigger value='edit'>{t('Replace channel')}</TabsTrigger>
-            <TabsTrigger value='events'>{t('Events')}</TabsTrigger>
-            <TabsTrigger value='operations'>{t('Operations')}</TabsTrigger>
-            <TabsTrigger value='versions'>{t('Version history')}</TabsTrigger>
-          </TabsList>
-          <TabsContent value='exceptions'>
-            <TracePanel anomalies live />
-          </TabsContent>
-          <TabsContent value='health' className='space-y-4'>
-            {channels.isError && <ErrorState onRetry={retry} />}
-            {channels.data?.some((channel) => channel.status !== 1) && (
-              <section className='space-y-2 rounded-lg border p-4'>
-                <h3 className='font-medium'>
-                  {t('Native channel unavailable')}
-                </h3>
-                <ul className='flex flex-wrap gap-3 text-sm'>
-                  {channels.data
-                    .filter((channel) => channel.status !== 1)
-                    .map((channel) => (
-                      <li key={channel.id}>
-                        #{channel.id} {channel.name}
-                      </li>
-                    ))}
-                </ul>
-              </section>
-            )}
-            <HealthPanel
-              anomalies
-              minSamples={config.data?.config.health.min_samples}
+        <div className='min-w-0 space-y-4 pb-6'>
+          {view === 'overview' && (
+            <MonitorOverview
+              channels={channels}
+              onHealth={() => navigate('health')}
+              onRotation={() => navigate('traces')}
+              onExceptions={() => navigate('exceptions')}
             />
-          </TabsContent>
-          <TabsContent value='traces'>
-            <TracePanel live />
-          </TabsContent>
-          <TabsContent value='edit' keepMounted>
-            {config.isPending || channels.isPending ? <LoadingState /> : null}
-            {config.isError || channels.isError ? (
-              <ErrorState onRetry={retry} />
-            ) : null}
-            {openedEditor && config.data && channels.data && (
-              <ConfigEditor
-                quickReplace
-                key={config.data.revision}
-                snapshot={config.data}
-                channels={channels.data}
-                onSaved={saved}
+          )}
+          {view === 'exceptions' && <TracePanel anomalies live />}
+          {view === 'health' && (
+            <div className='space-y-4'>
+              {channels.isError && <ErrorState onRetry={retry} />}
+              {channels.data?.some((channel) => channel.status !== 1) && (
+                <section className='space-y-2 rounded-lg border p-4'>
+                  <h3 className='font-medium'>
+                    {t('Native channel unavailable')}
+                  </h3>
+                  <ul className='flex flex-wrap gap-3 text-sm'>
+                    {channels.data
+                      .filter((channel) => channel.status !== 1)
+                      .map((channel) => (
+                        <li key={channel.id}>
+                          #{channel.id} {channel.name}
+                        </li>
+                      ))}
+                  </ul>
+                </section>
+              )}
+              <HealthPanel
+                anomalies
+                minSamples={config.data?.config.health.min_samples}
               />
-            )}
-          </TabsContent>
-          <TabsContent value='events'>
-            <NotificationEventsPanel />
-          </TabsContent>
-          <TabsContent value='operations'>
-            {config.data ? (
+            </div>
+          )}
+          {view === 'traces' && <TracePanel live />}
+          {openedEditor && (
+            <div hidden={view !== 'edit'}>
+              {config.isPending || channels.isPending ? <LoadingState /> : null}
+              {config.isError || channels.isError ? (
+                <ErrorState onRetry={retry} />
+              ) : null}
+              {config.data && channels.data && (
+                <ConfigEditor
+                  quickReplace
+                  key={config.data.revision}
+                  snapshot={config.data}
+                  channels={channels.data}
+                  onSaved={saved}
+                />
+              )}
+            </div>
+          )}
+          {view === 'events' && <NotificationEventsPanel />}
+          {view === 'operations' &&
+            (config.data ? (
               <OperationsPanel config={config.data.config} />
             ) : (
               configPlaceholder
-            )}
-          </TabsContent>
-          <TabsContent value='versions'>
-            {config.data ? (
+            ))}
+          {view === 'versions' &&
+            (config.data ? (
               <HistoryPanel snapshot={config.data} onSaved={saved} />
             ) : (
               configPlaceholder
-            )}
-          </TabsContent>
-        </Tabs>
+            ))}
+        </div>
         {create && (
           <ChannelsProvider>
             <Suspense fallback={<LoadingState />}>

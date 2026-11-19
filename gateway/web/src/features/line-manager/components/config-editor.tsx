@@ -41,7 +41,6 @@ import {
   type NativeChannel,
   type Preview,
 } from '../types'
-import { ReplaceCandidate } from './replace-candidate'
 import { DiagnosticSettings } from './diagnostic-settings'
 import { ExecutionSettings } from './execution-settings'
 import { LineEditor } from './line-editor'
@@ -49,6 +48,7 @@ import { ModelDirectory } from './model-directory'
 import { BindingEditor, PolicyEditor } from './policy-editor'
 import { ProbeCostEditor } from './probe-cost-editor'
 import { QuickOperations } from './quick-operations'
+import { ReplaceCandidate } from './replace-candidate'
 import { ScopedPolicyEditor } from './scoped-policy-editor'
 
 export function ConfigEditor(props: {
@@ -146,6 +146,7 @@ export function ConfigEditor(props: {
   return (
     <FormProvider {...form}>
       <form onSubmit={onPreview} className='space-y-4'>
+        {props.quickReplace && <ReplaceCandidate channels={props.channels} />}
         <div className='flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3'>
           <div className='flex flex-wrap items-center gap-2'>
             <Badge variant='outline'>
@@ -156,18 +157,20 @@ export function ConfigEditor(props: {
             )}
           </div>
           <div className='flex flex-wrap gap-2'>
-            <Button
-              type='button'
-              variant='ghost'
-              onClick={() => {
-                setJson(JSON.stringify(form.getValues(), null, 2))
-                setJsonError('')
-                setJsonOpen(true)
-              }}
-            >
-              <Code2 aria-hidden='true' />
-              {t('Advanced JSON')}
-            </Button>
+            {!props.quickReplace && (
+              <Button
+                type='button'
+                variant='ghost'
+                onClick={() => {
+                  setJson(JSON.stringify(form.getValues(), null, 2))
+                  setJsonError('')
+                  setJsonOpen(true)
+                }}
+              >
+                <Code2 aria-hidden='true' />
+                {t('Advanced JSON')}
+              </Button>
+            )}
             <Button
               type='button'
               variant='outline'
@@ -207,64 +210,67 @@ export function ConfigEditor(props: {
             </ul>
           </div>
         )}
-        {props.quickReplace && <ReplaceCandidate channels={props.channels} />}
-        <Tabs defaultValue='routes'>
-          <TabsList className='h-auto max-w-full flex-wrap justify-start'>
-            <TabsTrigger value='quick'>{t('Quick operations')}</TabsTrigger>
-            <TabsTrigger value='directory'>{t('Model directory')}</TabsTrigger>
-            <TabsTrigger value='routes'>{t('Lines and models')}</TabsTrigger>
-            <TabsTrigger value='bindings'>{t('Bindings')}</TabsTrigger>
-            <TabsTrigger value='policies'>
-              {t('Health and recovery policies')}
-            </TabsTrigger>
-          </TabsList>
-          <TabsContent value='quick' className='pt-3'>
-            <QuickOperations
-              channels={props.channels}
-              revision={props.snapshot.revision}
-            />
-          </TabsContent>
-          <TabsContent value='directory' className='pt-3'>
-            <ModelDirectory channels={props.channels} />
-          </TabsContent>
-          <TabsContent value='routes' className='pt-3' keepMounted>
-            <LineEditor channels={props.channels} />
-          </TabsContent>
-          <TabsContent value='bindings' className='pt-3' keepMounted>
-            <BindingEditor />
-          </TabsContent>
-          <TabsContent value='policies' className='pt-3' keepMounted>
-            <PolicyEditor />
-            <ProbeCostEditor
-              value={{
-                cost_currency: probes?.cost_currency,
-                cost_contracts: probes?.cost_contracts ?? [],
-              }}
-              onChange={(patch) =>
-                form.setValue(
-                  'probes',
-                  {
-                    timezone: 'Asia/Shanghai',
-                    daily_calls: 1000,
-                    daily_tokens: 0,
-                    daily_cost_micros: 0,
-                    target_daily_calls: 100,
-                    target_daily_tokens: 0,
-                    target_daily_cost_micros: 0,
-                    max_output_tokens: 64,
-                    input_token_reserve: 4096,
-                    ...form.getValues('probes'),
-                    ...patch,
-                  },
-                  { shouldDirty: true, shouldValidate: true }
-                )
-              }
-            />
-            <ExecutionSettings />
-            <ScopedPolicyEditor />
-            <DiagnosticSettings />
-          </TabsContent>
-        </Tabs>
+        {!props.quickReplace && (
+          <Tabs defaultValue='routes'>
+            <TabsList className='h-auto max-w-full flex-wrap justify-start'>
+              <TabsTrigger value='quick'>{t('Quick operations')}</TabsTrigger>
+              <TabsTrigger value='directory'>
+                {t('Model directory')}
+              </TabsTrigger>
+              <TabsTrigger value='routes'>{t('Lines and models')}</TabsTrigger>
+              <TabsTrigger value='bindings'>{t('Bindings')}</TabsTrigger>
+              <TabsTrigger value='policies'>
+                {t('Health and recovery policies')}
+              </TabsTrigger>
+            </TabsList>
+            <TabsContent value='quick' className='pt-3'>
+              <QuickOperations
+                channels={props.channels}
+                revision={props.snapshot.revision}
+              />
+            </TabsContent>
+            <TabsContent value='directory' className='pt-3'>
+              <ModelDirectory channels={props.channels} />
+            </TabsContent>
+            <TabsContent value='routes' className='pt-3' keepMounted>
+              <LineEditor channels={props.channels} />
+            </TabsContent>
+            <TabsContent value='bindings' className='pt-3' keepMounted>
+              <BindingEditor />
+            </TabsContent>
+            <TabsContent value='policies' className='pt-3' keepMounted>
+              <PolicyEditor />
+              <ProbeCostEditor
+                value={{
+                  cost_currency: probes?.cost_currency,
+                  cost_contracts: probes?.cost_contracts ?? [],
+                }}
+                onChange={(patch) =>
+                  form.setValue(
+                    'probes',
+                    {
+                      timezone: 'Asia/Shanghai',
+                      daily_calls: 1000,
+                      daily_tokens: 0,
+                      daily_cost_micros: 0,
+                      target_daily_calls: 100,
+                      target_daily_tokens: 0,
+                      target_daily_cost_micros: 0,
+                      max_output_tokens: 64,
+                      input_token_reserve: 4096,
+                      ...form.getValues('probes'),
+                      ...patch,
+                    },
+                    { shouldDirty: true, shouldValidate: true }
+                  )
+                }
+              />
+              <ExecutionSettings />
+              <ScopedPolicyEditor />
+              <DiagnosticSettings />
+            </TabsContent>
+          </Tabs>
+        )}
       </form>
       <Dialog
         open={preview !== null}

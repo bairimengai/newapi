@@ -1,5 +1,18 @@
 {
   "translation": {
+    "Add a channel to a model pool before replacing it.": "还没有可替换的渠道。请先到线路管理，把渠道加入模型池。",
+    "Back to overview": "返回总览",
+    "More records": "更多记录",
+    "Succeeded after retry": "重试后成功",
+    "Exceptions in the last 24 hours": "近 24 小时异常请求",
+    "No abnormal requests recorded in this period.": "这段时间没有记录到异常请求。",
+    "View exception log": "查看异常日志",
+    "Channel status": "渠道状态",
+    "Native channels enabled: {{enabled}} of {{total}}": "已启用 {{enabled}} / {{total}} 个原生渠道",
+    "No disabled or deprioritized targets recorded.": "未发现已停用或置后的渠道、模型。",
+    "No channels configured.": "还没有配置渠道。",
+    "{{count}} more targets": "另有 {{count}} 项，可在渠道状态中查看",
+    "View channel status": "查看渠道状态",
     "Too many requests. Try again in {{seconds}} seconds.": "操作过于频繁，请在 {{seconds}} 秒后重试。",
     "Previous state": "变更前状态",
     "Current state": "当前状态",

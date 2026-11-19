@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Link } from '@tanstack/react-router'
 import { useState } from 'react'
 import { useFormContext, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -45,7 +46,7 @@ export function ReplaceCandidate(props: { channels: NativeChannel[] }) {
         label: [
           line.id,
           pool.alias,
-          `#${  channel.id}`,
+          `#${channel.id}`,
           props.channels.find((c) => c.id === channel.id)?.name,
         ]
           .filter(Boolean)
@@ -60,6 +61,16 @@ export function ReplaceCandidate(props: { channels: NativeChannel[] }) {
       !selected?.pool.channels.some((slot) => slot.id === c.id)
   )
   const destination = options.find((c) => String(c.id) === target)
+  if (!slots.length) {
+    return (
+      <div className='space-y-3 rounded-lg border p-4'>
+        <p>{t('Add a channel to a model pool before replacing it.')}</p>
+        <Button variant='outline' render={<Link to='/line-manager' />}>
+          {t('Line Manager')}
+        </Button>
+      </div>
+    )
+  }
   return (
     <section
       aria-label={t('Replace channel')}
