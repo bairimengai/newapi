@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Too many requests. Try again in {{seconds}} seconds.": "操作過於頻繁，請在 {{seconds}} 秒後重試。",
     "Channel monitor": "渠道監控",
     "Abnormal requests": "異常請求",
     "Affected channels and models": "異常渠道與模型",

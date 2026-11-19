@@ -76,6 +76,34 @@ func TestRedisIPRateLimiterThresholdTTLAndNamespace(t *testing.T) {
 	assert.True(t, redisServer.Exists(legacyKey), "the v2 counter must not touch an old list key")
 }
 
+func TestLoginBudgetIsIndependentOfRefreshAndAdminCalls(t *testing.T) {
+	t.Setenv("LOGIN_RATE_LIMIT_ENABLE", "true")
+	useRateLimitMiniRedis(t)
+	prevEnabled, prevLimit := common.CriticalRateLimitEnable, common.CriticalRateLimitNum
+	common.CriticalRateLimitEnable, common.CriticalRateLimitNum = true, 1
+	t.Cleanup(func() { common.CriticalRateLimitEnable, common.CriticalRateLimitNum = prevEnabled, prevLimit })
+	r := gin.New()
+	require.NoError(t, r.SetTrustedProxies(nil))
+	ok := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+	r.GET("/refresh", SessionRefreshRateLimit(), ok)
+	r.GET("/admin", CriticalRateLimit(), ok)
+	r.GET("/login", LoginRateLimit(), ok)
+	r.GET("/login/passkey", LoginRateLimit(), ok)
+	t.Setenv("LOGIN_RATE_LIMIT_ENABLE", "false")
+	r.GET("/unlimited-login", LoginRateLimit(), ok)
+	for _, path := range []string{"/refresh", "/admin", "/login"} {
+		require.Equal(t, http.StatusNoContent, performRateLimitRequest(r, path, "192.0.2.11:443").Code)
+	}
+	for _, path := range []string{"/refresh", "/admin", "/login/passkey"} {
+		response := performRateLimitRequest(r, path, "192.0.2.11:443")
+		require.Equal(t, http.StatusTooManyRequests, response.Code)
+		require.NotEmpty(t, response.Header().Get("Retry-After"))
+	}
+	for range 3 {
+		require.Equal(t, http.StatusNoContent, performRateLimitRequest(r, "/unlimited-login", "192.0.2.11:443").Code)
+	}
+}
+
 func TestRedisUserRateLimiterUsesSharedFixedWindow(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	redisServer, _ := useRateLimitMiniRedis(t)

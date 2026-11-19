@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Too many requests. Try again in {{seconds}} seconds.": "操作过于频繁，请在 {{seconds}} 秒后重试。",
     "Previous state": "变更前状态",
     "Current state": "当前状态",
     "Valid samples": "有效样本数",

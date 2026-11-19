@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Too many requests. Try again in {{seconds}} seconds.": "Quá nhiều yêu cầu. Hãy thử lại sau {{seconds}} giây.",
     "Channel monitor": "Giám sát kênh",
     "Abnormal requests": "Yêu cầu bất thường",
     "Affected channels and models": "Kênh và mô hình bị ảnh hưởng",

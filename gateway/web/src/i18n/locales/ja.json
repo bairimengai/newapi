@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Too many requests. Try again in {{seconds}} seconds.": "リクエストが多すぎます。{{seconds}} 秒後に再試行してください。",
     "Channel monitor": "チャネル監視",
     "Abnormal requests": "異常なリクエスト",
     "Affected channels and models": "異常のあるチャネルとモデル",

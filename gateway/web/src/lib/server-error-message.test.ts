@@ -33,6 +33,20 @@ describe('server error message mapping', () => {
     expect(message ?? '').toMatch(/reset your password/)
   })
 
+  test('shows the server retry delay for a rate-limited login', () => {
+    const limited = {
+      isAxiosError: true,
+      message: 'Request failed with status code 429',
+      response: { status: 429, headers: { 'retry-after': '47' } },
+    }
+    expect(getServerErrorMessage(limited)).toBe(
+      'Too many requests. Try again in 47 seconds.'
+    )
+    expect(getServerErrorMessage({ response: { status: 429 } })).toBe(
+      'Too many requests'
+    )
+  })
+
   test('maps an Axios-shaped issuance limit to rolling-window guidance', () => {
     const message = getServerErrorMessageKey({
       response: { data: { code: 'AUTH_SESSION_ISSUANCE_LIMIT' } },

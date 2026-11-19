@@ -188,8 +188,25 @@ func GlobalAPIRateLimit() func(c *gin.Context) {
 }
 
 func CriticalRateLimit() func(c *gin.Context) {
+	return criticalIPRateLimit("CT")
+}
+
+// All interactive sign-in methods share a budget. Automatic session refreshes
+// and unrelated privileged operations must not consume a user's sign-in attempts.
+func LoginRateLimit() func(c *gin.Context) {
+	if !common.GetEnvOrDefaultBool("LOGIN_RATE_LIMIT_ENABLE", true) {
+		return defNext
+	}
+	return criticalIPRateLimit("CT:login")
+}
+
+func SessionRefreshRateLimit() func(c *gin.Context) {
+	return criticalIPRateLimit("CT:refresh")
+}
+
+func criticalIPRateLimit(mark string) func(c *gin.Context) {
 	if common.CriticalRateLimitEnable {
-		return rateLimitFactory(common.CriticalRateLimitNum, common.CriticalRateLimitDuration, "CT")
+		return rateLimitFactory(common.CriticalRateLimitNum, common.CriticalRateLimitDuration, mark)
 	}
 	return defNext
 }

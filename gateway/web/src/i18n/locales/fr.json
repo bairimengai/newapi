@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Too many requests. Try again in {{seconds}} seconds.": "Trop de requêtes. Réessayez dans {{seconds}} secondes.",
     "Channel monitor": "Suivi des canaux",
     "Abnormal requests": "Requêtes anormales",
     "Affected channels and models": "Canaux et modèles affectés",

@@ -217,6 +217,20 @@ export function getServerErrorMessage(
     if (message) return message
   }
   const status = getServerErrorStatus(value)
+  if (status === 429) {
+    for (const source of sources) {
+      const headers = isRecord(source.response) && source.response.headers
+      if (!isRecord(headers)) continue
+      const seconds = Number(headers['retry-after'] ?? headers['Retry-After'])
+      if (Number.isSafeInteger(seconds) && seconds > 0) {
+        return i18next.t(
+          'Too many requests. Try again in {{seconds}} seconds.',
+          { seconds }
+        )
+      }
+    }
+    return i18next.t('Too many requests')
+  }
   if (status === 304) return i18next.t('Content not modified!')
   if (status === 204) return i18next.t('Content not found.')
   for (const source of sources) {
