@@ -5,6 +5,7 @@ services:
     cpus: 1.0
     pids_limit: 256
     environment:
+      LOGIN_RATE_LIMIT_ENABLE: "false"
       SQL_MAX_OPEN_CONNS: "20"
       SQL_MAX_IDLE_CONNS: "5"
       NODE_NAME: newapi-rainyun-test

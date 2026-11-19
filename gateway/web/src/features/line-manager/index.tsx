@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ErrorState } from '@/components/error-state'
@@ -39,6 +40,8 @@ import type { ConfigRevision } from './types'
 
 export function LineManager() {
   const { t } = useTranslation()
+  const [advanced, setAdvanced] = useState(false)
+  const [tab, setTab] = useState('config')
   const client = useQueryClient()
   const config = useQuery({
     queryKey: ['line-manager', 'config'],
@@ -69,52 +72,70 @@ export function LineManager() {
     <SectionPageLayout stackActionsOnMobile>
       <SectionPageLayout.Title>{t('Line Manager')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
-        <Button render={<Link to='/line-monitor' />}>
-          {t('Channel monitor')}
-        </Button>
-        <Button variant='outline' render={<Link to='/channels' />}>
-          {t('Native channels')}
-        </Button>
         <Button
           variant='outline'
-          render={
-            <Link to='/usage-logs/$section' params={{ section: 'common' }} />
-          }
+          onClick={() => {
+            setAdvanced(!advanced)
+            setTab('config')
+          }}
         >
-          {t('Native usage logs')}
+          {advanced ? t('Quick operations') : t('Advanced')}
         </Button>
+        {advanced && (
+          <>
+            <Button render={<Link to='/line-monitor' />}>
+              {t('Channel monitor')}
+            </Button>
+            <Button variant='outline' render={<Link to='/channels' />}>
+              {t('Native channels')}
+            </Button>
+            <Button
+              variant='outline'
+              render={
+                <Link
+                  to='/usage-logs/$section'
+                  params={{ section: 'common' }}
+                />
+              }
+            >
+              {t('Native usage logs')}
+            </Button>
+          </>
+        )}
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
         <div className='space-y-4 pb-6'>
-          <div className='flex flex-wrap items-center gap-2 rounded-lg border p-3 text-sm'>
-            {status.data && (
-              <>
-                <Badge variant='outline'>
-                  {status.data.single_instance
-                    ? t('Single-instance deployment')
-                    : t('Cluster deployment')}
-                </Badge>
-                <Badge
-                  variant={status.data.ready ? 'secondary' : 'destructive'}
-                >
-                  {status.data.ready
-                    ? t('Routing ready')
-                    : t('Routing unavailable')}
-                </Badge>
-                <span className='text-muted-foreground'>{workerStatus}</span>
-              </>
-            )}
-            {status.isError && (
-              <span className='text-destructive'>
-                {t('Runtime status unavailable')}
-              </span>
-            )}
-            <span className='text-muted-foreground'>
-              {t(
-                'Native authentication, token accounting and model pricing are preserved.'
+          {advanced && (
+            <div className='flex flex-wrap items-center gap-2 rounded-lg border p-3 text-sm'>
+              {status.data && (
+                <>
+                  <Badge variant='outline'>
+                    {status.data.single_instance
+                      ? t('Single-instance deployment')
+                      : t('Cluster deployment')}
+                  </Badge>
+                  <Badge
+                    variant={status.data.ready ? 'secondary' : 'destructive'}
+                  >
+                    {status.data.ready
+                      ? t('Routing ready')
+                      : t('Routing unavailable')}
+                  </Badge>
+                  <span className='text-muted-foreground'>{workerStatus}</span>
+                </>
               )}
-            </span>
-          </div>
+              {status.isError && (
+                <span className='text-destructive'>
+                  {t('Runtime status unavailable')}
+                </span>
+              )}
+              <span className='text-muted-foreground'>
+                {t(
+                  'Native authentication, token accounting and model pricing are preserved.'
+                )}
+              </span>
+            </div>
+          )}
           {(config.isPending || channels.isPending) && <LoadingState />}
           {(config.isError || channels.isError) && (
             <ErrorState
@@ -128,26 +149,33 @@ export function LineManager() {
             />
           )}
           {config.data && channels.data && (
-            <Tabs defaultValue='config'>
-              <TabsList className='h-auto max-w-full flex-wrap justify-start'>
-                <TabsTrigger value='config'>{t('Configuration')}</TabsTrigger>
-                <TabsTrigger value='health'>{t('Health states')}</TabsTrigger>
-                <TabsTrigger value='traces'>{t('Request traces')}</TabsTrigger>
-                <TabsTrigger value='events'>{t('Events')}</TabsTrigger>
-                <TabsTrigger value='operations'>{t('Operations')}</TabsTrigger>
-                <TabsTrigger value='versions'>
-                  {t('Version history')}
-                </TabsTrigger>
-              </TabsList>
+            <Tabs value={tab} onValueChange={setTab}>
+              {advanced && (
+                <TabsList className='h-auto max-w-full flex-wrap justify-start'>
+                  <TabsTrigger value='config'>{t('Configuration')}</TabsTrigger>
+                  <TabsTrigger value='health'>{t('Health states')}</TabsTrigger>
+                  <TabsTrigger value='traces'>
+                    {t('Request traces')}
+                  </TabsTrigger>
+                  <TabsTrigger value='events'>{t('Events')}</TabsTrigger>
+                  <TabsTrigger value='operations'>
+                    {t('Operations')}
+                  </TabsTrigger>
+                  <TabsTrigger value='versions'>
+                    {t('Version history')}
+                  </TabsTrigger>
+                </TabsList>
+              )}
               <TabsContent
                 value='config'
                 className='space-y-4 pt-3'
                 keepMounted
               >
-                {status.data?.single_instance === false && (
+                {advanced && status.data?.single_instance === false && (
                   <ClusterProtocolPanel showProtocols={false} />
                 )}
                 <ConfigEditor
+                  compact={!advanced}
                   key={config.data.revision}
                   snapshot={config.data}
                   channels={channels.data}

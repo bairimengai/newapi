@@ -17,12 +17,29 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, redirect } from '@tanstack/react-router'
+import { z } from 'zod'
 
 import { LineMonitor } from '@/features/line-manager/monitor'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/_authenticated/line-monitor/')({
+  validateSearch: z.object({
+    tab: z
+      .enum([
+        'api-info',
+        'uptime',
+        'health',
+        'exceptions',
+        'traces',
+        'edit',
+        'events',
+        'operations',
+        'versions',
+      ])
+      .optional()
+      .catch(undefined),
+  }),
   beforeLoad: () => {
     const user = useAuthStore.getState().auth.user
     if (!user || user.role < ROLE.ADMIN) throw redirect({ to: '/403' })

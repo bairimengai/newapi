@@ -277,6 +277,8 @@ export const STATIC_I18N_KEYS = [
   'Per channel attempts',
   'Per line attempts',
   'Per model attempts',
+  'Skip failed models across channels for this request',
+  'After a retryable error, skip this upstream model name on all channels and fallback lines for the rest of the request.',
   'Priority chooses the preferred tier. Weight divides new requests within that tier; round-robin follows channel order.',
   'Probe interval (seconds)',
   'Probe now',

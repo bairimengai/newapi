@@ -31,6 +31,7 @@ type Session struct {
 	lineIndex     int
 	current       *lineState
 	counts        Counts
+	failedModels  map[string]bool
 	last          Target
 	inFlight      bool
 	written       bool
@@ -139,7 +140,7 @@ func (s *Session) Next(ctx context.Context) (Target, error) {
 		for ls.modelIndex < len(ls.models) {
 			m := ls.models[ls.modelIndex]
 			t := s.target(ls, *ch, m)
-			if s.counts.Candidates[CandidateKey(ch.ID, m.Name)] >= s.metadata.Budget.Candidate || (s.eligible != nil && !s.eligible(t)) {
+			if s.modelExhausted(ch.ID, m.Name) || (s.eligible != nil && !s.eligible(t)) {
 				ls.modelIndex++
 				continue
 			}
@@ -177,13 +178,17 @@ func (s *Session) target(ls *lineState, ch Channel, m Model) Target {
 	return Target{LineID: ls.line.ID, LineVersion: ls.line.Version, Alias: s.metadata.Alias, ChannelID: ch.ID, Model: m.Name, Priority: ch.Priority, Mode: ls.pool.Mode}
 }
 
+func (s *Session) modelExhausted(channelID int, model string) bool {
+	return s.failedModels[model] || s.counts.Candidates[CandidateKey(channelID, model)] >= s.metadata.Budget.Candidate
+}
+
 func (s *Session) availableModels(ls *lineState, ch Channel) []Model {
 	if !ch.Enabled || s.counts.Channels[ch.ID] >= s.metadata.Budget.Channel || (ls.pool.Mode == Weighted && ch.Weight == 0) {
 		return nil
 	}
 	models := []Model{}
 	for _, m := range ch.Models {
-		if !m.Enabled || s.counts.Candidates[CandidateKey(ch.ID, m.Name)] >= s.metadata.Budget.Candidate {
+		if !m.Enabled || s.modelExhausted(ch.ID, m.Name) {
 			continue
 		}
 		if s.eligible == nil || s.eligible(s.target(ls, ch, m)) {
@@ -299,6 +304,9 @@ func (s *Session) Record(result Result) error {
 	if result.Success || !result.Retryable {
 		s.done = ErrFinished
 		return nil
+	}
+	if s.failedModels != nil {
+		s.failedModels[s.last.Model] = true
 	}
 	if result.NextChannel {
 		s.current.channel = nil

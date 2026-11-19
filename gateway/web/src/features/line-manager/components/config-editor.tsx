@@ -49,9 +49,11 @@ import { BindingEditor, PolicyEditor } from './policy-editor'
 import { ProbeCostEditor } from './probe-cost-editor'
 import { QuickOperations } from './quick-operations'
 import { ReplaceCandidate } from './replace-candidate'
+import { RoutingDesk } from './routing-desk'
 import { ScopedPolicyEditor } from './scoped-policy-editor'
 
 export function ConfigEditor(props: {
+  compact?: boolean
   quickReplace?: boolean
   snapshot: ConfigRevision
   channels: NativeChannel[]
@@ -90,7 +92,10 @@ export function ConfigEditor(props: {
       result: await previewConfig(config),
       config,
     }),
-    onSuccess: setPreview,
+    onSuccess: (value) => {
+      setPreview(value)
+      if (props.compact) setNote(t('Quick operations'))
+    },
   })
   const publishMutation = useMutation({
     mutationFn: publishConfig,
@@ -147,54 +152,59 @@ export function ConfigEditor(props: {
     <FormProvider {...form}>
       <form onSubmit={onPreview} className='space-y-4'>
         {props.quickReplace && <ReplaceCandidate channels={props.channels} />}
-        <div className='flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3'>
-          <div className='flex flex-wrap items-center gap-2'>
-            <Badge variant='outline'>
-              {t('Revision')} {props.snapshot.revision}
-            </Badge>
-            {form.formState.isDirty && (
-              <Badge variant='secondary'>{t('Unpublished changes')}</Badge>
-            )}
-          </div>
-          <div className='flex flex-wrap gap-2'>
-            {!props.quickReplace && (
+        {props.compact && <RoutingDesk channels={props.channels} />}
+        {(!props.compact || form.formState.isDirty) && (
+          <div className='flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3'>
+            <div className='flex flex-wrap items-center gap-2'>
+              {!props.compact && (
+                <Badge variant='outline'>
+                  {t('Revision')} {props.snapshot.revision}
+                </Badge>
+              )}
+              {form.formState.isDirty && (
+                <Badge variant='secondary'>{t('Unpublished changes')}</Badge>
+              )}
+            </div>
+            <div className='flex flex-wrap gap-2'>
+              {!props.quickReplace && !props.compact && (
+                <Button
+                  type='button'
+                  variant='ghost'
+                  onClick={() => {
+                    setJson(JSON.stringify(form.getValues(), null, 2))
+                    setJsonError('')
+                    setJsonOpen(true)
+                  }}
+                >
+                  <Code2 aria-hidden='true' />
+                  {t('Advanced JSON')}
+                </Button>
+              )}
               <Button
                 type='button'
-                variant='ghost'
-                onClick={() => {
-                  setJson(JSON.stringify(form.getValues(), null, 2))
-                  setJsonError('')
-                  setJsonOpen(true)
-                }}
+                variant='outline'
+                disabled={reloadMutation.isPending}
+                onClick={() => setReload(true)}
               >
-                <Code2 aria-hidden='true' />
-                {t('Advanced JSON')}
+                {t('Reload published configuration')}
               </Button>
-            )}
-            <Button
-              type='button'
-              variant='outline'
-              disabled={reloadMutation.isPending}
-              onClick={() => setReload(true)}
-            >
-              {t('Reload published configuration')}
-            </Button>
-            <Button
-              type='button'
-              variant='outline'
-              disabled={!form.formState.isDirty}
-              onClick={() => setDiscard(true)}
-            >
-              {t('Discard draft')}
-            </Button>
-            <Button type='submit' disabled={previewMutation.isPending}>
-              <Eye aria-hidden='true' />
-              {previewMutation.isPending
-                ? t('Checking...')
-                : t('Preview and publish')}
-            </Button>
+              <Button
+                type='button'
+                variant='outline'
+                disabled={!form.formState.isDirty}
+                onClick={() => setDiscard(true)}
+              >
+                {t('Discard draft')}
+              </Button>
+              <Button type='submit' disabled={previewMutation.isPending}>
+                <Eye aria-hidden='true' />
+                {previewMutation.isPending
+                  ? t('Checking...')
+                  : t('Preview and publish')}
+              </Button>
+            </div>
           </div>
-        </div>
+        )}
         {validation.length > 0 && (
           <div
             role='alert'
@@ -210,7 +220,7 @@ export function ConfigEditor(props: {
             </ul>
           </div>
         )}
-        {!props.quickReplace && (
+        {!props.quickReplace && !props.compact && (
           <Tabs defaultValue='routes'>
             <TabsList className='h-auto max-w-full flex-wrap justify-start'>
               <TabsTrigger value='quick'>{t('Quick operations')}</TabsTrigger>

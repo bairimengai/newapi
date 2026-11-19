@@ -89,6 +89,7 @@ it('keeps pending gateway loading visible after saving a new configuration revis
       <RouterProvider router={router} />
     </QueryClientProvider>
   )
+  await userEvent.click(await screen.findByRole('button', { name: 'Advanced' }))
   expect(await screen.findByText('Cluster deployment')).toBeInTheDocument()
   expect(
     screen.queryByText('Single-instance deployment')

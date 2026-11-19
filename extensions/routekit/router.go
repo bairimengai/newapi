@@ -108,7 +108,11 @@ func (r *Router) Begin(req Request, eligible Eligibility) (*Session, error) {
 		}
 	}
 	visit(id)
-	return &Session{router: r, snapshot: snap, metadata: meta, eligible: eligible, lineIDs: ids, counts: Counts{Candidates: map[string]int{}, Channels: map[int]int{}, Lines: map[string]int{}}}, nil
+	session := &Session{router: r, snapshot: snap, metadata: meta, eligible: eligible, lineIDs: ids, counts: Counts{Candidates: map[string]int{}, Channels: map[int]int{}, Lines: map[string]int{}}}
+	if l.SkipFailedModels {
+		session.failedModels = make(map[string]bool)
+	}
+	return session, nil
 }
 
 // pickChannel updates global state only for the first selection on this line in

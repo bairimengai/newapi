@@ -204,6 +204,11 @@ function LineCard(props: {
               min={0}
             />
           </FieldGroup>
+          <ConfigToggle
+            name={`${path}.skip_failed_models`}
+            label='Skip failed models across channels for this request'
+            help='After a retryable error, skip this upstream model name on all channels and fallback lines for the rest of the request.'
+          />
         </FieldSet>
         <div className='flex items-center justify-between gap-2'>
           <h3 className='font-medium'>{t('Model alias pools')}</h3>

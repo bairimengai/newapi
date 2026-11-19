@@ -46,7 +46,11 @@ import { configSchema } from '../types'
 import { configFixture, nativeChannels } from './fixtures'
 
 const clients: QueryClient[] = []
-async function renderEditor(config = configFixture(), quickReplace = false) {
+async function renderEditor(
+  config = configFixture(),
+  quickReplace = false,
+  compact = false
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
@@ -57,8 +61,9 @@ async function renderEditor(config = configFixture(), quickReplace = false) {
         <ConfigEditor
           snapshot={{ revision: 7, config }}
           quickReplace={quickReplace}
+          compact={compact}
           channels={
-            quickReplace
+            quickReplace || compact
               ? [
                   ...nativeChannels,
                   { ...nativeChannels[0], id: 2, name: 'Backup' },
@@ -85,6 +90,86 @@ afterEach(() => {
 })
 
 describe('routing quick operations', () => {
+  it('disables a shared channel on just the selected line and keeps other candidates as fallbacks', async () => {
+    const config = configFixture()
+    const line = config.routing.lines[0]
+    const pool = line.pools[0]
+    pool.channels.push({
+      ...structuredClone(pool.channels[0]),
+      id: 2,
+      priority: 3,
+    })
+    line.pools.push({ ...structuredClone(pool), alias: 'b' })
+    config.routing.lines.push({ ...structuredClone(line), id: 'untouched' })
+    const original = structuredClone(config)
+    const preview = vi
+      .spyOn(api, 'post')
+      .mockResolvedValue({
+        data: { success: true, data: { impacts: [], warnings: [] } },
+      })
+    const user = await renderEditor(config, false, true)
+    const preferred = within(screen.getByRole('region', { name: 'a' }))
+    await user.click(
+      preferred.getByRole('button', { name: 'Prefer this channel' })
+    )
+    await user.click(
+      preferred.getAllByRole('button', {
+        name: 'Disable this channel in all pools of this line',
+      })[0]
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Preview and publish' })
+    )
+    await screen.findByRole('dialog')
+    const expected = original.routing.lines[0]
+    for (const p of expected.pools) p.channels[0].enabled = false
+    expected.pools[0].channels[1].priority = 11
+    expect(preview).toHaveBeenCalledWith('/api/line-manager/preview', {
+      config: original,
+    })
+  })
+  it('switches channel and model settings in one compact publication', async () => {
+    const config = configFixture()
+    const preview = vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: { impacts: [], warnings: [] } },
+    })
+    const publish = vi.spyOn(api, 'put').mockResolvedValue({
+      data: { success: true, data: { revision: 8, config } },
+    })
+    const user = await renderEditor(config, false, true)
+    expect(screen.queryByText('Advanced JSON')).not.toBeInTheDocument()
+    await user.selectOptions(screen.getByLabelText('Replace channel #1'), '2')
+    await user.click(
+      screen.getByRole('switch', { name: 'Candidate enabled #2' })
+    )
+    await user.click(screen.getByRole('button', { name: 'model-one' }))
+    await user.click(screen.getByRole('button', { name: 'Models' }))
+    fireEvent.change(screen.getByRole('textbox', { name: /Add models/ }), {
+      target: { value: 'other,other\nthird' },
+    })
+    await user.click(screen.getByRole('button', { name: 'Add model' }))
+    await user.click(
+      screen.getByRole('button', { name: 'Preview and publish' })
+    )
+    await user.click(
+      await screen.findByRole('button', { name: 'Publish configuration' })
+    )
+    expect(preview).toHaveBeenCalledTimes(1)
+    const changed = structuredClone(config)
+    const channel = changed.routing.lines[0].pools[0].channels[0]
+    channel.id = 2
+    channel.enabled = false
+    channel.models[0].enabled = false
+    channel.models.push(
+      { name: 'other', enabled: true },
+      { name: 'third', enabled: true }
+    )
+    expect(publish).toHaveBeenCalledWith('/api/line-manager/config', {
+      expected_revision: 7,
+      config: changed,
+      note: 'Quick operations',
+    })
+  })
   it('replaces only the selected pool slot before impact preview', async () => {
     const config = configFixture()
     const original = config.routing.lines[0].pools[0]
@@ -92,11 +177,9 @@ describe('routing quick operations', () => {
       ...structuredClone(original),
       alias: 'b',
     })
-    const preview = vi
-      .spyOn(api, 'post')
-      .mockResolvedValue({
-        data: { success: true, data: { impacts: [], warnings: [] } },
-      })
+    const preview = vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: { impacts: [], warnings: [] } },
+    })
     const publish = vi.spyOn(api, 'put')
     const user = await renderEditor(config, true)
     await user.selectOptions(

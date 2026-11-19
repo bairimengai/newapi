@@ -43,12 +43,13 @@ type Bindings struct {
 }
 
 type Line struct {
-	ID        string   `json:"id"`
-	Version   int64    `json:"version"`
-	Enabled   bool     `json:"enabled"`
-	Pools     []Pool   `json:"pools"`
-	Fallbacks []string `json:"fallbacks,omitempty"`
-	Budget    Budget   `json:"budget"`
+	ID               string   `json:"id"`
+	Version          int64    `json:"version"`
+	Enabled          bool     `json:"enabled"`
+	Pools            []Pool   `json:"pools"`
+	Fallbacks        []string `json:"fallbacks,omitempty"`
+	Budget           Budget   `json:"budget"`
+	SkipFailedModels bool     `json:"skip_failed_models,omitempty"`
 }
 
 type Pool struct {

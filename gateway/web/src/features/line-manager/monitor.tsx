@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { getRouteApi, Link } from '@tanstack/react-router'
 import { ArrowLeft, ChevronDown } from 'lucide-react'
 import { lazy, Suspense, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -32,7 +32,11 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ChannelsProvider } from '@/features/channels/components/channels-provider'
+import { ApiInfoPanel } from '@/features/dashboard/components/overview/api-info-panel'
+import { UptimePanel } from '@/features/dashboard/components/overview/uptime-panel'
+import { useDashboardContentVisibility } from '@/features/dashboard/hooks/use-status-data'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
@@ -57,6 +61,8 @@ const ChannelDrawer = lazy(async () => ({
 }))
 
 const views = {
+  'api-info': 'API Info',
+  uptime: 'Uptime',
   health: 'Affected channels and models',
   exceptions: 'Abnormal requests',
   traces: 'Rotation log',
@@ -67,16 +73,28 @@ const views = {
 } as const
 
 type MonitorView = 'overview' | keyof typeof views
+const monitorRoute = getRouteApi('/_authenticated/line-monitor/')
 
 export function LineMonitor() {
   const { t } = useTranslation()
   const client = useQueryClient()
   const user = useAuthStore((s) => s.auth.user)
   const [openedEditor, setOpenedEditor] = useState(false)
-  const [view, setView] = useState<MonitorView>('overview')
+  const { tab } = monitorRoute.useSearch()
+  const changeRoute = monitorRoute.useNavigate()
+  const visibility = useDashboardContentVisibility()
+  const hiddenTab =
+    (tab === 'api-info' && !visibility.apiInfo) ||
+    (tab === 'uptime' && !visibility.uptimeKuma)
+  const view = hiddenTab ? 'overview' : (tab ?? 'overview')
+  const mainView =
+    view === 'overview' || view === 'api-info' || view === 'uptime'
   const navigate = (next: MonitorView) => {
     if (next === 'edit') setOpenedEditor(true)
-    setView(next)
+    void changeRoute({
+      search: { tab: next === 'overview' ? undefined : next },
+      resetScroll: false,
+    })
   }
   const [create, setCreate] = useState(false)
   const config = useQuery({
@@ -106,10 +124,10 @@ export function LineMonitor() {
   return (
     <SectionPageLayout stackActionsOnMobile>
       <SectionPageLayout.Title>
-        {view === 'overview' ? t('Channel monitor') : t(views[view])}
+        {mainView ? t('Channel monitor') : t(views[view])}
       </SectionPageLayout.Title>
       <SectionPageLayout.Actions>
-        {view !== 'overview' && (
+        {!mainView && (
           <Button variant='outline' onClick={() => navigate('overview')}>
             <ArrowLeft />
             {t('Back to overview')}
@@ -171,13 +189,38 @@ export function LineMonitor() {
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
         <div className='min-w-0 space-y-4 pb-6'>
-          {view === 'overview' && (
-            <MonitorOverview
-              channels={channels}
-              onHealth={() => navigate('health')}
-              onRotation={() => navigate('traces')}
-              onExceptions={() => navigate('exceptions')}
-            />
+          {mainView && (
+            <Tabs value={view} onValueChange={(next) => navigate(next)}>
+              {(visibility.apiInfo || visibility.uptimeKuma) && (
+                <TabsList aria-label={t('Channel monitor')}>
+                  <TabsTrigger value='overview'>{t('Overview')}</TabsTrigger>
+                  {visibility.apiInfo && (
+                    <TabsTrigger value='api-info'>{t('API Info')}</TabsTrigger>
+                  )}
+                  {visibility.uptimeKuma && (
+                    <TabsTrigger value='uptime'>{t('Uptime')}</TabsTrigger>
+                  )}
+                </TabsList>
+              )}
+              <TabsContent value='overview'>
+                <MonitorOverview
+                  channels={channels}
+                  onHealth={() => navigate('health')}
+                  onRotation={() => navigate('traces')}
+                  onExceptions={() => navigate('exceptions')}
+                />
+              </TabsContent>
+              {visibility.apiInfo && (
+                <TabsContent value='api-info'>
+                  <ApiInfoPanel />
+                </TabsContent>
+              )}
+              {visibility.uptimeKuma && (
+                <TabsContent value='uptime'>
+                  <UptimePanel />
+                </TabsContent>
+              )}
+            </Tabs>
           )}
           {view === 'exceptions' && <TracePanel anomalies live />}
           {view === 'health' && (
@@ -206,7 +249,7 @@ export function LineMonitor() {
             </div>
           )}
           {view === 'traces' && <TracePanel live />}
-          {openedEditor && (
+          {(openedEditor || view === 'edit') && (
             <div hidden={view !== 'edit'}>
               {config.isPending || channels.isPending ? <LoadingState /> : null}
               {config.isError || channels.isError ? (

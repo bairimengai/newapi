@@ -67,6 +67,7 @@ export const lineSchema = z.object({
   enabled: z.boolean(),
   pools: z.array(poolSchema).min(1),
   fallbacks: z.array(z.string()).optional(),
+  skip_failed_models: z.boolean().optional(),
   budget: z.object({
     candidate: z.number().int().min(0),
     channel: z.number().int().min(0),

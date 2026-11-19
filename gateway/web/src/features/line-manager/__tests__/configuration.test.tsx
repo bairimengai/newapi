@@ -151,6 +151,11 @@ describe('line configuration editing', () => {
     }
     const user = userEvent.setup()
     render(<Harness />)
+    const skipFailed = screen.getByRole('checkbox', {
+      name: 'Skip failed models across channels for this request',
+    })
+    expect(skipFailed).not.toBeChecked()
+    await user.click(skipFailed)
     expect(
       screen.getAllByRole('button', { name: 'Move model up' })[0]
     ).toBeDisabled()
@@ -165,6 +170,9 @@ describe('line configuration editing', () => {
     await user.click(screen.getByRole('button', { name: 'Submit test form' }))
     await waitFor(() => expect(onSubmit).toHaveBeenCalled())
     const submitted = onSubmit.mock.calls[0][0] as Config
+    expect(configSchema.parse(submitted).routing.lines[0].skip_failed_models).toBe(
+      true
+    )
     expect(submitted.routing.lines[0].pools[0].alias).toBe('a')
     expect(
       submitted.routing.lines[0].pools[0].channels[0].models.map(

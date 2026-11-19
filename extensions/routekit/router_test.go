@@ -162,6 +162,30 @@ func TestNestedBudgetAndFallback(t *testing.T) {
 	}
 }
 
+func TestSkipFailedModelsAcrossChannelsAndFallbacks(t *testing.T) {
+	c := config(channel(1, "A"), channel(2, "A", "B"))
+	c.Lines[0].SkipFailedModels = true
+	c.Lines[0].Fallbacks = []string{"backup"}
+	backup := config(channel(3, "A", "B", "C")).Lines[0]
+	backup.ID = "backup"
+	c.Lines = append(c.Lines, backup)
+	r := router(t, c)
+	s := begin(t, r)
+	for i, want := range []string{"A", "B", "C"} {
+		v := next(t, s)
+		if v.Model != want || v.ChannelID != i+1 || v.Attempt != i+1 {
+			t.Fatalf("attempt %d: got %+v, want model %s on channel %d", i+1, v, want, i+1)
+		}
+		failure(t, s)
+	}
+	if _, err := s.Next(context.Background()); !errors.Is(err, ErrExhausted) {
+		t.Fatal(err)
+	}
+	if v := first(t, r); v.Model != "A" || v.ChannelID != 2 {
+		t.Fatalf("next request should be able to start on channel 2/A: %+v", v)
+	}
+}
+
 func TestCandidateAndChannelBudgetsDoNotResetAcrossLines(t *testing.T) {
 	c := config(channel(1, "x"))
 	c.Lines[0].Budget = Budget{Candidate: 2, Channel: 3, Line: 1, Total: 10}
