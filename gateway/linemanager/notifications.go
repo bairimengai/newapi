@@ -51,19 +51,20 @@ type NotificationCaseEvent struct {
 	CaseID     string `gorm:"index;size:64" json:"case_id"`
 }
 type Notification struct {
-	ID         uint64    `gorm:"primaryKey" json:"id"`
-	CaseID     string    `gorm:"index;size:64" json:"case_id"`
-	GroupID    string    `gorm:"size:64" json:"group_id"`
-	CreatedAt  int64     `json:"created_at"`
-	DueAt      int64     `gorm:"index" json:"due_at"`
-	Status     string    `gorm:"index;size:30" json:"status"`
-	EventCount int64     `json:"event_count"`
-	Tries      int       `json:"tries"`
-	LastError  string    `gorm:"type:text" json:"last_error"`
-	Recipients LargeText `json:"-"`
-	ResendOf   uint64    `json:"resend_of"`
-	ActorID    int       `json:"actor_id"`
-	Note       string    `gorm:"type:text" json:"note"`
+	SwitchDigest bool      `json:"switch_digest,omitempty"`
+	ID           uint64    `gorm:"primaryKey" json:"id"`
+	CaseID       string    `gorm:"index;size:64" json:"case_id"`
+	GroupID      string    `gorm:"size:64" json:"group_id"`
+	CreatedAt    int64     `json:"created_at"`
+	DueAt        int64     `gorm:"index" json:"due_at"`
+	Status       string    `gorm:"index;size:30" json:"status"`
+	EventCount   int64     `json:"event_count"`
+	Tries        int       `json:"tries"`
+	LastError    string    `gorm:"type:text" json:"last_error"`
+	Recipients   LargeText `json:"-"`
+	ResendOf     uint64    `json:"resend_of"`
+	ActorID      int       `json:"actor_id"`
+	Note         string    `gorm:"type:text" json:"note"`
 }
 type NotificationEvent struct {
 	ID             string `gorm:"primaryKey;size:64" json:"-"`
@@ -388,10 +389,81 @@ func (m *Manager) persistIncident(eventID string, incident Incident) error {
 	return m.enqueueSpool(traceSpoolEnvelope{Version: 2, Kind: "incident", EventID: eventID, CreatedAt: time.Now().Unix(), Incident: &incident, Recipients: incident.Recipients}, "")
 }
 
+type switchAttempts struct {
+	Previous *Attempt `json:"previous"`
+	Current  *Attempt `json:"current"`
+}
+
+var mailDescriptions = map[string]string{
+	"automatic_penalty": "触发自动处置", "no_backup": "请求无法继续重试", "recovered": "恢复探测通过",
+	"force_enabled": "已强制启用", "force_cancelled": "已取消强制启用", "force_expired": "强制启用已到期",
+	"manual_disable": "管理员停用", "manual_enable": "管理员启用", "statistics_restarted": "已重建统计窗口",
+	"probe_requested": "已发起探测", "request_switch": "请求换线",
+	"available": "可用", "deprioritized": "已降低优先级", "disabled": "已停用", "forced": "强制启用",
+	"instant_failure": "命中即时失败规则", "success_below_threshold": "成功率低于阈值", "failure_at_least_threshold": "失败率达到阈值",
+	"administrator_override": "管理员强制启用", "fresh_sample_epoch": "重新开始采样", "probe_success_threshold": "恢复探测达到成功条件",
+	"incomplete_window_discarded": "统计窗口不完整，已重新采样", "explicit_disable": "管理员停用", "administrator_enable": "管理员启用",
+	"output_tokens_below_minimum": "输出 token 数低于下限", "output_tokens_above_maximum": "输出 token 数超过上限",
+	"usage_unknown": "无法确认用量", "first_text_too_slow": "首段正文返回过慢", "empty_response": "回复为空",
+	"upstream_error": "上游返回错误", "caller_error": "调用方错误", "cancelled": "请求已取消", "insufficient_evidence": "缺少质量判定数据",
+	"all configured routes are exhausted": "可用候选已耗尽", "total attempt budget exhausted": "已用完本次请求的尝试次数",
+}
+
+func mailDescription(value string) string {
+	if label := mailDescriptions[value]; label != "" {
+		return label
+	}
+	return safeIncidentText(value)
+}
+
+func attemptMailFacts(a Attempt) string {
+	var facts []string
+	if a.UpstreamStatus > 0 {
+		facts = append(facts, fmt.Sprintf("上游 HTTP %d", a.UpstreamStatus))
+	}
+	if a.Status > 0 && a.Status != a.UpstreamStatus {
+		facts = append(facts, fmt.Sprintf("网关记录 HTTP %d", a.Status))
+	}
+	if a.ElapsedMS > 0 {
+		facts = append(facts, fmt.Sprintf("耗时 %d ms", a.ElapsedMS))
+	}
+	if a.QualityReason != "" {
+		facts = append(facts, mailDescription(a.QualityReason))
+	}
+	if a.ErrorCode != "" {
+		facts = append(facts, safeIncidentText(a.ErrorCode))
+	}
+	if a.Error != "" {
+		facts = append(facts, safeIncidentText(a.Error))
+	}
+	return strings.Join(facts, "，")
+}
+
+func mailCandidate(a Attempt) string {
+	var parts []string
+	if a.LineID != "" {
+		parts = append(parts, "线路 "+a.LineID)
+	}
+	if a.ChannelID > 0 {
+		channel := fmt.Sprintf("渠道 %d", a.ChannelID)
+		if a.ChannelName != "" {
+			channel += "（" + a.ChannelName + "）"
+		}
+		parts = append(parts, channel)
+	}
+	if a.Model != "" {
+		parts = append(parts, a.Model)
+	}
+	if len(parts) == 0 {
+		return "候选资料缺失"
+	}
+	return strings.Join(parts, " / ")
+}
+
 func incidentMail(incident Incident) (string, string) {
-	title := "【New API 线路管理】" + incident.Kind + " · " + incident.Key
+	title := "【New API 线路管理】" + mailDescription(incident.Kind) + " · " + incident.Key
 	var event healthkit.Event
-	body := "<p>事件：" + html.EscapeString(incident.Kind) + "</p><p>对象：" + html.EscapeString(incident.Key) + "</p>"
+	body := "<p>事件：" + html.EscapeString(mailDescription(incident.Kind)) + "</p><p>对象：" + html.EscapeString(incident.Key) + "</p>"
 	if common.UnmarshalJsonStr(string(incident.Detail), &event) == nil && event.Kind != "" {
 		comparison := "成功率 <"
 		numerator := event.Successes
@@ -399,9 +471,12 @@ func incidentMail(incident Incident) (string, string) {
 			comparison = "失败率 ≥"
 			numerator = event.Failures
 		}
-		body += fmt.Sprintf("<p>状态：%s → %s。原因：%s。</p><p>统计：成功 %d，失败 %d，有效样本 %d；判定 %s %.2f%%，本次分子 %d；最小样本 %d，窗口 %d 秒，规则版本 %d，状态代次 %d。</p>", html.EscapeString(string(event.Before)), html.EscapeString(string(event.After)), html.EscapeString(event.Reason), event.Successes, event.Failures, event.ValidSamples, comparison, event.Rule.Threshold*100, numerator, event.Rule.MinSamples, event.Rule.WindowSeconds, event.Rule.Version, event.Epoch)
+		body += fmt.Sprintf("<p>状态：%s → %s。原因：%s。</p><p>统计：成功 %d，失败 %d，有效样本 %d；判定 %s %.2f%%，本次分子 %d；最小样本 %d，窗口 %d 秒，规则版本 %d，状态代次 %d。</p>", html.EscapeString(mailDescription(string(event.Before))), html.EscapeString(mailDescription(string(event.After))), html.EscapeString(mailDescription(event.Reason)), event.Successes, event.Failures, event.ValidSamples, comparison, event.Rule.Threshold*100, numerator, event.Rule.MinSamples, event.Rule.WindowSeconds, event.Rule.Version, event.Epoch)
 		var detail healthIncidentDetail
 		if common.UnmarshalJsonStr(string(incident.Detail), &detail) == nil {
+			if len(detail.Affected) > 0 {
+				title = "【New API 线路管理】" + mailDescription(incident.Kind) + " · " + strings.Join(detail.Affected, "、")
+			}
 			body += "<p>当前配置引用范围：" + html.EscapeString(strings.Join(detail.Affected, "、")) + "。</p><p>" + html.EscapeString(detail.ResponseBoundary) + "</p>"
 			if detail.Recovery.Enabled {
 				body += fmt.Sprintf("<p>%s %02d:00–%02d:00，每 %d 秒安排一轮恢复检测，每个候选最多探测 %d 次。任一可用候选返回一次有效回复即可恢复本次探测的目标。冷却时间为 %d 秒。人工停用须由管理员解除。</p>", html.EscapeString(detail.Recovery.Timezone), detail.Recovery.StartHour, detail.Recovery.EndHour, detail.Recovery.IntervalSeconds, detail.Recovery.Attempts, event.Rule.CooldownSeconds)
@@ -414,17 +489,46 @@ func incidentMail(incident Incident) (string, string) {
 			Reason string `json:"reason"`
 		}
 		_ = common.UnmarshalJsonStr(string(incident.Detail), &detail)
-		body += "<p>升级告警：本请求已无可用备用候选。" + html.EscapeString(detail.Reason) + "</p>"
-	} else {
-		var detail struct {
-			Previous Attempt `json:"previous"`
-			Current  Attempt `json:"current"`
+		if detail.Reason != "" {
+			title = "【New API 线路管理】请求无法继续重试 · " + mailDescription(detail.Reason)
+			body += "<p>停止原因：" + html.EscapeString(mailDescription(detail.Reason)) + "</p>"
 		}
-		if common.UnmarshalJsonStr(string(incident.Detail), &detail) == nil {
-			body += fmt.Sprintf("<p>原候选：线路 %s / 渠道 %d / %s；第 %d 次尝试，HTTP %d，质量 %s，错误：%s。</p><p>实际切换至：线路 %s / 渠道 %d / %s；第 %d 次尝试，成功=%t，已写响应=%t，质量=%s。</p>", html.EscapeString(detail.Previous.LineID), detail.Previous.ChannelID, html.EscapeString(detail.Previous.Model), detail.Previous.Number, detail.Previous.Status, html.EscapeString(detail.Previous.Quality), html.EscapeString(safeIncidentText(detail.Previous.Error)), html.EscapeString(detail.Current.LineID), detail.Current.ChannelID, html.EscapeString(detail.Current.Model), detail.Current.Number, detail.Current.Success, detail.Current.ResponseWritten, html.EscapeString(detail.Current.Quality))
+	} else if incident.Kind == "request_switch" {
+		var detail switchAttempts
+		if common.UnmarshalJsonStr(string(incident.Detail), &detail) == nil && detail.Previous != nil && detail.Current != nil {
+			from, to := mailCandidate(*detail.Previous), mailCandidate(*detail.Current)
+			outcome := "切换后本次尝试失败"
+			if detail.Current.Success {
+				outcome = "切换后本次尝试成功"
+			}
+			title = "【New API 线路管理】" + outcome + " · " + from + " → " + to
+			body = "<p>" + outcome + "</p>"
+			if detail.Previous.Alias != "" {
+				body += "<p>请求模型：" + html.EscapeString(detail.Previous.Alias) + "</p>"
+			}
+			for _, row := range []struct {
+				label string
+				step  *Attempt
+			}{{"原候选", detail.Previous}, {"切换至", detail.Current}} {
+				body += "<p>" + row.label + "：" + html.EscapeString(mailCandidate(*row.step))
+				if row.step.Number > 0 {
+					body += fmt.Sprintf("（第 %d 次尝试）", row.step.Number)
+				}
+				if facts := attemptMailFacts(*row.step); facts != "" {
+					body += "<br>" + html.EscapeString(facts)
+				}
+				body += "</p>"
+			}
+		} else {
+			title = "【New API 线路管理】请求换线 · 尝试详情缺失"
+			body = "<p>已记录换线，缺少完整的候选或结果信息。</p>"
 		}
 	}
-	body += "<p>请求标识：" + html.EscapeString(incident.RequestID) + "。请登录管理后台查看完整尝试日志、影响模型及恢复状态。该通知不包含直接启用链接。</p>"
+	if incident.RequestID != "" {
+		body += "<p>请求标识：" + html.EscapeString(incident.RequestID) + "</p>"
+	}
+	title = strings.Join(strings.Fields(title), " ")
+
 	return title, body
 }
 
@@ -577,27 +681,38 @@ func (m *Manager) queueNotificationsContext(ctx context.Context, now time.Time) 
 					}
 					var notification Notification
 					err = gorm.ErrRecordNotFound
-					if event.Kind != "no_backup" && event.Tries == 0 {
-						err = tx.Where("case_id = ? AND group_id = ? AND status = ? AND tries = 0 AND due_at > ? AND recipients = ? AND resend_of = 0", item.ID, group.ID, "pending", now.Unix(), string(encoded)).Order("id DESC").First(&notification).Error
+					switchDigest := event.Kind == "request_switch"
+					scope := tx.Model(&Notification{}).Where("case_id = ? AND group_id = ?", item.ID, group.ID)
+					if switchDigest {
+						scope = scope.Where("switch_digest = ?", true)
+					} else {
+						scope = scope.Where("(switch_digest = ? OR switch_digest IS NULL)", false)
+					}
+					if event.Kind != "no_backup" && event.Tries == 0 && event.Delivery != "sending" {
+						err = scope.Session(&gorm.Session{}).Where("status = ? AND tries = 0 AND due_at > ? AND recipients = ? AND resend_of = 0", "pending", now.Unix(), string(encoded)).Order("id DESC").First(&notification).Error
 					}
 					if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 						return err
 					}
 					if errors.Is(err, gorm.ErrRecordNotFound) {
-						var previous int64
-						if err = tx.Model(&Notification{}).Where("case_id = ? AND group_id = ?", item.ID, group.ID).Count(&previous).Error; err != nil {
-							return err
-						}
 						due := now.Unix()
-						if previous > 0 && event.Kind != "no_backup" {
-							due = now.Add(time.Duration(window) * time.Second).Unix()
+						if switchDigest {
+							due = now.Add(time.Duration(max(window, 3600)) * time.Second).Unix()
+						} else if event.Kind != "no_backup" {
+							var previous int64
+							if err = scope.Count(&previous).Error; err != nil {
+								return err
+							}
+							if previous > 0 {
+								due = now.Add(time.Duration(window) * time.Second).Unix()
+							}
 						}
 						// Preserve the old outbox's retry budget and cooldown on upgrade.
 						// Its pre-upgrade attempts have no invented per-attempt history.
 						if event.Tries > 0 || event.Delivery == "sending" {
 							due = max(due, event.NextAttempt)
 						}
-						notification = Notification{CaseID: item.ID, GroupID: group.ID, CreatedAt: now.Unix(), DueAt: due, Status: "pending", Recipients: LargeText(encoded), Tries: event.Tries, LastError: event.LastError}
+						notification = Notification{SwitchDigest: switchDigest, CaseID: item.ID, GroupID: group.ID, CreatedAt: now.Unix(), DueAt: due, Status: "pending", Recipients: LargeText(encoded), Tries: event.Tries, LastError: event.LastError}
 					}
 					notification.EventCount++
 					if err = tx.Save(&notification).Error; err != nil {
@@ -676,40 +791,91 @@ func activeNotificationRecipients(cfg NotificationsConfig, notification Notifica
 }
 
 func notificationMail(notification Notification, events []Incident) (string, string) {
-	title, body := incidentMail(events[0])
-	if len(events) > 1 {
-		title = "【New API 线路管理】事故汇总 · " + events[0].Key
-	}
+	latest := events[len(events)-1]
+	title, body := incidentMail(latest)
 	counts := map[string]int{}
-	rescued, failed := 0, 0
+	routes := map[string]int{}
+	succeeded, failed, unknown := 0, 0, 0
+	start, end := latest.CreatedAt, latest.CreatedAt
 	for _, event := range events {
-		counts[event.Kind]++
-		if event.Kind == "request_switch" {
-			var detail struct {
-				Current Attempt `json:"current"`
-			}
-			_ = common.UnmarshalJsonStr(string(event.Detail), &detail)
-			if detail.Current.Success {
-				rescued++
-			} else {
-				failed++
+		counts[mailDescription(event.Kind)]++
+		start, end = min(start, event.CreatedAt), max(end, event.CreatedAt)
+		if event.Kind != "request_switch" {
+			continue
+		}
+		var d switchAttempts
+		if common.UnmarshalJsonStr(string(event.Detail), &d) != nil || d.Current == nil || d.Previous == nil {
+			unknown++
+			continue
+		}
+		result := "尝试失败"
+		if d.Current.Success {
+			succeeded++
+			result = "尝试成功"
+		} else {
+			failed++
+		}
+		routes[mailCandidate(*d.Previous)+" → "+mailCandidate(*d.Current)+"（"+result+"）"]++
+	}
+	const layout = "2006-01-02 15:04:05"
+	zone := time.FixedZone("UTC+8", 8*3600)
+	period := time.Unix(start, 0).In(zone).Format(layout)
+	if end != start {
+		period += " 至 " + time.Unix(end, 0).In(zone).Format(layout)
+	}
+	var summary strings.Builder
+	fmt.Fprintf(&summary, "<p>事件时间（UTC+8）：%s</p>", period)
+	if len(events) > 1 {
+		keys := make([]string, 0, len(counts))
+		for k := range counts {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		var labels []string
+		for _, k := range keys {
+			labels = append(labels, fmt.Sprintf("%s %d 次", k, counts[k]))
+		}
+		title = "【New API 线路管理】" + strings.Join(labels, "，")
+		if len(routes) == 1 && len(counts) == 1 {
+			for route := range routes {
+				title += " · " + strings.Join(strings.Fields(route), " ")
 			}
 		}
+		fmt.Fprintf(&summary, "<p>%s</p>", html.EscapeString(strings.Join(labels, "，")))
+		if switches := succeeded + failed + unknown; switches > 0 {
+			fmt.Fprintf(&summary, "<p>换线后的尝试：成功 %d 次，失败 %d 次", succeeded, failed)
+			if unknown > 0 {
+				fmt.Fprintf(&summary, "，结果缺失 %d 次", unknown)
+			}
+			summary.WriteString("。</p>")
+			keys = keys[:0]
+			for route := range routes {
+				keys = append(keys, route)
+			}
+			slices.SortFunc(keys, func(a, b string) int {
+				if routes[a] != routes[b] {
+					return routes[b] - routes[a]
+				}
+				return strings.Compare(a, b)
+			})
+			if len(keys) > 0 {
+				summary.WriteString("<p>按发生次数排序的换线路径：</p><ul>")
+				for _, k := range keys[:min(5, len(keys))] {
+					fmt.Fprintf(&summary, "<li>%d 次：%s</li>", routes[k], html.EscapeString(k))
+				}
+				summary.WriteString("</ul>")
+				if len(keys) > 5 {
+					fmt.Fprintf(&summary, "<p>另有 %d 种路径，可在后台查看。</p>", len(keys)-5)
+				}
+			}
+		}
+		summary.WriteString("<p><b>最近记录的事件</b></p>")
 	}
-	keys := make([]string, 0, len(counts))
-	for key := range counts {
-		keys = append(keys, key)
+	if r := []rune(title); len(r) > 140 {
+		title = string(r[:139]) + "…"
 	}
-	slices.Sort(keys)
-	var summary strings.Builder
-	for _, kind := range keys {
-		fmt.Fprintf(&summary, "<li>%s：%d</li>", html.EscapeString(kind), counts[kind])
-	}
-	body = fmt.Sprintf("<p>事故 %s；通知 %d；本封涵盖 %d 条完整事件。SMTP 接受不等于已读；确认丢失后的重试可能重复。</p><ul>%s</ul><p>实际换线后的该次尝试：成功 %d，失败 %d；不代表最终请求结果。完整事件始终保留在后台。</p>", html.EscapeString(notification.CaseID), notification.ID, len(events), summary.String(), rescued, failed) + body
-	if len(events) > 1 {
-		_, last := incidentMail(events[len(events)-1])
-		body += "<hr><p>窗口内最后事件：</p>" + last
-	}
+	body = summary.String() + body + fmt.Sprintf("<p>后台通知编号：%d</p>", notification.ID)
+
 	return title, body
 }
 
@@ -812,6 +978,33 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 		return err
 	}
 	subject, body := notificationMail(item, events)
+	latest := events[len(events)-1]
+	if latest.RequestID != "" && (latest.Kind == "request_switch" || latest.Kind == "no_backup") {
+		var trace Trace
+		result := db.Select("status", "attempts_count", "complete_ms").Where("id = ?", latest.RequestID).Limit(1).Find(&trace)
+		final := "尚无可确认的最终结果"
+		if result.Error == nil && result.RowsAffected == 1 {
+			switch trace.Status {
+			case "success":
+				final = "请求成功"
+			case "failed":
+				final = "请求失败"
+			case "cancelled":
+				final = "请求已取消"
+			case "interrupted":
+				final = "响应已中断"
+			case "running":
+				final = "请求仍在处理中"
+			}
+			if trace.Status != "running" && trace.AttemptsCount > 0 {
+				final += fmt.Sprintf("，共尝试 %d 次", trace.AttemptsCount)
+			}
+			if trace.CompleteMS > 0 {
+				final += fmt.Sprintf("，总耗时 %d ms", trace.CompleteMS)
+			}
+		}
+		body += "<p>上述请求在网关的最终记录：" + final + "。</p>"
+	}
 	cancel()
 	sendErr := send(subject, strings.Join(recipients, ";"), body)
 	status, lastError, deliveryStatus := "smtp_accepted", "", "smtp_accepted"
@@ -879,7 +1072,7 @@ func (m *Manager) ResendNotification(id uint64, actorID int, requestID, note str
 			return errors.New("notification is already queued or sending")
 		}
 		now := time.Now().Unix()
-		result = Notification{CaseID: source.CaseID, GroupID: source.GroupID, CreatedAt: now, DueAt: now, Status: "pending", EventCount: source.EventCount, Recipients: source.Recipients, ResendOf: id, ActorID: actorID, Note: safeIncidentText(note)}
+		result = Notification{SwitchDigest: source.SwitchDigest, CaseID: source.CaseID, GroupID: source.GroupID, CreatedAt: now, DueAt: now, Status: "pending", EventCount: source.EventCount, Recipients: source.Recipients, ResendOf: id, ActorID: actorID, Note: safeIncidentText(note)}
 		if err = tx.Create(&result).Error; err != nil {
 			return err
 		}

@@ -107,7 +107,7 @@ export function NotificationSettings() {
           'Email uses the existing native SMTP settings. Saving subscriptions does not send a test email.'
         )}{' '}
         {t(
-          'Empty subscriptions include all events. The first alert is immediate; later events are merged without deleting evidence. Zero merge window or rate uses the server defaults (300 seconds / 10 per minute).'
+          'Empty subscriptions include all events. Request switches are summarized per incident and recipient group over at least one hour. Other alerts use the configured merge window. Zero uses the defaults (300 seconds / 10 emails per minute).'
         )}
       </p>
       <div className='flex items-center justify-between gap-2'>

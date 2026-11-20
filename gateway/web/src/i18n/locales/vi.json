@@ -8116,7 +8116,7 @@
     "Each delivery attempt is retained separately from the original incident events.": "Each delivery attempt is retained separately from the original incident events.",
     "Email alerts disabled": "Email alerts disabled",
     "Email alerts enabled": "Email alerts enabled",
-    "Empty subscriptions include all events. The first alert is immediate; later events are merged without deleting evidence. Zero merge window or rate uses the server defaults (300 seconds / 10 per minute).": "Empty subscriptions include all events. The first alert is immediate; later events are merged without deleting evidence. Zero merge window or rate uses the server defaults (300 seconds / 10 per minute).",
+    "Empty subscriptions include all events. Request switches are summarized per incident and recipient group over at least one hour. Other alerts use the configured merge window. Zero uses the defaults (300 seconds / 10 emails per minute).": "Empty subscriptions include all events. Request switches are summarized per incident and recipient group over at least one hour. Other alerts use the configured merge window. Zero uses the defaults (300 seconds / 10 emails per minute).",
     "Enable diagnostic expiry": "Enable diagnostic expiry",
     "Enable notification group": "Enable notification group",
     "Enable scoped policies": "Enable scoped policies",

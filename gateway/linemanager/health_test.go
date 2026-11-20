@@ -116,12 +116,14 @@ func TestFaultSwitchMailRecordAndEscaping(t *testing.T) {
 	var records []Incident
 	require.NoError(t, m.db.Find(&records).Error)
 	require.Len(t, records, 1)
-	_, body := incidentMail(records[0])
+	subject, body := incidentMail(records[0])
+	assert.Contains(t, subject, "渠道 1 / <old> → 渠道 2 / new")
+	assert.Contains(t, body, "HTTP 503")
 	assert.NotContains(t, body, "<old>")
 	assert.NotContains(t, body, "topsecret")
 	assert.NotContains(t, body, "sk-secretlongtoken")
 	assert.Contains(t, body, "&lt;old&gt;")
-	assert.Contains(t, body, "成功=true")
+	assert.Contains(t, body, "切换后本次尝试成功")
 	previous.Success = true
 	m.RecordSwitch("r-2", previous, current)
 	var count int64

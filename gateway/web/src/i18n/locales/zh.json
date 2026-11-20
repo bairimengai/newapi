@@ -8161,7 +8161,7 @@
     "Each delivery attempt is retained separately from the original incident events.": "逐次投递记录与原始故障事件分别保留。",
     "Email alerts disabled": "邮件预警已关闭",
     "Email alerts enabled": "邮件预警已开启",
-    "Empty subscriptions include all events. The first alert is immediate; later events are merged without deleting evidence. Zero merge window or rate uses the server defaults (300 seconds / 10 per minute).": "订阅留空表示全部事件。首次预警立即发送，后续事件合并通知但保留全部记录。合并时长或频率填 0 时使用服务端默认值（300 秒／每分钟 10 封）。",
+    "Empty subscriptions include all events. Request switches are summarized per incident and recipient group over at least one hour. Other alerts use the configured merge window. Zero uses the defaults (300 seconds / 10 emails per minute).": "订阅留空会接收全部事件。请求换线按事故和收件组汇总，每个汇总窗口至少一小时。其他告警沿用原合并规则。窗口或频率填 0 时使用默认值（300 秒／每分钟 10 封）。",
     "Enable diagnostic expiry": "启用诊断日志到期清理",
     "Enable notification group": "启用通知组",
     "Enable scoped policies": "启用局部规则",

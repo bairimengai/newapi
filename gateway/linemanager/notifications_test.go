@@ -137,6 +137,7 @@ func enableTestNotifications(t *testing.T, m *Manager) {
 	snapshot := m.Snapshot()
 	snapshot.Config.Notifications.Enabled = true
 	snapshot.Config.Notifications.Recipients = []string{"ops@example.invalid"}
+	snapshot.Config.Notifications.Events = notificationEventKinds
 	_, err := m.Publish(snapshot.Revision, snapshot.Config, 1, "local notification fixture")
 	require.NoError(t, err)
 }
@@ -156,7 +157,7 @@ func TestNotificationsMergeWithoutRemovingEvidenceAndEscalate(t *testing.T) {
 	enableTestNotifications(t, m)
 	now := time.Unix(1900000000, 0)
 	for range 6 {
-		addTestIncident(t, m, now, "request_switch", "model:1:ExactModel", 4, 2)
+		addTestIncident(t, m, now, "probe_requested", "model:1:ExactModel", 4, 2)
 	}
 	require.NoError(t, m.queueNotifications(now))
 	var notifications []Notification
@@ -173,9 +174,9 @@ func TestNotificationsMergeWithoutRemovingEvidenceAndEscalate(t *testing.T) {
 		version   int64
 	}{
 		{"no_backup", "model:1:ExactModel", 4, 2},
-		{"request_switch", "model:1:exactmodel", 4, 2},
-		{"request_switch", "model:1:ExactModel", 4, 3},
-		{"request_switch", "model:1:ExactModel", 8, 2},
+		{"probe_requested", "model:1:exactmodel", 4, 2},
+		{"probe_requested", "model:1:ExactModel", 4, 3},
+		{"probe_requested", "model:1:ExactModel", 8, 2},
 	} {
 		addTestIncident(t, m, now, fixture.kind, fixture.key, fixture.epoch, fixture.version)
 	}
@@ -248,13 +249,13 @@ func TestNotificationDeliveryRetriesResendsAndRevokedRecipients(t *testing.T) {
 	m := testHealthManager(t)
 	enableTestNotifications(t, m)
 	now := time.Unix(1900000000, 0)
-	addTestIncident(t, m, now, "request_switch", "model:1:m", 1, 2)
+	addTestIncident(t, m, now, "probe_requested", "model:1:m", 1, 2)
 	require.NoError(t, m.queueNotifications(now))
 	sends := 0
 	send := func(subject, to, body string) error {
 		sends++
 		assert.Equal(t, "ops@example.invalid", to)
-		assert.Contains(t, body, "SMTP 接受不等于已读")
+		assert.Contains(t, body, "事件时间（UTC+8）")
 		if sends == 1 {
 			return errors.New("SMTP failed Bearer supersecret sk-123456789")
 		}
@@ -349,18 +350,18 @@ func verifyNotificationDatabaseContract(t *testing.T, m *Manager) {
 	require.NoError(t, m.db.First(&link, "incident_id = ?", first.ID).Error)
 	var items []Notification
 	require.NoError(t, m.db.Where("case_id = ?", link.CaseID).Order("id ASC").Find(&items).Error)
-	require.Len(t, items, 2)
-	assert.EqualValues(t, 1, items[0].EventCount)
-	assert.EqualValues(t, 1, items[1].EventCount)
+	require.Len(t, items, 1)
+	assert.EqualValues(t, 2, items[0].EventCount)
+	assert.Equal(t, now.Add(time.Hour).Unix(), items[0].DueAt)
 	require.NoError(t, Migrate(m.db))
 	require.NoError(t, m.queueNotifications(now))
 	var count int64
 	require.NoError(t, m.db.Model(&Notification{}).Where("case_id = ?", link.CaseID).Count(&count).Error)
-	assert.EqualValues(t, 2, count)
+	assert.EqualValues(t, 1, count)
 	// Restrict older fixture notifications so this verifies a specific SMTP
 	// claim/ack transaction without involving any configured external mailbox.
-	require.NoError(t, m.db.Model(&Notification{}).Where("id <> ? AND status = ?", items[0].ID, "pending").Update("due_at", now.Add(time.Hour).Unix()).Error)
-	require.NoError(t, m.deliverNotification(now, func(_, to, _ string) error { assert.Equal(t, "ops@example.invalid", to); return nil }))
+	require.NoError(t, m.db.Model(&Notification{}).Where("id <> ? AND status = ?", items[0].ID, "pending").Update("due_at", now.Add(2*time.Hour).Unix()).Error)
+	require.NoError(t, m.deliverNotification(now.Add(time.Hour), func(_, to, _ string) error { assert.Equal(t, "ops@example.invalid", to); return nil }))
 	require.NoError(t, m.db.First(&items[0], items[0].ID).Error)
 	assert.Equal(t, "smtp_accepted", items[0].Status)
 	resend, err := m.ResendNotification(items[0].ID, 1, "matrix-resend", "")
@@ -386,4 +387,54 @@ func verifyNotificationDatabaseContract(t *testing.T, m *Manager) {
 	require.NoError(t, m.db.Model(&NotificationCase{}).Where("id = ?", link.CaseID).Update("details_expired", true).Error)
 	_, err = m.ResendNotification(items[0].ID, 1, "matrix-expired-resend", "")
 	require.ErrorContains(t, err, "expired")
+}
+
+func TestSwitchMailDigestPreservesAllEventsSubscription(t *testing.T) {
+	m := testHealthManager(t)
+	enableTestNotifications(t, m)
+	now := time.Now()
+	cfg := m.Snapshot()
+	cfg.Config.Notifications.Events = []string{"no_backup"}
+	_, err := m.Publish(cfg.Revision, cfg.Config, 1, "default events")
+	require.NoError(t, err)
+	assert.Equal(t, "disabled", addTestIncident(t, m, now, "request_switch", "route_candidate:abc", 1, 2).Delivery)
+	cfg = m.Snapshot()
+	cfg.Config.Notifications.Events = nil
+	_, err = m.Publish(cfg.Revision, cfg.Config, 1, "subscribe")
+	require.NoError(t, err)
+	for range 30 {
+		addTestIncident(t, m, now, "request_switch", "route_candidate:abc", 1, 2)
+	}
+	addTestIncident(t, m, now, "no_backup", "route_candidate:abc", 1, 2)
+	require.NoError(t, m.queueNotifications(now))
+	var items []Notification
+	require.NoError(t, m.db.Order("id ASC").Find(&items).Error)
+	require.Len(t, items, 2)
+	assert.EqualValues(t, 30, items[0].EventCount)
+	assert.Equal(t, now.Add(time.Hour).Unix(), items[0].DueAt)
+	assert.Equal(t, now.Unix(), items[1].DueAt)
+	events, err := m.notificationEvents(items[0].ID)
+	require.NoError(t, err)
+	subject, body := notificationMail(items[0], events)
+	assert.Contains(t, subject, "换线 30 次")
+	assert.NotContains(t, subject, "route_candidate")
+	assert.Contains(t, body, "渠道 1")
+	assert.Contains(t, body, "渠道 2")
+	assert.Contains(t, body, "成功 30 次")
+	require.NoError(t, m.db.Create(&Trace{ID: "fixture", Status: "failed", AttemptsCount: 3, CompleteMS: 4200}).Error)
+	// A successful fallback attempt can precede a terminal error. Include both pieces of evidence.
+	var subjects []string
+	send := func(title, to, html string) error {
+		subjects = append(subjects, title)
+		assert.Contains(t, html, "上述请求在网关的最终记录：请求失败，共尝试 3 次，总耗时 4200 ms")
+		return nil
+	}
+	require.NoError(t, m.deliverNotification(now.Add(time.Hour), send))
+	require.NoError(t, m.deliverNotification(now.Add(time.Hour), send))
+	require.Len(t, subjects, 2)
+	assert.Contains(t, subjects[1], "换线 30 次")
+	cfg.Config.Notifications.Events = []string{"no_backup"}
+	_, selected, err := activeNotificationRecipients(cfg.Config.Notifications, items[0], events)
+	require.NoError(t, err)
+	assert.Empty(t, selected)
 }
