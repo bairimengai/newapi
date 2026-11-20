@@ -20,6 +20,7 @@ services:
       - "127.0.0.1:${NEWAPI_SECONDARY_PORT:-3002}:3000"
     environment: &cluster_environment
       SQL_DSN: "newapi:${MYSQL_PASSWORD:?Generate deploy/.env first}@tcp(mysql:3306)/newapi?charset=utf8mb4&parseTime=True&loc=Local"
+      CONVERSATION_LOG_TTL_MINUTES: ${CONVERSATION_LOG_TTL_MINUTES:-0}
       REDIS_CONN_STRING: "redis://:${REDIS_PASSWORD:?Generate deploy/.env first}@redis:6379/0"
       SESSION_SECRET: ${SESSION_SECRET:?Generate deploy/.env first}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}

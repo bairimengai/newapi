@@ -317,6 +317,11 @@ it('shows mapped model names in full when inspecting a mobile model badge', asyn
       },
     ],
   })
+  expect(
+    screen.getByText(
+      'Upstream Model: provider-production-mapped-model-with-a-long-name'
+    )
+  ).toBeVisible()
   await user.click(screen.getByRole('button', { name: `Model: ${longName}` }))
   const dialog = await screen.findByRole('dialog', { name: 'Model' })
   expect(within(dialog).getByText('Actual Model')).toBeVisible()

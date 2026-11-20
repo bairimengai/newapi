@@ -16,12 +16,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Check, Copy, Plus, Settings2 } from 'lucide-react'
+import { Copy, Plus, Settings2 } from 'lucide-react'
 import { useId, useState } from 'react'
 import { useFormContext, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import { Input } from '@/components/ui/input'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
@@ -38,6 +43,8 @@ import {
   type Pool,
   type RouteChannel,
 } from '../types'
+import { CandidateModelChips } from './candidate-model-chips'
+import { AttemptBudget } from './line-editor'
 
 export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
   const { t } = useTranslation()
@@ -184,6 +191,18 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
             </Button>
           </div>
         )}
+        {line && (
+          <Collapsible key={line.id}>
+            <CollapsibleTrigger
+              render={<Button type='button' variant='outline' />}
+            >
+              {t('Attempt budget')}
+            </CollapsibleTrigger>
+            <CollapsibleContent className='pt-2'>
+              <AttemptBudget path={linePath} />
+            </CollapsibleContent>
+          </Collapsible>
+        )}
         {!line && !adding && (
           <Button
             type='button'
@@ -287,6 +306,35 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
                           })
                       : undefined
                   }
+                  onRemoveModel={(name) => {
+                    const overrides = form.getValues('policies.overrides')
+                    const retained = overrides?.filter(
+                      (rule) =>
+                        !(
+                          rule.scope === 'candidate' &&
+                          rule.line_id === line.id &&
+                          rule.alias === pool.alias &&
+                          rule.channel_id === member.id &&
+                          rule.model === name
+                        )
+                    )
+                    if (retained && retained.length !== overrides?.length) {
+                      form.setValue('policies.overrides', retained, {
+                        shouldDirty: true,
+                      })
+                    }
+                    updatePool(pi, {
+                      ...pool,
+                      channels: pool.channels.map((c, i) =>
+                        i === ci
+                          ? {
+                              ...c,
+                              models: c.models.filter((m) => m.name !== name),
+                            }
+                          : c
+                      ),
+                    })
+                  }}
                   onPrefer={() => {
                     const top = Math.max(
                       ...pool.channels
@@ -331,12 +379,14 @@ function ChannelRow({
   channels,
   onChange,
   onPrefer,
+  onRemoveModel,
   disableAcrossLine,
 }: {
   member: RouteChannel
   pool: Pool
   channels: NativeChannel[]
   onChange: (value: RouteChannel) => void
+  onRemoveModel: (name: string) => void
   onPrefer: () => void
   disableAcrossLine?: () => void
 }) {
@@ -433,31 +483,31 @@ function ChannelRow({
           {t('Models')}
         </Button>
       </div>
-      <div className='flex flex-wrap gap-2'>
-        {member.models.map((m, i) => (
-          <Button
-            type='button'
-            size='sm'
-            key={m.name}
-            variant={m.enabled ? 'secondary' : 'outline'}
-            className='h-auto min-h-8 max-w-full break-all whitespace-normal'
-            aria-pressed={m.enabled}
-            onClick={() =>
+      <CandidateModelChips
+        member={member}
+        onChange={onChange}
+        onRemove={onRemoveModel}
+      />
+      {(editing || !member.models.length) && (
+        <div id={id} className='space-y-2 border-t pt-3'>
+          <NativeSelect
+            aria-label={t('Model scheduling')}
+            value={member.model_mode}
+            onChange={(event) =>
               onChange({
                 ...member,
-                models: member.models.map((item, j) =>
-                  i === j ? { ...item, enabled: !item.enabled } : item
-                ),
+                model_mode:
+                  event.target.value === 'priority' ? 'priority' : 'rotate',
               })
             }
           >
-            {m.enabled && <Check aria-hidden='true' />}
-            {m.name}
-          </Button>
-        ))}
-      </div>
-      {(editing || !member.models.length) && (
-        <div id={id} className='space-y-2 border-t pt-3'>
+            <NativeSelectOption value='priority'>
+              {t('Always start with first model')}
+            </NativeSelectOption>
+            <NativeSelectOption value='rotate'>
+              {t('Rotate model starting point')}
+            </NativeSelectOption>
+          </NativeSelect>
           <div className='flex flex-wrap gap-2'>
             {[
               ...new Set(

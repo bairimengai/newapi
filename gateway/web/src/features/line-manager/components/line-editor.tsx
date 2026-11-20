@@ -163,53 +163,7 @@ function LineCard(props: {
             </Field>
           )}
         />
-        <FieldSet className='rounded-lg border p-4'>
-          <FieldLegend className='px-1' variant='label'>
-            {t('Attempt budget')}
-          </FieldLegend>
-          <p className='text-muted-foreground text-xs'>
-            {t(
-              'Counts include the initial request. Example: 2 attempts per model, 3 per channel, 4 per line and 6 in total; limits are never reset by switching.'
-            )}
-          </p>
-          <FieldGroup className='grid gap-3 sm:grid-cols-3 xl:grid-cols-5'>
-            <ConfigInput
-              name={`${path}.budget.candidate`}
-              label='Per model attempts'
-              numeric
-              min={0}
-            />
-            <ConfigInput
-              name={`${path}.budget.channel`}
-              label='Per channel attempts'
-              numeric
-              min={0}
-            />
-            <ConfigInput
-              name={`${path}.budget.line`}
-              label='Per line attempts'
-              numeric
-              min={0}
-            />
-            <ConfigInput
-              name={`${path}.budget.total`}
-              label='Total attempts'
-              numeric
-              min={0}
-            />
-            <ConfigInput
-              name={`${path}.budget.timeout_ms`}
-              label='Total timeout (ms)'
-              numeric
-              min={0}
-            />
-          </FieldGroup>
-          <ConfigToggle
-            name={`${path}.skip_failed_models`}
-            label='Skip failed models across channels for this request'
-            help='After a retryable error, skip this upstream model name on all channels and fallback lines for the rest of the request.'
-          />
-        </FieldSet>
+        <AttemptBudget path={path} />
         <div className='flex items-center justify-between gap-2'>
           <h3 className='font-medium'>{t('Model alias pools')}</h3>
           <Button
@@ -465,5 +419,58 @@ function ChannelEditor(props: {
         {t('Add upstream model')}
       </Button>
     </div>
+  )
+}
+
+export function AttemptBudget({ path }: { path: `routing.lines.${number}` }) {
+  const { t } = useTranslation()
+  return (
+    <FieldSet className='rounded-lg border p-4'>
+      <FieldLegend className='px-1' variant='label'>
+        {t('Attempt budget')}
+      </FieldLegend>
+      <p className='text-muted-foreground text-xs'>
+        {t(
+          'Counts include the initial request. Example: 2 attempts per model, 3 per channel, 4 per line and 6 in total; limits are never reset by switching.'
+        )}
+      </p>
+      <FieldGroup className='grid gap-3 sm:grid-cols-3 xl:grid-cols-5'>
+        <ConfigInput
+          name={`${path}.budget.candidate`}
+          label='Per model attempts'
+          numeric
+          min={0}
+        />
+        <ConfigInput
+          name={`${path}.budget.channel`}
+          label='Per channel attempts'
+          numeric
+          min={0}
+        />
+        <ConfigInput
+          name={`${path}.budget.line`}
+          label='Per line attempts'
+          numeric
+          min={0}
+        />
+        <ConfigInput
+          name={`${path}.budget.total`}
+          label='Total attempts'
+          numeric
+          min={0}
+        />
+        <ConfigInput
+          name={`${path}.budget.timeout_ms`}
+          label='Total timeout (ms)'
+          numeric
+          min={0}
+        />
+      </FieldGroup>
+      <ConfigToggle
+        name={`${path}.skip_failed_models`}
+        label='Skip failed models across channels for this request'
+        help='After a retryable error, skip this upstream model name on all channels and fallback lines for the rest of the request.'
+      />
+    </FieldSet>
   )
 }

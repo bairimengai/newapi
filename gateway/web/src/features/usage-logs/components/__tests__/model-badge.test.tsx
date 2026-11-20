@@ -421,7 +421,8 @@ it.each([
     const trigger = screen.getByRole('button', {
       name: 'Model: requested-model',
     })
-    expect(trigger).toHaveTextContent(/^requested-model$/)
+    expect(screen.getByText('Upstream Model: mapped-model')).toBeVisible()
+    expect(trigger).toHaveAccessibleDescription('Upstream Model: mapped-model')
     await user.click(trigger)
     expect(await screen.findByText(returned)).toBeVisible()
     expect(screen.queryByText(/^Response model:/)).not.toBeInTheDocument()

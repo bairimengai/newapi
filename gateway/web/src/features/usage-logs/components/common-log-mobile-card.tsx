@@ -60,6 +60,7 @@ type LogField = {
 /** Mobile summaries use tappable fields; desktop tooltip cells cannot reveal full text on touch. */
 export function CommonLogMobileCard<TData>(props: {
   log: UsageLog
+  resultStatus?: { label: string; color: StatusVariant }
   cells: Map<string, Cell<TData, unknown>>
 }) {
   const { t } = useTranslation()
@@ -70,7 +71,7 @@ export function CommonLogMobileCard<TData>(props: {
   const displayable = isDisplayableLogType(log.type)
   const timing = isTimingLogType(log.type)
   const model = formatModelName(log)
-  const config = getLogTypeConfig(log.type)
+  const config = props.resultStatus ?? getLogTypeConfig(log.type)
   const group = log.group || other?.group || ''
   const groupRatio =
     other?.user_group_ratio != null && other.user_group_ratio !== -1

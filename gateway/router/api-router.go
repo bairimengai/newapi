@@ -335,6 +335,8 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/audit/self", middleware.DisableCache(), middleware.UserAuth(), controller.GetAuditLogs)
 		logRoute := apiRouter.Group("/log")
 		logRoute.GET("/", middleware.AdminAuth(), controller.GetAllLogs)
+		logRoute.GET("/conversation", middleware.DisableCache(), middleware.RootAuth(), middleware.SearchRateLimit(), controller.ConversationLog)
+		logRoute.DELETE("/conversation", middleware.DisableCache(), middleware.RootAuth(), middleware.CriticalRateLimit(), controller.ConversationLog)
 		logRoute.GET("/stat", middleware.AdminAuth(), controller.GetLogsStat)
 		logRoute.GET("/self/stat", middleware.UserAuth(), controller.GetLogsSelfStat)
 		logRoute.GET("/channel_affinity_usage_cache", middleware.AdminAuth(), controller.GetChannelAffinityUsageCacheStats)

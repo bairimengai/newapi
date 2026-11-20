@@ -1,5 +1,13 @@
 {
   "translation": {
+    "Delete conversation log": "この会話ログを削除",
+    "Conversation log": "会話ログ",
+    "No retained conversation for this request": "このリクエストの会話記録はありません",
+    "Conversation capture is disabled": "会話の記録は無効です",
+    "Conversation log unavailable": "会話ログを利用できません",
+    "Invalid request ID": "無効なリクエスト ID",
+    "User request results": "ユーザーリクエストの最終結果",
+    "One row per Line Manager request. Gateway retries are included in its final result.": "ルート管理を経由したリクエストを最終結果ごとに1件として表示します。自動再試行は個別に集計しません。",
     "Gateway traffic": "ゲートウェイのトラフィック",
     "Queue settings": "キュー設定",
     "Requests in the last 60 seconds": "直近60秒のリクエスト",
@@ -8163,6 +8171,9 @@
     "Queue resend": "Queue resend",
     "Quick actions only change this draft. Review the impact and publish above to apply them to new requests.": "Quick actions only change this draft. Review the impact and publish above to apply them to new requests.",
     "Quick binding scope": "Quick binding scope",
+    "Rule type": "ルールの種類",
+    "Quick management": "クイック管理",
+    "Global health thresholds": "全体のヘルス判定しきい値",
     "Quick operations": "Quick operations",
     "Preferred channel": "優先チャネル",
     "Disable this channel in all pools of this line": "この回線の全プールでこのチャネルを無効化",

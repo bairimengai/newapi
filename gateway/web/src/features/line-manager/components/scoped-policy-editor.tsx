@@ -128,26 +128,40 @@ function SectionFields({
   )
 }
 
-export function ScopedPolicyEditor() {
+export function ScopedPolicyEditor({ quick = false }: { quick?: boolean }) {
   const { t } = useTranslation()
   const form = useFormContext<Config>()
   const cfg = useWatch({ control: form.control }) as Config
   const [scope, setScope] = useState<'line' | 'alias' | 'candidate'>(
-    'candidate'
+    quick ? 'line' : 'candidate'
   )
-  const [targetIndex, setTargetIndex] = useState('0')
-  const targets = cfg.routing.lines.flatMap((line) =>
-    line.pools.flatMap((pool) =>
-      pool.channels.flatMap((channel) =>
+  const [initialSection, setInitialSection] = useState<Section>(
+    quick ? 'quality' : 'health'
+  )
+  const [selectedTarget, setSelectedTarget] = useState('')
+  type Target = {
+    line_id: string
+    alias?: string
+    channel_id?: number
+    model?: string
+  }
+  const targets = cfg.routing.lines.flatMap<Target>((line) => {
+    if (scope === 'line') return [{ line_id: line.id }]
+    return line.pools.flatMap<Target>((pool) => {
+      const alias = { line_id: line.id, alias: pool.alias }
+      if (scope === 'alias') return [alias]
+      return pool.channels.flatMap((channel) =>
         channel.models.map((model) => ({
-          line_id: line.id,
-          alias: pool.alias,
+          ...alias,
           channel_id: channel.id,
           model: model.name,
         }))
       )
-    )
-  )
+    })
+  })
+  const target =
+    targets.find((entry) => JSON.stringify(entry) === selectedTarget) ??
+    targets[0]
   const overrides = cfg.policies?.overrides ?? []
   const shared = cfg.policies?.shared
   const preview = useMutation({
@@ -165,7 +179,6 @@ export function ScopedPolicyEditor() {
     },
   })
   const add = () => {
-    const target = targets[Number(targetIndex)]
     if (!target) return
     if (
       overrides.some(
@@ -180,6 +193,23 @@ export function ScopedPolicyEditor() {
     ) {
       return
     }
+    const linePolicy =
+      scope !== 'line' &&
+      overrides.find(
+        (rule) => rule.scope === 'line' && rule.line_id === target.line_id
+      )
+    const aliasPolicy =
+      scope === 'candidate' &&
+      overrides.find(
+        (rule) =>
+          rule.scope === 'alias' &&
+          rule.line_id === target.line_id &&
+          rule.alias === target.alias
+      )
+    const inherited =
+      (aliasPolicy && aliasPolicy[initialSection]) ||
+      (linePolicy && linePolicy[initialSection]) ||
+      cfg[initialSection]
     form.setValue(
       'policies',
       {
@@ -194,7 +224,9 @@ export function ScopedPolicyEditor() {
             ...(scope === 'candidate'
               ? { channel_id: target.channel_id, model: target.model }
               : {}),
-            health: structuredClone(cfg.health),
+            [initialSection]: structuredClone(
+              quick ? inherited : cfg[initialSection]
+            ),
           },
         ],
       },
@@ -257,16 +289,46 @@ export function ScopedPolicyEditor() {
           </FieldLabel>
           <NativeSelect
             id='override-target'
-            value={targetIndex}
-            onChange={(e) => setTargetIndex(e.target.value)}
+            value={target ? JSON.stringify(target) : ''}
+            onChange={(e) => setSelectedTarget(e.target.value)}
           >
-            {targets.map((v, i) => (
-              <NativeSelectOption key={JSON.stringify(v)} value={String(i)}>
-                {v.line_id} / {v.alias} / #{v.channel_id} / {v.model}
+            {targets.map((v) => (
+              <NativeSelectOption
+                key={JSON.stringify(v)}
+                value={JSON.stringify(v)}
+              >
+                {[
+                  v.line_id,
+                  v.alias,
+                  v.channel_id && `#${v.channel_id}`,
+                  v.model,
+                ]
+                  .filter(Boolean)
+                  .join(' / ')}
               </NativeSelectOption>
             ))}
           </NativeSelect>
         </Field>
+        {quick && (
+          <Field className='min-w-36 flex-1'>
+            <FieldLabel htmlFor='quick-policy-section'>
+              {t('Rule type')}
+            </FieldLabel>
+            <NativeSelect
+              id='quick-policy-section'
+              value={initialSection}
+              onChange={(event) =>
+                setInitialSection(event.target.value as Section)
+              }
+            >
+              {sections.map((section) => (
+                <NativeSelectOption key={section} value={section}>
+                  {t(section)}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </Field>
+        )}
         <Button
           type='button'
           variant='outline'

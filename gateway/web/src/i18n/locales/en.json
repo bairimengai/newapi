@@ -1,5 +1,13 @@
 {
   "translation": {
+    "Delete conversation log": "Delete conversation log",
+    "Conversation log": "Conversation log",
+    "No retained conversation for this request": "No retained conversation for this request",
+    "Conversation capture is disabled": "Conversation capture is disabled",
+    "Conversation log unavailable": "Conversation log unavailable",
+    "Invalid request ID": "Invalid request ID",
+    "User request results": "User request results",
+    "One row per Line Manager request. Gateway retries are included in its final result.": "One row per Line Manager request. Gateway retries are included in its final result.",
     "Gateway traffic": "Gateway traffic",
     "Queue settings": "Queue settings",
     "Requests in the last 60 seconds": "Requests in the last 60 seconds",
@@ -8176,6 +8184,9 @@
     "Queue resend": "Queue resend",
     "Quick actions only change this draft. Review the impact and publish above to apply them to new requests.": "Quick actions only change this draft. Review the impact and publish above to apply them to new requests.",
     "Quick binding scope": "Quick binding scope",
+    "Rule type": "Rule type",
+    "Quick management": "Quick management",
+    "Global health thresholds": "Global health thresholds",
     "Quick operations": "Quick operations",
     "Preferred channel": "Preferred channel",
     "Disable this channel in all pools of this line": "Disable this channel in all pools of this line",

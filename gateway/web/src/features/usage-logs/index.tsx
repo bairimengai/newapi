@@ -25,7 +25,9 @@ import type { NavGroup } from '@/components/layout/types'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { CacheStatsDialog } from '@/features/system-settings/general/channel-affinity/cache-stats-dialog'
 import { useSidebarConfig } from '@/hooks/use-sidebar-config'
+import { useAuthStore } from '@/stores/auth-store'
 
+import { ConversationLog } from './components/conversation-log'
 import { UserInfoDialog } from './components/dialogs/user-info-dialog'
 import {
   type LogsViewScope,
@@ -34,6 +36,7 @@ import {
   useUsageLogsContext,
 } from './components/usage-logs-provider'
 import { UsageLogsTable } from './components/usage-logs-table'
+import { UserResultsTable } from './components/user-results-table'
 import {
   isUsageLogsSectionId,
   USAGE_LOGS_DEFAULT_SECTION,
@@ -47,6 +50,7 @@ const SECTION_META: Record<UsageLogsSectionId, { titleKey: string }> = {
   common: {
     titleKey: 'Common Logs',
   },
+  'user-results': { titleKey: 'User request results' },
   drawing: {
     titleKey: 'Drawing Logs',
   },
@@ -71,7 +75,10 @@ function UsageLogsContent() {
     affinityDialogOpen,
     setAffinityDialogOpen,
   } = useUsageLogsContext()
-  const { canManageScope, viewScope, setViewScope } = useLogsViewScope()
+  const { canManageScope, isRootView, viewScope, setViewScope } = useLogsViewScope()
+  const userId = useAuthStore((state) => state.auth.user?.id)
+  const isUsageSection =
+    activeCategory === 'common' || activeCategory === 'user-results'
   const tabNavGroups = useMemo<NavGroup[]>(
     () => [
       {
@@ -117,10 +124,10 @@ function UsageLogsContent() {
     [setViewScope]
   )
 
-  const pageMeta =
-    activeCategory === 'common' ? SECTION_META.common : SECTION_META.task
-  const showTaskSwitcher =
-    activeCategory !== 'common' && visibleSections.length > 1
+  const pageMeta = isUsageSection
+    ? SECTION_META[activeCategory]
+    : SECTION_META.task
+  const showTaskSwitcher = !isUsageSection && visibleSections.length > 1
 
   return (
     <>
@@ -129,6 +136,7 @@ function UsageLogsContent() {
           {t(pageMeta.titleKey)}
         </SectionPageLayout.Title>
         <SectionPageLayout.Actions>
+          {isUsageSection && isRootView && <ConversationLog />}
           {canManageScope && (
             <Tabs value={viewScope} onValueChange={handleViewScopeChange}>
               <TabsList>
@@ -140,6 +148,16 @@ function UsageLogsContent() {
         </SectionPageLayout.Actions>
         <SectionPageLayout.Content>
           <div className='flex h-full min-h-0 flex-col gap-4'>
+            {isUsageSection && canManageScope && (
+              <Tabs value={activeCategory} onValueChange={handleSectionChange}>
+                <TabsList>
+                  <TabsTrigger value='common'>{t('Common Logs')}</TabsTrigger>
+                  <TabsTrigger value='user-results'>
+                    {t('User request results')}
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+            )}
             {showTaskSwitcher && (
               <Tabs value={activeCategory} onValueChange={handleSectionChange}>
                 <TabsList className='max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto'>
@@ -152,7 +170,17 @@ function UsageLogsContent() {
               </Tabs>
             )}
             <div className='min-h-0 flex-1'>
-              <UsageLogsTable logCategory={activeCategory} />
+              {activeCategory === 'user-results' ? (
+                canManageScope &&
+                userId && (
+                  <UserResultsTable
+                    key={viewScope + userId}
+                    userId={viewScope === 'self' ? userId : undefined}
+                  />
+                )
+              ) : (
+                <UsageLogsTable logCategory={activeCategory} />
+              )}
             </div>
           </div>
         </SectionPageLayout.Content>

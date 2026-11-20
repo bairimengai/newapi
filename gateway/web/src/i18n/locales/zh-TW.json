@@ -1,5 +1,13 @@
 {
   "translation": {
+    "Delete conversation log": "清除此請求的正文",
+    "Conversation log": "對話正文日誌",
+    "No retained conversation for this request": "此請求沒有保留的對話正文",
+    "Conversation capture is disabled": "對話正文擷取已關閉",
+    "Conversation log unavailable": "對話日誌暫時無法使用",
+    "Invalid request ID": "無效的請求 ID",
+    "User request results": "使用者實際結果",
+    "One row per Line Manager request. Gateway retries are included in its final result.": "僅顯示經過線路管理器的請求。每個請求依最終結果計算一次，自動重試不另計。",
     "Gateway traffic": "閘道即時流量",
     "Queue settings": "排隊設定",
     "Requests in the last 60 seconds": "近 60 秒請求數",
@@ -8163,6 +8171,9 @@
     "Queue resend": "加入重發佇列",
     "Quick actions only change this draft. Review the impact and publish above to apply them to new requests.": "快捷操作僅修改草稿。請在上方預覽影響併發布，之後對新請求生效。",
     "Quick binding scope": "快捷繫結範圍",
+    "Rule type": "規則類型",
+    "Quick management": "快捷管理",
+    "Global health thresholds": "全域健康判定門檻",
     "Quick operations": "快捷操作",
     "Preferred channel": "首選渠道",
     "Disable this channel in all pools of this line": "在整條線路停用此渠道",

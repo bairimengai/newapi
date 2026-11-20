@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { AlertTriangle, Route } from 'lucide-react'
+import { useId } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
@@ -92,6 +93,9 @@ function ModelBadgeContent(props: ModelBadgeProps & { copyable: boolean }) {
 
 export function ModelBadge(props: ModelBadgeProps) {
   const { t } = useTranslation()
+  const upstreamId = useId()
+  const upstreamModel = props.actualModel || props.responseModel?.upstream_model
+  const showUpstream = !!upstreamModel && upstreamModel !== props.modelName
   const mismatch = isResponseModelMismatch(props.responseModel)
   const responseModelLabel =
     mismatch && props.responseModel
@@ -140,11 +144,16 @@ export function ModelBadge(props: ModelBadgeProps) {
           copyable={false}
         />
       )}
-      {!mismatch && props.actualModel && (
-        <Route
-          className='text-muted-foreground size-3 shrink-0'
-          aria-hidden='true'
-        />
+      {showUpstream && (
+        <span
+          id={upstreamId}
+          className='text-muted-foreground flex basis-full items-start gap-1 text-left text-xs whitespace-normal'
+        >
+          <Route className='mt-0.5 size-3 shrink-0' aria-hidden='true' />
+          <span className='max-w-56 min-w-0 wrap-anywhere'>
+            {t('Upstream Model')}: {upstreamModel}
+          </span>
+        </span>
       )}
     </>
   )
@@ -155,6 +164,7 @@ export function ModelBadge(props: ModelBadgeProps) {
         variant='ghost'
         aria-label={modelLabel}
         aria-haspopup='dialog'
+        aria-describedby={showUpstream ? upstreamId : undefined}
         onClick={props.onInspect}
         className='h-auto min-h-8 max-w-full min-w-0 flex-wrap justify-start gap-1 px-0 py-0 text-left font-normal whitespace-normal'
       >
@@ -170,6 +180,7 @@ export function ModelBadge(props: ModelBadgeProps) {
           <Button
             variant='ghost'
             aria-label={modelLabel}
+            aria-describedby={showUpstream ? upstreamId : undefined}
             className='h-auto max-w-full min-w-0 flex-wrap justify-start gap-1 p-0 font-normal'
           />
         }

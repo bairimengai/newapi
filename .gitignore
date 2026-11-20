@@ -17,3 +17,7 @@
 *.log
 **/__pycache__/
 **/*.pyc
+
+# Upstream source directories included in clean release builds
+!gateway/bin/
+!gateway/web/src/features/usage-logs/data/

@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/conversationlog"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
@@ -601,7 +602,13 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		releaseContext = func() { stop(); cancel(context.Canceled) }
 		req = req.WithContext(requestContext)
 	}
-	resp, err := relayClient.Do(req)
+	var resp *http.Response
+	chat := info.RelayFormat == types.RelayFormatClaude || info.RelayMode == constant.RelayModeChatCompletions || info.RelayMode == constant.RelayModeCompletions || info.RelayMode == constant.RelayModeResponses || info.RelayMode == constant.RelayModeResponsesCompact || info.RelayMode == constant.RelayModeGemini
+	if info.UserId > 0 && chat && !managedProbe && conversationlog.Enabled() {
+		resp, err = conversationlog.Do(&relayClient, req, c.GetString(common2.RequestIdKey), info.GetChannelID(), info.GetUpstreamModelName())
+	} else {
+		resp, err = relayClient.Do(req)
+	}
 	if err != nil {
 		if releaseContext != nil {
 			releaseContext()

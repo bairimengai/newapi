@@ -20,6 +20,8 @@ import { flexRender, type Cell, type Table } from '@tanstack/react-table'
 import { Database } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
+import { CardRowContent } from '@/components/data-table'
+import type { StatusVariant } from '@/components/status-badge'
 import {
   Empty,
   EmptyDescription,
@@ -48,7 +50,8 @@ interface UsageLogsMobileListProps<TData> {
   isLoading?: boolean
   emptyTitle?: string
   emptyDescription?: string
-  logCategory: LogCategory
+  resultStatus?: { label: string; color: StatusVariant }
+  logCategory: LogCategory | 'user-results'
 }
 
 function UsageLogsMobileSkeleton(props: { separate: boolean }) {
@@ -242,6 +245,7 @@ export function UsageLogsMobileList<TData>({
   emptyTitle,
   emptyDescription,
   logCategory,
+  resultStatus,
 }: UsageLogsMobileListProps<TData>) {
   const { t } = useTranslation()
 
@@ -250,8 +254,10 @@ export function UsageLogsMobileList<TData>({
     emptyDescription ??
     t('No usage logs available. Logs will appear here once API calls are made.')
 
+  const separateCards =
+    logCategory === 'common' || logCategory === 'user-results'
   if (isLoading) {
-    return <UsageLogsMobileSkeleton separate={logCategory === 'common'} />
+    return <UsageLogsMobileSkeleton separate={separateCards} />
   }
 
   const rows = table.getRowModel().rows
@@ -275,7 +281,7 @@ export function UsageLogsMobileList<TData>({
   return (
     <div
       className={cn(
-        logCategory === 'common'
+        separateCards
           ? 'min-w-0 space-y-3'
           : 'border-border/50 bg-card overflow-hidden rounded-lg border'
       )}
@@ -294,16 +300,24 @@ export function UsageLogsMobileList<TData>({
           <div
             key={row.id}
             className={cn(
-              logCategory === 'common'
+              separateCards
                 ? 'border-border/60 bg-card min-w-0 rounded-xl border p-3.5'
                 : 'border-border/40 border-b border-l-2 border-l-transparent p-3 transition-colors last:border-b-0',
-              tintClass
+              tintClass,
+              logCategory === 'user-results' &&
+                resultStatus?.color === 'danger' &&
+                logTypeRowTint[LOG_TYPE_ENUM.ERROR]
             )}
           >
-            {logCategory === 'common' && (
+            {logCategory === 'user-results' && !logType && (
+              <CardRowContent row={row} compact />
+            )}
+            {(logCategory === 'common' ||
+              (logCategory === 'user-results' && !!logType)) && (
               <CommonLogMobileCard
                 log={row.original as UsageLog}
                 cells={cells}
+                resultStatus={resultStatus}
               />
             )}
             {logCategory === 'task' && <TaskLogsCard cells={cells} />}

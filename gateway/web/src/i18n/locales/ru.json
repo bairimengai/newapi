@@ -1,5 +1,13 @@
 {
   "translation": {
+    "Delete conversation log": "Удалить журнал этого диалога",
+    "Conversation log": "Журнал диалогов",
+    "No retained conversation for this request": "Для этого запроса нет сохранённого диалога",
+    "Conversation capture is disabled": "Запись диалогов отключена",
+    "Conversation log unavailable": "Журнал диалогов недоступен",
+    "Invalid request ID": "Недопустимый ID запроса",
+    "User request results": "Результаты запросов пользователей",
+    "One row per Line Manager request. Gateway retries are included in its final result.": "Каждый запрос через диспетчер маршрутов учитывается один раз по итоговому результату с учётом повторных попыток.",
     "Gateway traffic": "Трафик шлюза",
     "Queue settings": "Настройки очереди",
     "Requests in the last 60 seconds": "Запросы за 60 секунд",
@@ -8163,6 +8171,9 @@
     "Queue resend": "Queue resend",
     "Quick actions only change this draft. Review the impact and publish above to apply them to new requests.": "Quick actions only change this draft. Review the impact and publish above to apply them to new requests.",
     "Quick binding scope": "Quick binding scope",
+    "Rule type": "Тип правила",
+    "Quick management": "Быстрое управление",
+    "Global health thresholds": "Общие пороги проверки состояния",
     "Quick operations": "Quick operations",
     "Preferred channel": "Приоритетный канал",
     "Disable this channel in all pools of this line": "Отключить канал во всех пулах этой линии",

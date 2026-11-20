@@ -79,7 +79,7 @@ export function LineManager() {
             setTab('config')
           }}
         >
-          {advanced ? t('Quick operations') : t('Advanced')}
+          {advanced ? t('Quick management') : t('Advanced')}
         </Button>
         {advanced && (
           <>

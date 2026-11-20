@@ -90,6 +90,124 @@ afterEach(() => {
 })
 
 describe('routing quick operations', () => {
+  it('publishes the dragged priority and removes only the selected candidate and its local override', async () => {
+    const config = configFixture()
+    const line = config.routing.lines[0]
+    const member = line.pools[0].channels[0]
+    member.models.push({ name: 'last', enabled: false })
+    line.pools.push({ ...structuredClone(line.pools[0]), alias: 'b' })
+    const override = {
+      scope: 'candidate' as const,
+      line_id: line.id,
+      alias: 'a',
+      channel_id: member.id,
+      model: 'model-two',
+      quality: config.quality,
+    }
+    config.policies = {
+      enabled: true,
+      overrides: [override, { ...override, alias: 'b' }],
+    }
+    const expected = structuredClone(config)
+    const updated = expected.routing.lines[0].pools[0].channels[0]
+    updated.models = [updated.models[2], updated.models[0]]
+    updated.model_mode = 'priority'
+    expected.policies = {
+      enabled: true,
+      overrides: [{ ...override, alias: 'b' }],
+    }
+    vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: { impacts: [], warnings: [] } },
+    })
+    const publish = vi.spyOn(api, 'put').mockResolvedValue({
+      data: { success: true, data: { revision: 8, config: expected } },
+    })
+    const user = await renderEditor(config, false, true)
+    const pool = within(screen.getByRole('region', { name: 'a' }))
+    const handle = pool.getByRole('button', {
+      name: /Drag to change priority.* last$/,
+    })
+    const destination = pool.getByRole('button', { name: 'model-one' })
+    // jsdom has no layout hit-testing or native pointer capture.
+    const hit = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
+    const hitTest = vi.fn().mockReturnValue(destination)
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: hitTest,
+    })
+    let captured = false
+    Object.assign(handle, {
+      setPointerCapture: () => {
+        captured = true
+      },
+      releasePointerCapture: () => {
+        captured = false
+      },
+      hasPointerCapture: () => captured,
+    })
+    const pointer = {
+      pointerId: 1,
+      button: 0,
+      isPrimary: true,
+      clientX: 30,
+      clientY: 20,
+    }
+    try {
+      // Dropping onto a similarly named chip in another pool is a no-op.
+      hitTest.mockReturnValueOnce(
+        within(screen.getByRole('region', { name: 'b' })).getByRole('button', {
+          name: 'model-one',
+        })
+      )
+      fireEvent.pointerDown(handle, pointer)
+      fireEvent.pointerUp(handle, pointer)
+      expect(pool.getAllByRole('group')[0]).toHaveAccessibleName('model-one')
+      fireEvent.pointerDown(handle, pointer)
+      fireEvent.pointerMove(handle, pointer)
+      fireEvent.pointerUp(handle, pointer)
+      expect(pool.getAllByRole('group')[0]).toHaveAccessibleName('last')
+    } finally {
+      if (hit) Object.defineProperty(document, 'elementFromPoint', hit)
+      else Reflect.deleteProperty(document, 'elementFromPoint')
+    }
+    await user.click(
+      pool.getByRole('button', { name: 'Remove model model-two' })
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Preview and publish' })
+    )
+    await user.click(
+      await screen.findByRole('button', { name: 'Publish configuration' })
+    )
+    expect(publish).toHaveBeenCalledWith('/api/line-manager/config', {
+      expected_revision: 7,
+      config: expected,
+      note: 'Quick operations',
+    })
+  })
+
+  it('supports keyboard priority changes and adding a candidate after removing the last chip', async () => {
+    const user = await renderEditor(configFixture(), false, true)
+    const pool = within(screen.getByRole('region', { name: 'a' }))
+    const handle = pool.getByRole('button', {
+      name: /Drag to change priority.* model-two$/,
+    })
+    handle.focus()
+    await user.keyboard('{ArrowLeft}')
+    expect(pool.getAllByRole('group')[0]).toHaveAccessibleName('model-two')
+    await user.click(
+      pool.getByRole('button', { name: 'Remove model model-one' })
+    )
+    await user.click(
+      pool.getByRole('button', { name: 'Remove model model-two' })
+    )
+    expect(pool.getByRole('textbox')).toBeVisible()
+    await user.click(pool.getByRole('button', { name: 'model-one' }))
+    expect(
+      pool.getByRole('button', { name: 'model-one', pressed: true })
+    ).toBeVisible()
+  })
+
   it('disables a shared channel on just the selected line and keeps other candidates as fallbacks', async () => {
     const config = configFixture()
     const line = config.routing.lines[0]
@@ -102,11 +220,9 @@ describe('routing quick operations', () => {
     line.pools.push({ ...structuredClone(pool), alias: 'b' })
     config.routing.lines.push({ ...structuredClone(line), id: 'untouched' })
     const original = structuredClone(config)
-    const preview = vi
-      .spyOn(api, 'post')
-      .mockResolvedValue({
-        data: { success: true, data: { impacts: [], warnings: [] } },
-      })
+    const preview = vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: { impacts: [], warnings: [] } },
+    })
     const user = await renderEditor(config, false, true)
     const preferred = within(screen.getByRole('region', { name: 'a' }))
     await user.click(
@@ -128,6 +244,87 @@ describe('routing quick operations', () => {
       config: original,
     })
   })
+  it('publishes quick thresholds, line attempt counts and scoped settings in one draft', async () => {
+    const config = configFixture()
+    const expected = structuredClone(config)
+    expected.health.min_samples = 30
+    expected.quality.min_output_tokens = 12
+    expected.routing.lines[0].budget.total = 8
+    expected.policies = {
+      enabled: true,
+      overrides: [
+        {
+          scope: 'alias',
+          line_id: 'daily',
+          alias: 'a',
+          quality: { ...expected.quality, min_output_tokens: 3 },
+        },
+      ],
+    }
+    vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: { impacts: [], warnings: [] } },
+    })
+    const publish = vi.spyOn(api, 'put').mockResolvedValue({
+      data: { success: true, data: { revision: 8, config: expected } },
+    })
+    const user = await renderEditor(config, false, true)
+    fireEvent.change(screen.getByLabelText('Minimum samples'), {
+      target: { value: '30' },
+    })
+    fireEvent.change(screen.getByLabelText('Minimum output tokens'), {
+      target: { value: '12' },
+    })
+    await user.click(screen.getByRole('button', { name: 'Attempt budget' }))
+    fireEvent.change(screen.getByLabelText('Total attempts'), {
+      target: { value: '8' },
+    })
+    await user.click(
+      screen.getByRole('tab', { name: 'Scoped health policies' })
+    )
+    await user.selectOptions(screen.getByLabelText('Override scope'), 'alias')
+    expect(
+      screen.getByRole('option', { name: 'daily / a' })
+    ).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Add override' }))
+    await user.click(screen.getByText('quality · Explicit override'))
+    fireEvent.change(screen.getByLabelText('Minimum output tokens'), {
+      target: { value: '3' },
+    })
+    await user.click(
+      screen.getByRole('button', { name: 'Preview and publish' })
+    )
+    await user.click(
+      await screen.findByRole('button', { name: 'Publish configuration' })
+    )
+    expect(publish).toHaveBeenCalledWith('/api/line-manager/config', {
+      expected_revision: 7,
+      config: expected,
+      note: 'Quick operations',
+    })
+  })
+
+  it('blocks quick publication when the output token maximum is below the minimum', async () => {
+    const post = vi.spyOn(api, 'post')
+    const user = await renderEditor(configFixture(), false, true)
+    fireEvent.change(screen.getByLabelText('Minimum output tokens'), {
+      target: { value: '12' },
+    })
+    fireEvent.change(screen.getByLabelText('Maximum output tokens'), {
+      target: { value: '10' },
+    })
+    await user.click(
+      screen.getByRole('button', { name: 'Preview and publish' })
+    )
+    expect(
+      await screen.findByText('Maximum tokens must not be below minimum tokens')
+    ).toBeVisible()
+    expect(screen.getByLabelText('Maximum output tokens')).toHaveAttribute(
+      'aria-invalid',
+      'true'
+    )
+    expect(post).not.toHaveBeenCalled()
+  })
+
   it('switches channel and model settings in one compact publication', async () => {
     const config = configFixture()
     const preview = vi.spyOn(api, 'post').mockResolvedValue({

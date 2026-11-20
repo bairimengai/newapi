@@ -1,5 +1,13 @@
 {
   "translation": {
+    "Delete conversation log": "Xóa nhật ký hội thoại này",
+    "Conversation log": "Nhật ký hội thoại",
+    "No retained conversation for this request": "Không có hội thoại được lưu cho yêu cầu này",
+    "Conversation capture is disabled": "Đã tắt ghi hội thoại",
+    "Conversation log unavailable": "Nhật ký hội thoại không khả dụng",
+    "Invalid request ID": "ID yêu cầu không hợp lệ",
+    "User request results": "Kết quả yêu cầu của người dùng",
+    "One row per Line Manager request. Gateway retries are included in its final result.": "Mỗi yêu cầu qua trình quản lý tuyến được tính một lần theo kết quả cuối cùng, bao gồm các lần thử lại.",
     "Gateway traffic": "Lưu lượng cổng",
     "Queue settings": "Cài đặt hàng đợi",
     "Requests in the last 60 seconds": "Yêu cầu trong 60 giây qua",
@@ -8163,6 +8171,9 @@
     "Queue resend": "Queue resend",
     "Quick actions only change this draft. Review the impact and publish above to apply them to new requests.": "Quick actions only change this draft. Review the impact and publish above to apply them to new requests.",
     "Quick binding scope": "Quick binding scope",
+    "Rule type": "Loại quy tắc",
+    "Quick management": "Quản lý nhanh",
+    "Global health thresholds": "Ngưỡng đánh giá tình trạng chung",
     "Quick operations": "Quick operations",
     "Preferred channel": "Kênh ưu tiên",
     "Disable this channel in all pools of this line": "Tắt kênh này trong mọi nhóm của tuyến",

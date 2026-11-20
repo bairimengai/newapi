@@ -41,6 +41,7 @@ import {
   type NativeChannel,
   type Preview,
 } from '../types'
+import { ConfigInput } from './config-fields'
 import { DiagnosticSettings } from './diagnostic-settings'
 import { ExecutionSettings } from './execution-settings'
 import { LineEditor } from './line-editor'
@@ -154,7 +155,6 @@ export function ConfigEditor(props: {
       <form onSubmit={onPreview} className='space-y-4'>
         {props.quickReplace && <ReplaceCandidate channels={props.channels} />}
         {props.executionOnly && <ExecutionSettings />}
-        {props.compact && <RoutingDesk channels={props.channels} />}
         {(!props.compact || form.formState.isDirty) && (
           <div className='flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3'>
             <div className='flex flex-wrap items-center gap-2'>
@@ -224,10 +224,27 @@ export function ConfigEditor(props: {
             </ul>
           </div>
         )}
-        {!props.executionOnly && !props.quickReplace && !props.compact && (
-          <Tabs defaultValue='routes'>
-            <TabsList className='h-auto max-w-full flex-wrap justify-start'>
-              <TabsTrigger value='quick'>{t('Quick operations')}</TabsTrigger>
+        {!props.executionOnly && !props.quickReplace && (
+          <Tabs
+            key={props.compact ? 'compact' : 'advanced'}
+            defaultValue={props.compact ? 'desk' : 'routes'}
+          >
+            <TabsList className='max-w-full flex-wrap justify-start gap-1 group-data-horizontal/tabs:h-auto [&>[role=tab]]:min-h-9'>
+              {props.compact && (
+                <>
+                  <TabsTrigger value='desk'>
+                    {t('Quick management')}
+                  </TabsTrigger>
+                  <TabsTrigger value='scoped'>
+                    {t('Scoped health policies')}
+                  </TabsTrigger>
+                </>
+              )}
+              <TabsTrigger value='quick'>
+                {props.compact
+                  ? t('Batch edit candidates')
+                  : t('Quick operations')}
+              </TabsTrigger>
               <TabsTrigger value='directory'>
                 {t('Model directory')}
               </TabsTrigger>
@@ -237,6 +254,49 @@ export function ConfigEditor(props: {
                 {t('Health and recovery policies')}
               </TabsTrigger>
             </TabsList>
+            {props.compact && (
+              <>
+                <TabsContent value='desk' className='space-y-4 pt-3'>
+                  <fieldset className='rounded-lg border px-4 pb-4'>
+                    <legend className='px-1 text-sm font-medium'>
+                      {t('Global health thresholds')}
+                    </legend>
+                    <div className='grid gap-3 pt-2 min-[360px]:grid-cols-2 xl:grid-cols-4'>
+                      <ConfigInput
+                        name='health.min_samples'
+                        label='Minimum samples'
+                        numeric
+                        min={1}
+                        max={100000}
+                      />
+                      <ConfigInput
+                        name='health.window_seconds'
+                        label='Sample window (seconds)'
+                        numeric
+                        min={1}
+                        max={604800}
+                      />
+                      <ConfigInput
+                        name='quality.min_output_tokens'
+                        label='Minimum output tokens'
+                        numeric
+                        min={0}
+                      />
+                      <ConfigInput
+                        name='quality.max_output_tokens'
+                        label='Maximum output tokens'
+                        numeric
+                        min={0}
+                      />
+                    </div>
+                  </fieldset>
+                  <RoutingDesk channels={props.channels} />
+                </TabsContent>
+                <TabsContent value='scoped' className='pt-3'>
+                  <ScopedPolicyEditor quick />
+                </TabsContent>
+              </>
+            )}
             <TabsContent value='quick' className='pt-3'>
               <QuickOperations
                 channels={props.channels}
@@ -246,13 +306,25 @@ export function ConfigEditor(props: {
             <TabsContent value='directory' className='pt-3'>
               <ModelDirectory channels={props.channels} />
             </TabsContent>
-            <TabsContent value='routes' className='pt-3' keepMounted>
+            <TabsContent
+              value='routes'
+              className='pt-3'
+              keepMounted={!props.compact}
+            >
               <LineEditor channels={props.channels} />
             </TabsContent>
-            <TabsContent value='bindings' className='pt-3' keepMounted>
+            <TabsContent
+              value='bindings'
+              className='pt-3'
+              keepMounted={!props.compact}
+            >
               <BindingEditor />
             </TabsContent>
-            <TabsContent value='policies' className='pt-3' keepMounted>
+            <TabsContent
+              value='policies'
+              className='pt-3'
+              keepMounted={!props.compact}
+            >
               <PolicyEditor />
               <ProbeCostEditor
                 value={{
@@ -280,7 +352,7 @@ export function ConfigEditor(props: {
                 }
               />
               <ExecutionSettings />
-              <ScopedPolicyEditor />
+              {!props.compact && <ScopedPolicyEditor />}
               <DiagnosticSettings />
             </TabsContent>
           </Tabs>
