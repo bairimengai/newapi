@@ -145,6 +145,23 @@ func Register(group *gin.RouterGroup) {
 		}
 		ok(c, Default.States())
 	})
+	group.GET("/concurrency", func(c *gin.Context) {
+		var userID *int
+		if v := c.Query("user_id"); v != "" {
+			id, err := strconv.Atoi(v)
+			if err != nil || id < 0 {
+				fail(c, errors.New("invalid user id"))
+				return
+			}
+			userID = &id
+		}
+		stats, err := Default.concurrency(c.Request.Context(), userID, time.Now())
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		ok(c, stats)
+	})
 	group.GET("/traces", func(c *gin.Context) {
 		page, size := pagination(c)
 		query, err := traceQuery(c, Default.db)

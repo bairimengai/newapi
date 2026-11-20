@@ -611,6 +611,6 @@ func (m *Manager) recoverExpiredNodes(ctx context.Context) error {
 		if err := tx.Model(&AttemptRecord{}).Where("trace_id IN (?) AND phase = ?", traces, "running").Updates(map[string]any{"phase": "unknown", "quality": "unknown", "error": "process ended before the attempt outcome was recorded"}).Error; err != nil {
 			return err
 		}
-		return tx.Model(&Trace{}).Where("status = ? AND node_id <> ? AND node_id NOT IN (?)", "running", "", live).Updates(map[string]any{"status": "unknown", "error": "process ended before a final diagnostic record"}).Error
+		return tx.Model(&Trace{}).Where("status = ? AND node_id <> ? AND node_id NOT IN (?)", "running", "", live).Updates(map[string]any{"status": "unknown", "closed_ns": time.Now().UnixNano(), "error": "process ended before a final diagnostic record"}).Error
 	})
 }

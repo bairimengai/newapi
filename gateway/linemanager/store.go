@@ -58,34 +58,37 @@ type StateRecord struct {
 	NextProbe           int64     `json:"next_probe"`
 }
 type Trace struct {
-	NodeID          string    `gorm:"size:100;index" json:"node_id,omitempty"`
-	ID              string    `gorm:"primaryKey;size:100" json:"id"`
-	CreatedAt       int64     `gorm:"index" json:"created_at"`
-	UserID          int       `gorm:"index" json:"user_id"`
-	TokenID         int       `gorm:"index" json:"token_id"`
-	Alias           string    `gorm:"index;size:200" json:"alias"`
-	LineID          string    `gorm:"index;size:120" json:"line_id"`
-	Revision        int64     `json:"revision"`
-	GroupName       string    `gorm:"size:200;index" json:"group_name"`
-	BindingSource   string    `gorm:"size:30" json:"binding_source"`
-	Status          string    `gorm:"size:24;index" json:"status"`
-	Quality         string    `gorm:"size:24" json:"quality"`
-	ActualLineID    string    `gorm:"size:120;index" json:"actual_line_id"`
-	AttemptsIndexed bool      `json:"-"`
-	DetailsExpired  bool      `json:"details_expired"`
-	Success         bool      `gorm:"index" json:"success"`
-	AttemptsCount   int       `json:"attempts_count"`
-	FailuresCount   int       `json:"failures_count"`
-	FirstPacketMS   *int64    `json:"first_packet_ms"`
-	FirstTextMS     *int64    `json:"first_text_ms"`
-	CompleteMS      int64     `json:"complete_ms"`
-	InputTokens     int64     `json:"input_tokens"`
-	OutputTokens    int64     `json:"output_tokens"`
-	UsageSource     string    `gorm:"size:30" json:"usage_source"`
-	ResponseWritten bool      `json:"response_written"`
-	Error           string    `gorm:"type:text" json:"error"`
-	Payload         LargeText `json:"-"`
-	Attempts        []Attempt `gorm:"-" json:"attempts,omitempty"`
+	RegisteredNS     int64     `json:"-"`
+	ClosedNS         int64     `gorm:"index" json:"-"`
+	StartConcurrency *int64    `json:"start_concurrency,omitempty"`
+	NodeID           string    `gorm:"size:100;index" json:"node_id,omitempty"`
+	ID               string    `gorm:"primaryKey;size:100" json:"id"`
+	CreatedAt        int64     `gorm:"index" json:"created_at"`
+	UserID           int       `gorm:"index" json:"user_id"`
+	TokenID          int       `gorm:"index" json:"token_id"`
+	Alias            string    `gorm:"index;size:200" json:"alias"`
+	LineID           string    `gorm:"index;size:120" json:"line_id"`
+	Revision         int64     `json:"revision"`
+	GroupName        string    `gorm:"size:200;index" json:"group_name"`
+	BindingSource    string    `gorm:"size:30" json:"binding_source"`
+	Status           string    `gorm:"size:24;index" json:"status"`
+	Quality          string    `gorm:"size:24" json:"quality"`
+	ActualLineID     string    `gorm:"size:120;index" json:"actual_line_id"`
+	AttemptsIndexed  bool      `json:"-"`
+	DetailsExpired   bool      `json:"details_expired"`
+	Success          bool      `gorm:"index" json:"success"`
+	AttemptsCount    int       `json:"attempts_count"`
+	FailuresCount    int       `json:"failures_count"`
+	FirstPacketMS    *int64    `json:"first_packet_ms"`
+	FirstTextMS      *int64    `json:"first_text_ms"`
+	CompleteMS       int64     `json:"complete_ms"`
+	InputTokens      int64     `json:"input_tokens"`
+	OutputTokens     int64     `json:"output_tokens"`
+	UsageSource      string    `gorm:"size:30" json:"usage_source"`
+	ResponseWritten  bool      `json:"response_written"`
+	Error            string    `gorm:"type:text" json:"error"`
+	Payload          LargeText `json:"-"`
+	Attempts         []Attempt `gorm:"-" json:"attempts,omitempty"`
 }
 type Attempt struct {
 	Protocol           string              `gorm:"size:30" json:"protocol"`
@@ -255,7 +258,7 @@ func Open(db *gorm.DB) (*Manager, error) {
 	// Single-instance startup cannot infer outcomes for interrupted requests.
 	// Register uncertainty without replaying inference, billing or health samples.
 	if !m.clustered() {
-		if err = m.db.Model(&Trace{}).Where("status = ?", "running").Updates(map[string]any{"status": "unknown", "error": "process ended before a final diagnostic record"}).Error; err != nil {
+		if err = m.db.Model(&Trace{}).Where("status = ?", "running").Updates(map[string]any{"status": "unknown", "closed_ns": time.Now().UnixNano(), "error": "process ended before a final diagnostic record"}).Error; err != nil {
 			return nil, err
 		}
 		if err = m.db.Model(&AttemptRecord{}).Where("phase = ?", "running").Updates(map[string]any{"phase": "unknown", "quality": "unknown", "error": "process ended before the attempt outcome was recorded"}).Error; err != nil {
@@ -355,6 +358,12 @@ func (m *Manager) saveTrace(trace Trace, recovered bool) error {
 		var existing Trace
 		err := tx.Where("id = ?", trace.ID).First(&existing).Error
 		if err == nil {
+			trace.StartConcurrency = existing.StartConcurrency
+			trace.RegisteredNS = existing.RegisteredNS
+			trace.ClosedNS = existing.ClosedNS
+			if existing.Status == "running" && trace.Status != "running" {
+				trace.ClosedNS = time.Now().UnixNano()
+			}
 			canRecover := recovered && existing.Status == "unknown" && existing.Error == "process ended before a final diagnostic record" && existing.UserID == trace.UserID && existing.TokenID == trace.TokenID && existing.Revision == trace.Revision && existing.Alias == trace.Alias && existing.LineID == trace.LineID
 			if existing.Status != "running" && !canRecover {
 				left, right := existing, trace

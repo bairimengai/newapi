@@ -1,5 +1,8 @@
 {
   "translation": {
+    "Peak concurrency in the last minute": "Пик одновременных запросов за последнюю минуту",
+    "Current concurrency": "Текущие параллельные запросы",
+    "Concurrency at request start": "Всего запросов на момент старта",
     "Delete conversation log": "Удалить журнал этого диалога",
     "Conversation log": "Журнал диалогов",
     "No retained conversation for this request": "Для этого запроса нет сохранённого диалога",

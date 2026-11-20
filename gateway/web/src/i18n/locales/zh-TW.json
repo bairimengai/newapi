@@ -1,5 +1,8 @@
 {
   "translation": {
+    "Peak concurrency in the last minute": "近 1 分鐘峰值並行數",
+    "Current concurrency": "目前並行數",
+    "Concurrency at request start": "開始時總並行數",
     "Delete conversation log": "清除此請求的正文",
     "Conversation log": "對話正文日誌",
     "No retained conversation for this request": "此請求沒有保留的對話正文",

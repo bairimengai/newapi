@@ -1,5 +1,8 @@
 {
   "translation": {
+    "Peak concurrency in the last minute": "Số yêu cầu đồng thời cao nhất trong phút qua",
+    "Current concurrency": "Số yêu cầu đồng thời hiện tại",
+    "Concurrency at request start": "Tổng yêu cầu đồng thời khi bắt đầu",
     "Delete conversation log": "Xóa nhật ký hội thoại này",
     "Conversation log": "Nhật ký hội thoại",
     "No retained conversation for this request": "Không có hội thoại được lưu cho yêu cầu này",

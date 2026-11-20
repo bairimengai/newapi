@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
@@ -30,6 +36,7 @@ it('counts a recovered request once and separates terminal outcomes within the r
   const rows = [
     {
       id: 'recovered',
+      start_concurrency: 37,
       status: 'success',
       user_id: 7,
       token_id: 12,
@@ -49,6 +56,10 @@ it('counts a recovered request once and separates terminal outcomes within the r
     { id: 'pending', status: 'running' },
   ]
   const get = vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+    if (url.endsWith('/concurrency')) {
+      expect(config?.params).toEqual({ user_id: 7 })
+      return { data: { success: true, data: { current: 1, peak_1m: 4 } } }
+    }
     if (url.startsWith('/api/log/self?')) {
       const id = new URL(url, 'http://localhost').searchParams.get('request_id')
       const base = usageLogSchema.parse({
@@ -95,6 +106,11 @@ it('counts a recovered request once and separates terminal outcomes within the r
     await within(screen.getByRole('table')).findByText('delivered-model')
   ).toBeTruthy()
   expect(screen.getByText('128 / 64')).toBeTruthy()
+  expect(within(screen.getByRole('table')).getByText('37')).toBeTruthy()
+  expect(screen.getByText('Current concurrency').textContent).toContain('1')
+  expect(
+    screen.getByText('Peak concurrency in the last minute').textContent
+  ).toContain('4')
   expect(screen.queryByText('earlier-error')).toBeNull()
   expect(screen.queryByText('other-user')).toBeNull()
   fireEvent.click(
@@ -111,6 +127,50 @@ it('counts a recovered request once and separates terminal outcomes within the r
           (config?.params as { user_id?: number } | undefined)?.user_id === 7
       )
   ).toBe(true)
+  fireEvent.change(screen.getByLabelText('Upstream model name'), {
+    target: { value: ' model-a ' },
+  })
+  fireEvent.change(screen.getByLabelText('Returned model'), {
+    target: { value: 'model-b' },
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Date Range' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Today' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Search' }))
+  await waitFor(() => {
+    const filtered = get.mock.calls
+      .map(
+        ([, config]) =>
+          config?.params as
+            | {
+                model?: string
+                start_time: number
+                end_time: number
+                status: string
+              }
+            | undefined
+      )
+      .filter(
+        (params): params is NonNullable<typeof params> =>
+          params?.model === 'model-a'
+      )
+    expect(filtered).toHaveLength(5)
+    for (const params of filtered) {
+      expect(params).toMatchObject({
+        returned_model: 'model-b',
+        start_time: expect.any(Number),
+        end_time: expect.any(Number),
+        page: 1,
+        user_id: 7,
+      })
+      expect(params.start_time).toBeLessThan(params.end_time)
+      expect(params.status).not.toBe('running')
+    }
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Reset' }))
+  expect(screen.getByRole('button', { name: 'Date Range' })).toBeTruthy()
+  expect(
+    (screen.getByLabelText('Returned model') as HTMLInputElement).value
+  ).toBe('')
 })
 it('narrows a truncated log window and leaves an unconfirmed retry error unlinked', async () => {
   const { loadUserResultLogs } = await import('../lib/user-result-logs')

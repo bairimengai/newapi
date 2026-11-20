@@ -415,6 +415,7 @@ export type Attempt = {
   quality_reason?: string
 }
 export type Trace = {
+  start_concurrency?: number
   status?: string
   quality?: string
   group_name?: string

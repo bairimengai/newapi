@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -92,6 +93,44 @@ func TestProtocolObservationAndUnwrittenQualityBoundary(t *testing.T) {
 		assert.Nil(t, o.firstText)
 		assert.Nil(t, o.firstPacket)
 	})
+}
+
+func TestStreamHealthUsesCanonicalBillingUsage(t *testing.T) {
+	const stream = "data: " + `{"choices":[{"delta":{"content":"hello"}}],"usage":{"prompt_tokens":0,"completion_tokens":0}}` + "\n\ndata: [DONE]\n\n"
+	for _, tc := range []struct {
+		name      string
+		tokens    int
+		estimated bool
+		source    string
+		outcome   healthkit.Outcome
+	}{
+		{"upstream final count", 10116, false, "upstream", healthkit.Success},
+		{"genuine zero output", 0, false, "upstream", healthkit.Failure},
+		{"estimated usage excluded by policy", 10116, true, "estimated", healthkit.Unknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			cfg := DefaultConfig()
+			cfg.Quality.MinOutputTokens = 500
+			c.Set(requestKey, &Request{Config: cfg})
+			o := StartObservation(c, true)
+			o.readUpstream([]byte(stream))
+			_, err := c.Writer.WriteString(stream)
+			require.NoError(t, err)
+			usage := &dto.Usage{BillingUsage: dto.NewGeminiChatBillingUsage(&dto.GeminiUsageMetadata{
+				PromptTokenCount: 111009, CandidatesTokenCount: tc.tokens,
+			})}
+			usage.BillingUsage.Estimated = tc.estimated
+			require.Nil(t, CheckResponse(c, usage))
+			e := o.Evidence(true)
+			require.NotNil(t, e.OutputTokens)
+			require.NotNil(t, e.InputTokens)
+			assert.EqualValues(t, tc.tokens, *e.OutputTokens)
+			assert.EqualValues(t, 111009, *e.InputTokens)
+			assert.Equal(t, tc.source, e.UsageSource)
+			assert.Equal(t, tc.outcome, o.assessment.Outcome)
+		})
+	}
 }
 
 func TestShortReplyDeliveryRequiresValidBufferedReplyAndOnlyLengthFailure(t *testing.T) {

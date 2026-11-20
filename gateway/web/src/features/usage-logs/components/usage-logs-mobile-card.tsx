@@ -320,6 +320,12 @@ export function UsageLogsMobileList<TData>({
                 resultStatus={resultStatus}
               />
             )}
+            {logCategory === 'user-results' && !!logType && (
+              <SummaryField
+                label={t('Concurrency at request start')}
+                cell={cells.get('start_concurrency')}
+              />
+            )}
             {logCategory === 'task' && <TaskLogsCard cells={cells} />}
             {logCategory === 'drawing' && <DrawingLogsCard cells={cells} />}
           </div>

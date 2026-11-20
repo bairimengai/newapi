@@ -68,9 +68,21 @@ func (m *Manager) StartTrace(trace Trace) error {
 func (m *Manager) StartTraceContext(parent context.Context, trace Trace) error {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
+	trace.RegisteredNS = time.Now().UnixNano()
 	trace.Status = "running"
 	trace.Payload = "[]"
-	return m.db.WithContext(ctx).Create(&trace).Error
+	// Sample registered requests in the shared trace store, including this
+	// transaction's insert. Retries update the same row.
+	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&trace).Error; err != nil {
+			return err
+		}
+		var running int64
+		if err := tx.Model(&Trace{}).Where("status = ?", "running").Count(&running).Error; err != nil {
+			return err
+		}
+		return tx.Model(&trace).UpdateColumn("start_concurrency", running).Error
+	})
 }
 
 // Backfill is restartable and bounded. Preserve old JSON until retention;

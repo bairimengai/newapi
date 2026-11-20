@@ -17,9 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueries, useQuery } from '@tanstack/react-query'
-import { flexRender, type ColumnDef } from '@tanstack/react-table'
+import {
+  flexRender,
+  type CellContext,
+  type ColumnDef,
+} from '@tanstack/react-table'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
 import { DataTablePage, useDataTable } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
@@ -35,6 +40,7 @@ import { usageLogSchema, type UsageLog } from '../data/schema'
 import { useLogBillingSource } from '../lib/billing-source'
 import { loadUserResultLogs } from '../lib/user-result-logs'
 import { useCommonLogsColumns } from './columns/common-logs-columns'
+import { CompactDateTimeRangePicker } from './compact-date-time-range-picker'
 import { LogsFilterInput, LogsFilterToolbar } from './logs-filter-toolbar'
 import { ModelBadge } from './model-badge'
 import { UsageLogsMobileList } from './usage-logs-mobile-card'
@@ -47,7 +53,32 @@ const outcomes = [
   ['cancelled', 'Cancelled', 'neutral', 'bg-slate-400'],
   ['unknown', 'Unknown', 'neutral', 'bg-zinc-400'],
 ] as const
-const emptyFilters = { request_id: '', alias: '' }
+type ResultFilters = {
+  request_id: string
+  alias: string
+  model: string
+  returned_model: string
+  start_time?: number
+  end_time?: number
+}
+type ResultsPage = Page<Trace> & {
+  coverage?: { attempt_filter_incomplete: boolean }
+}
+const emptyFilters: ResultFilters = {
+  request_id: '',
+  alias: '',
+  model: '',
+  returned_model: '',
+}
+function activeFilters(filters: ResultFilters) {
+  return [
+    filters.request_id,
+    filters.alias,
+    filters.model,
+    filters.returned_model,
+    filters.start_time != null || filters.end_time != null,
+  ].filter(Boolean).length
+}
 const emptyRows: Trace[] = []
 
 export function UserResultsTable({ userId }: { userId?: number }) {
@@ -60,6 +91,14 @@ export function UserResultsTable({ userId }: { userId?: number }) {
   })
   const [draft, setDraft] = useState(emptyFilters)
   const [filters, setFilters] = useState(emptyFilters)
+  const running = useQuery({
+    queryKey: ['line-manager', 'concurrency', userId],
+    queryFn: () =>
+      readManager<{ current: number; peak_1m: number }>('/concurrency', {
+        user_id: userId,
+      }),
+    refetchInterval: 5000,
+  })
   const results = useQueries({
     queries: outcomes.map(([status], index) => {
       const params = {
@@ -69,10 +108,14 @@ export function UserResultsTable({ userId }: { userId?: number }) {
         user_id: userId,
         request_id: filters.request_id || undefined,
         alias: filters.alias || undefined,
+        model: filters.model || undefined,
+        returned_model: filters.returned_model || undefined,
+        start_time: filters.start_time,
+        end_time: filters.end_time,
       }
       return {
         queryKey: ['line-manager', 'user-results', params],
-        queryFn: () => readManager<Page<Trace>>('/traces', params),
+        queryFn: () => readManager<ResultsPage>('/traces', params),
       }
     }),
   })
@@ -104,25 +147,26 @@ export function UserResultsTable({ userId }: { userId?: number }) {
   })
   const rows = useMemo(
     () =>
-      traces.map(
-        (trace) =>
-          native.data?.[trace.id] ??
-          usageLogSchema.parse({
-            id: 0,
-            type: 0,
-            user_id: trace.user_id,
-            created_at: trace.created_at,
-            request_id: trace.id,
-            model_name: trace.alias,
-            content: trace.error || '',
-          })
-      ),
+      traces.map((trace) => {
+        const log = native.data?.[trace.id]
+        // Anchor the displayed time to the same request start as the range filter.
+        if (log) return { ...log, created_at: trace.created_at }
+        return usageLogSchema.parse({
+          id: 0,
+          type: 0,
+          user_id: trace.user_id,
+          created_at: trace.created_at,
+          request_id: trace.id,
+          model_name: trace.alias,
+          content: trace.error || '',
+        })
+      }),
     [traces, native.data]
   )
   const [, label, color] = outcomes[selected]
   const columns = useMemo<ColumnDef<UsageLog>[]>(
-    () =>
-      commonColumns.map((column) => {
+    () => [
+      ...commonColumns.map((column) => {
         const key =
           column.id ?? ('accessorKey' in column ? column.accessorKey : '')
         return {
@@ -132,7 +176,7 @@ export function UserResultsTable({ userId }: { userId?: number }) {
             mobileTitle: key === 'model_name',
             mobileBadge: key === 'created_at',
           },
-          cell: (ctx) => {
+          cell: (ctx: CellContext<UsageLog, unknown>) => {
             const log = ctx.row.original
             if (key === 'created_at') {
               return (
@@ -194,6 +238,16 @@ export function UserResultsTable({ userId }: { userId?: number }) {
           },
         }
       }),
+      {
+        id: 'start_concurrency',
+        header: t('Concurrency at request start'),
+        accessorFn: (row) => byId.get(row.request_id)?.start_concurrency,
+        cell: ({ getValue }) => {
+          const count = getValue<number | undefined>()
+          return count == null ? '—' : formatNumber(count)
+        },
+      },
+    ],
     [commonColumns, byId, t, label, color, sensitiveVisible]
   )
   const { table } = useDataTable({
@@ -213,6 +267,8 @@ export function UserResultsTable({ userId }: { userId?: number }) {
         [
           ['request_id', 'Request ID'],
           ['alias', 'Public model alias'],
+          ['model', 'Upstream model name'],
+          ['returned_model', 'Returned model'],
         ] as const
       ).map(([key, label]) => (
         <LogsFilterInput
@@ -225,6 +281,24 @@ export function UserResultsTable({ userId }: { userId?: number }) {
           }
         />
       ))}
+      <CompactDateTimeRangePicker
+        className='h-8'
+        start={
+          draft.start_time == null
+            ? undefined
+            : new Date(draft.start_time * 1000)
+        }
+        end={
+          draft.end_time == null ? undefined : new Date(draft.end_time * 1000)
+        }
+        onChange={({ start, end }) =>
+          setDraft({
+            ...draft,
+            start_time: start && Math.floor(start.getTime() / 1000),
+            end_time: end && Math.floor(end.getTime() / 1000),
+          })
+        }
+      />
     </>
   )
   const counts = (
@@ -233,6 +307,22 @@ export function UserResultsTable({ userId }: { userId?: number }) {
       role='group'
       aria-label={t('Result')}
     >
+      <span className='px-1 text-xs'>
+        {t('Current concurrency')}{' '}
+        <strong className='font-mono tabular-nums'>
+          {running.data && !running.isError
+            ? formatNumber(running.data.current)
+            : '—'}
+        </strong>
+      </span>
+      <span className='px-1 text-xs'>
+        {t('Peak concurrency in the last minute')}{' '}
+        <strong className='font-mono tabular-nums'>
+          {running.data && !running.isError
+            ? formatNumber(running.data.peak_1m)
+            : '—'}
+        </strong>
+      </span>
       {outcomes.map(([status, label, , accent], index) => (
         <Button
           key={status}
@@ -297,10 +387,7 @@ export function UserResultsTable({ userId }: { userId?: number }) {
               <p className='text-muted-foreground text-xs'>{scopeNote}</p>
             }
             mobileFilters={fields}
-            mobileFilterCount={
-              Number(Boolean(filters.alias)) +
-              Number(Boolean(filters.request_id))
-            }
+            mobileFilterCount={activeFilters(filters)}
             actionStart={
               !mobile && (
                 <span className='text-muted-foreground text-xs'>
@@ -308,23 +395,29 @@ export function UserResultsTable({ userId }: { userId?: number }) {
                 </span>
               )
             }
-            hasActiveFilters={
-              !!(
-                draft.alias ||
-                draft.request_id ||
-                filters.alias ||
-                filters.request_id
-              )
-            }
+            hasActiveFilters={activeFilters(draft) + activeFilters(filters) > 0}
             searchLoading={query.isFetching}
             onSearch={() => {
+              if (
+                draft.start_time != null &&
+                draft.end_time != null &&
+                draft.start_time > draft.end_time
+              ) {
+                toast.error(t('Start time must not be after end time.'))
+                return
+              }
               const next = {
+                ...draft,
+                model: draft.model.trim(),
+                returned_model: draft.returned_model.trim(),
                 request_id: draft.request_id.trim(),
                 alias: draft.alias.trim(),
               }
               if (
-                next.request_id === filters.request_id &&
-                next.alias === filters.alias &&
+                Object.entries(next).every(
+                  ([key, value]) =>
+                    filters[key as keyof ResultFilters] === value
+                ) &&
                 pagination.pageIndex === 0
               ) {
                 if (traces.length) void native.refetch()
@@ -341,6 +434,15 @@ export function UserResultsTable({ userId }: { userId?: number }) {
               table.setPageIndex(0)
             }}
           />
+          {results.some(
+            (result) => result.data?.coverage?.attempt_filter_incomplete
+          ) && (
+            <p role='status' className='text-muted-foreground text-xs'>
+              {t(
+                'Some matching requests have expired attempt details. Attempt filters cannot include those records; narrow the time range for a complete result.'
+              )}
+            </p>
+          )}
           {(query.isError || native.isError) && (
             <ErrorState
               onRetry={() => {

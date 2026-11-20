@@ -551,30 +551,7 @@ func (o *Observer) Evidence(completed bool) healthkit.Evidence {
 }
 
 func CheckResponse(c *gin.Context, usage *dto.Usage) *types.NewAPIError {
-	o := observation(c)
-	if o == nil {
-		return nil
-	}
-	if !o.stream {
-		o.mu.Lock()
-		if o.upstream.Len() > 0 {
-			o.inspect(o.upstream.Bytes())
-		} else {
-			o.inspect(o.buffer.Bytes())
-			o.estimated = true
-		}
-		o.mu.Unlock()
-	}
-	if usage != nil && o.outputTokens == nil {
-		o.mu.Lock()
-		n := int64(usage.CompletionTokens)
-		o.outputTokens = &n
-		o.inputTokens = int64(usage.PromptTokens)
-		o.inputObserved = true
-		o.estimated = true
-		o.mu.Unlock()
-	}
-	if err := CheckQuality(c); err != nil {
+	if err := checkQuality(c, usage); err != nil {
 		return types.NewErrorWithStatusCode(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
 	}
 	return nil
@@ -584,16 +561,40 @@ func CheckResponse(c *gin.Context, usage *dto.Usage) *types.NewAPIError {
 // Only a fully buffered, unwritten response can be rejected for retry. For an
 // already written stream native settlement runs and quality still marks health.
 func CheckQuality(c *gin.Context) error {
+	return checkQuality(c, nil)
+}
+
+func checkQuality(c *gin.Context, usage *dto.Usage) error {
 	r := RequestOf(c)
 	o := observation(c)
 	if r == nil || o == nil {
 		return nil
 	}
+	o.mu.Lock()
 	if !o.stream {
-		o.mu.Lock()
-		o.inspect(o.upstream.Bytes())
-		o.mu.Unlock()
+		if o.upstream.Len() > 0 {
+			o.inspect(o.upstream.Bytes())
+		} else {
+			o.inspect(o.buffer.Bytes())
+			o.estimated = true
+		}
 	}
+	if usage != nil {
+		// Compatible relays may leave the outer usage fields at zero while
+		// carrying the provider's final counters inside the billing snapshot.
+		final, canonical := usage.BillingUsage.CanonicalUsage()
+		if canonical || o.outputTokens == nil {
+			if !canonical {
+				final = usage
+			}
+			n := int64(final.CompletionTokens)
+			o.outputTokens = &n
+			o.inputTokens = int64(final.PromptTokens)
+			o.inputObserved = true
+			o.estimated = !canonical || usage.BillingUsage.Estimated
+		}
+	}
+	o.mu.Unlock()
 	evidence := o.Evidence(true)
 	rule := ProtocolQualityRule(o, qualityRule(r.Config.PolicyFor(r.Target).Quality))
 	assessment := healthkit.Assess(rule, evidence)

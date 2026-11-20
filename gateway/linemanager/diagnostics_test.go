@@ -70,6 +70,7 @@ func verifyExtendedRetentionContract(t *testing.T, m *Manager) {
 func TestAttemptProgressSurvivesRestartWithoutInventingOutcome(t *testing.T) {
 	m := testHealthManager(t)
 	trace := Trace{ID: "progress-crash", CreatedAt: time.Now().Unix(), UserID: 7, Alias: "a", Status: "running"}
+	require.NoError(t, m.StartTrace(Trace{ID: "overlapping-request"}))
 	require.NoError(t, m.StartTrace(trace))
 	trace.Attempts = []Attempt{{Phase: "completed", Number: 1, ChannelID: 1, Model: "m", Quality: "failure", ErrorCode: "rate", Status: 429, UsageSource: "unknown"}, {Phase: "running", Number: 2, ChannelID: 2, Model: "n", Quality: "unknown", UsageSource: "unknown"}}
 	trace.AttemptsCount = 2
@@ -79,6 +80,8 @@ func TestAttemptProgressSurvivesRestartWithoutInventingOutcome(t *testing.T) {
 	detail, err := restarted.TraceDetail(trace.ID)
 	require.NoError(t, err)
 	require.Equal(t, "unknown", detail.Status)
+	require.NotNil(t, detail.StartConcurrency)
+	require.EqualValues(t, 2, *detail.StartConcurrency)
 	require.Len(t, detail.Attempts, 2)
 	require.Equal(t, "completed", detail.Attempts[0].Phase)
 	require.Equal(t, 429, detail.Attempts[0].Status)
@@ -168,6 +171,7 @@ func TestTraceFiltersIgnoreUnrelatedLegacyRows(t *testing.T) {
 
 // Also called by the real three-dialect migration matrix.
 func verifyDiagnostics(t *testing.T, m *Manager) {
+	verifyConcurrencyWindow(t, m)
 	t.Helper()
 	now := time.Now()
 	trace := Trace{ID: "diagnostics-test-request", CreatedAt: now.Unix(), Alias: "a", LineID: "daily", GroupName: "default", Revision: 2}
@@ -264,4 +268,34 @@ func TestBoundRequestWithoutEligibleChannelStillHasTrace(t *testing.T) {
 	var count int64
 	require.NoError(t, m.db.Model(&Incident{}).Where("request_id = ? AND kind = ?", trace.ID, "no_backup").Count(&count).Error)
 	require.EqualValues(t, 1, count)
+}
+
+func verifyConcurrencyWindow(t *testing.T, m *Manager) {
+	t.Helper()
+	now := time.Now()
+	at := func(seconds int) int64 { return now.Add(time.Duration(seconds) * time.Second).UnixNano() }
+	rows := []Trace{
+		{ID: "window-expired", UserID: 123, RegisteredNS: at(-80), ClosedNS: at(-60), Status: "failed"},
+		{ID: "window-boundary", UserID: 123, RegisteredNS: at(-80), ClosedNS: at(-55), Status: "success"},
+		{ID: "window-old", UserID: 123, RegisteredNS: at(-65), Status: "running"},
+		{ID: "window-short", UserID: 123, RegisteredNS: at(-58), ClosedNS: at(-58) + 1, Status: "success"},
+		{ID: "window-next", UserID: 123, RegisteredNS: at(-58) + 1, ClosedNS: at(-54), Status: "cancelled"},
+		{ID: "window-other", UserID: 124, RegisteredNS: at(-70), Status: "running"},
+	}
+	require.NoError(t, m.db.Create(&rows).Error)
+	defer func() {
+		for _, row := range rows {
+			require.NoError(t, m.db.Where("id = ?", row.ID).Delete(&Trace{}).Error)
+		}
+	}()
+	userID := 123
+	scoped, err := m.concurrency(context.Background(), &userID, now)
+	require.NoError(t, err)
+	require.Equal(t, concurrencyStats{Current: 1, Peak: 3}, scoped)
+	global, err := m.concurrency(context.Background(), nil, now)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, global.Peak, 4)
+	next, err := m.concurrency(context.Background(), &userID, now.Add(time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, concurrencyStats{Current: 1, Peak: 1}, next)
 }

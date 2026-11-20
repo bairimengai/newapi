@@ -1,5 +1,8 @@
 {
   "translation": {
+    "Peak concurrency in the last minute": "直近1分間の最大同時リクエスト数",
+    "Current concurrency": "現在の同時リクエスト数",
+    "Concurrency at request start": "開始時の総同時リクエスト数",
     "Delete conversation log": "この会話ログを削除",
     "Conversation log": "会話ログ",
     "No retained conversation for this request": "このリクエストの会話記録はありません",

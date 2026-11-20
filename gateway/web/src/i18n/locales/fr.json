@@ -1,5 +1,8 @@
 {
   "translation": {
+    "Peak concurrency in the last minute": "Pic de requêtes simultanées sur la dernière minute",
+    "Current concurrency": "Requêtes en cours",
+    "Concurrency at request start": "Requêtes simultanées au départ",
     "Delete conversation log": "Supprimer ce journal de conversation",
     "Conversation log": "Journal des conversations",
     "No retained conversation for this request": "Aucune conversation conservée pour cette requête",
