@@ -163,9 +163,9 @@ func TestManualProbeWorksWithAutomaticRecoveryOff(t *testing.T) {
 	calls := 0
 	runRecoveryFixtureUntilIdle(t, m, func(context.Context, int, string) healthkit.Evidence {
 		calls++
-		return healthkit.Evidence{Completed: true, TextPresent: true}
+		return oneTokenProbeReply()
 	})
-	assert.Equal(t, 2, calls)
+	assert.Equal(t, 1, calls)
 	assert.Equal(t, "available", m.states["model:1:m"].Status)
 	require.NoError(t, m.Action("model:1:m", "disable", 0, "manual"))
 	require.Error(t, m.Action("model:1:m", "probe", 0, "must reject"))
@@ -427,7 +427,10 @@ func TestProbeSlicesGiveAutomaticRecoveryATurnAndResumeAfterRestart(t *testing.T
 	calls := 0
 	probe := func(context.Context, int, string) healthkit.Evidence {
 		calls++
-		return healthkit.Evidence{Completed: true, TextPresent: true}
+		if calls > 2 {
+			return oneTokenProbeReply()
+		}
+		return healthkit.Evidence{Completed: true}
 	}
 	m.runRecovery(context.Background(), probe)
 	assert.Equal(t, 2, calls, "one explicit slice and one independent automatic slice must both run")
@@ -452,7 +455,7 @@ func TestProbeSlicesGiveAutomaticRecoveryATurnAndResumeAfterRestart(t *testing.T
 	var ledger ProbeBudgetLedger
 	require.NoError(t, m.db.Where("scope = ?", "global").First(&ledger).Error)
 	assert.EqualValues(t, 4, ledger.Calls)
-	assert.EqualValues(t, 4, ledger.Unknown, "unknown usage remains fully reserved across slice and restart")
+	assert.EqualValues(t, 2, ledger.Unknown, "unknown usage remains fully reserved across slice and restart")
 	// A queued automatic round must not survive a later explicit enable forever.
 	require.NoError(t, m.db.Model(&ProbeTask{}).Where("id = ?", automatic.ID).Update("status", "queued").Error)
 	require.NoError(t, restarted.expireQueuedRecoveryTasks(restarted.Snapshot().Revision))
@@ -500,7 +503,12 @@ func penalizeRecoveryEntity(t *testing.T, m *Manager, entity HealthEntity) {
 	require.NotNil(t, event)
 	require.NoError(t, m.persistHealthLocked([]healthkit.State{state}, []healthkit.Event{*event}, "", ""))
 }
-func TestRecoveryPerAliasRequiresNormalCandidateAndAllModeKeepsIsolation(t *testing.T) {
+func oneTokenProbeReply() healthkit.Evidence {
+	input, output := int64(4), int64(1)
+	return healthkit.Evidence{Completed: true, TextPresent: true, UsageSource: "upstream", InputTokens: &input, OutputTokens: &output}
+}
+
+func TestOneEligibleCandidateRestoresLineWithoutClearingItsOtherPenalties(t *testing.T) {
 	for _, coverage := range []string{"", "all"} {
 		t.Run("mode_"+coverage, func(t *testing.T) {
 			m, line := recoveryFixture(t, coverage)
@@ -511,55 +519,43 @@ func TestRecoveryPerAliasRequiresNormalCandidateAndAllModeKeepsIsolation(t *test
 			calls := map[int]int{}
 			runRecoveryFixtureUntilIdle(t, m, func(_ context.Context, id int, _ string) healthkit.Evidence {
 				calls[id]++
-				return healthkit.Evidence{Completed: true, TextPresent: true}
+				return oneTokenProbeReply()
 			})
 			assert.Zero(t, calls[1], "parent recovery must not bypass independently disabled candidate")
-			assert.Equal(t, 2, calls[2])
-			assert.Equal(t, 2, calls[3])
+			assert.Equal(t, 1, calls[2]+calls[3])
 			assert.Equal(t, "disabled", m.states[bad.Key()].Status)
-			want := "available"
-			if coverage == "all" {
-				want = "disabled"
-			}
-			assert.Equal(t, want, m.states[line.Key()].Status)
+			assert.Equal(t, "available", m.states[line.Key()].Status)
 		})
 	}
 }
-func TestRecoveryPreservesSameProviderDifferentAliasQualityAndThreshold(t *testing.T) {
-	m, line := recoveryFixture(t, "")
-	cfg := m.Snapshot().Config
-	cfg.Routing.Lines[0].Pools[0].Channels = cfg.Routing.Lines[0].Pools[0].Channels[:1]
-	cfg.Routing.Lines[0].Pools[1].Channels = cfg.Routing.Lines[0].Pools[0].Channels
-	strict := cfg.Quality
-	strict.MinOutputTokens = 10
-	shortRecovery := cfg.Recovery
-	shortRecovery.Attempts = 1
-	shortRecovery.Successes = 1
-	cfg.Policies.Overrides = append(cfg.Policies.Overrides, PolicyOverride{Scope: "alias", LineID: "main", Alias: "b", Quality: &strict}, PolicyOverride{Scope: "alias", LineID: "main", Alias: "a", Recovery: &shortRecovery})
-	_, err := m.Publish(m.Snapshot().Revision, cfg, 1, "distinct aliases")
-	require.NoError(t, err)
-	for _, target := range recoveryTargets(cfg, line) {
-		m.Epochs(target.route())
-	}
-	penalizeRecoveryEntity(t, m, line)
-	require.NoError(t, m.Action(line.Key(), "probe", 0, "test"))
-	calls := 0
-	input, output := int64(4), int64(2)
-	runRecoveryFixtureUntilIdle(t, m, func(context.Context, int, string) healthkit.Evidence {
-		calls++
-		return healthkit.Evidence{Completed: true, TextPresent: true, UsageSource: "upstream", InputTokens: &input, OutputTokens: &output}
-	})
-	assert.Equal(t, 4, calls, "one short-alias pass and three independently evaluated strict-alias probes")
-	assert.Equal(t, "disabled", m.states[line.Key()].Status)
-	var attempts []ProbeAttempt
-	require.NoError(t, m.db.Order("alias").Find(&attempts).Error)
-	require.Len(t, attempts, 4)
-	assert.Equal(t, "a", attempts[0].Alias)
-	assert.Equal(t, "success", attempts[0].Outcome)
-	for _, attempt := range attempts[1:] {
-		assert.Equal(t, "b", attempt.Alias)
-		assert.Equal(t, "failure", attempt.Outcome)
-		assert.NotEmpty(t, attempt.QualityReason)
+func TestProbeRestoresOnFirstValidTokenDespiteUserMinimum(t *testing.T) {
+	for _, mode := range []string{"inspection", "recovery"} {
+		t.Run(mode, func(t *testing.T) {
+			m, line := recoveryFixture(t, "all")
+			cfg := m.Snapshot().Config
+			cfg.Quality.MinOutputTokens = 500
+			cfg.Probes.MaxOutputTokens = 64
+			_, err := m.Publish(m.Snapshot().Revision, cfg, 1, "strict user quality")
+			require.NoError(t, err)
+			for _, target := range recoveryTargets(cfg, line) {
+				m.Epochs(target.route())
+			}
+			penalizeRecoveryEntity(t, m, line)
+			_, tasks, err := m.createProbeBatch(ProbeBatchInput{RequestID: "short-output", Keys: []string{line.Key()}, Mode: mode, Reason: "availability"}, 1)
+			require.NoError(t, err)
+			calls := 0
+			reply := oneTokenProbeReply()
+			runProbeBatchFixtureUntilIdle(t, m, func(context.Context, int, string) healthkit.Evidence {
+				calls++
+				return reply
+			})
+			assert.Equal(t, 1, calls)
+			assert.Equal(t, "available", m.states[line.Key()].Status)
+			var a ProbeAttempt
+			require.NoError(t, m.db.Where("task_id = ?", tasks[0].ID).First(&a).Error)
+			assert.Equal(t, "success", a.Outcome)
+			assert.Equal(t, "output_tokens_below_minimum", healthkit.Assess(qualityRule(cfg.Quality), reply).Primary)
+		})
 	}
 }
 func TestProbeBatchPauseResumeCancelRetainsUnknownAndNeverReplays(t *testing.T) {
@@ -604,7 +600,7 @@ func TestProbeBatchPauseResumeCancelRetainsUnknownAndNeverReplays(t *testing.T) 
 	assert.Equal(t, int64(2), ledger.Calls)
 	assert.Equal(t, int64(2), ledger.Unknown)
 	assert.Equal(t, 2*attempt.ReservedTokens, ledger.Tokens)
-	assert.Equal(t, "available", m.states[line.Key()].Status, "inspection never mutates availability")
+	assert.Equal(t, "available", m.states[line.Key()].Status, "unknown usage on an available line is not a user failure")
 	require.Error(t, m.controlProbeBatch(batch.ID, "resume", "must reject cancelled batch", 1))
 	restarted, err := Open(m.db)
 	require.NoError(t, err)
@@ -626,6 +622,63 @@ func TestProbeBatchPauseResumeCancelRetainsUnknownAndNeverReplays(t *testing.T) 
 	assert.Zero(t, revoked.Actual)
 }
 
+func TestInspectionRecoveryRequiresEvidenceOfAUsableReply(t *testing.T) {
+	zero, one := int64(0), int64(1)
+	for _, tc := range []struct {
+		name     string
+		evidence healthkit.Evidence
+		recovers bool
+	}{
+		{"complete text without reported usage", healthkit.Evidence{Completed: true, TextPresent: true}, true},
+		{"reported zero with text", healthkit.Evidence{Completed: true, TextPresent: true, OutputTokens: &zero, UsageSource: "upstream"}, false},
+		{"empty reply with missing usage", healthkit.Evidence{Completed: true}, false},
+		{"usage only", healthkit.Evidence{Completed: true, OutputTokens: &one, UsageSource: "upstream"}, false},
+		{"partial observation", healthkit.Evidence{Completed: true, TextPresent: true, ObservationIncomplete: true}, false},
+		{"unfinished", healthkit.Evidence{TextPresent: true, OutputTokens: &one, UsageSource: "upstream"}, false},
+		{"upstream error", healthkit.Evidence{Completed: true, TextPresent: true, Error: "provider error", Attribution: "upstream"}, false},
+		{"cancelled", healthkit.Evidence{Completed: true, TextPresent: true, Cancelled: true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _ := recoveryFixture(t, "")
+			entity := HealthEntity{Scope: "route_candidate", LineID: "main", Alias: "b", ChannelID: 3, Model: "m"}
+			penalizeRecoveryEntity(t, m, entity)
+			_, tasks, err := m.createProbeBatch(ProbeBatchInput{RequestID: "validate-reply", Keys: []string{entity.Key()}, Mode: "inspection", Reason: "availability"}, 1)
+			require.NoError(t, err)
+			m.runProbeBatches(context.Background(), func(context.Context, int, string) healthkit.Evidence {
+				return tc.evidence
+			})
+			var attempt ProbeAttempt
+			require.NoError(t, m.db.Where("task_id = ?", tasks[0].ID).First(&attempt).Error)
+			assert.Equal(t, tc.recovers, attempt.Outcome == "success")
+			assert.Equal(t, tc.recovers, m.states[entity.Key()].Status == "available")
+			if tc.evidence.OutputTokens == nil {
+				assert.Nil(t, attempt.OutputTokens)
+				assert.Equal(t, "unknown_usage", attempt.Status)
+				assert.Equal(t, attempt.ReservedTokens, attempt.AccountedTokens)
+			}
+		})
+	}
+}
+
+func TestInspectionInFlightCannotUndoManualDisable(t *testing.T) {
+	m, _ := recoveryFixture(t, "")
+	target := HealthEntity{Scope: "route_candidate", LineID: "main", Alias: "a", ChannelID: 1, Model: "m"}
+	penalizeRecoveryEntity(t, m, target)
+	input := ProbeBatchInput{RequestID: "manual-during-probe", Keys: []string{target.Key()}, Mode: "inspection", Reason: "availability"}
+	_, _, err := m.createProbeBatch(input, 1)
+	require.NoError(t, err)
+	m.runProbeBatches(context.Background(), func(context.Context, int, string) healthkit.Evidence {
+		require.NoError(t, m.Action(target.Key(), "disable", 0, "manual override"))
+		return oneTokenProbeReply()
+	})
+	state := m.engine.Snapshot(target.Key())
+	assert.True(t, state.Manual)
+	assert.Equal(t, healthkit.Disabled, state.Phase)
+	input.RequestID = "manually-disabled"
+	_, _, err = m.createProbeBatch(input, 1)
+	require.Error(t, err)
+}
+
 func TestRecoveryEmptyAliasAndCooldownConfiguration(t *testing.T) {
 	m, line := recoveryFixture(t, "")
 	cfg := m.Snapshot().Config
@@ -640,9 +693,9 @@ func TestRecoveryEmptyAliasAndCooldownConfiguration(t *testing.T) {
 	penalizeRecoveryEntity(t, m, line)
 	require.NoError(t, m.Action(line.Key(), "probe", 0, "coverage"))
 	runRecoveryFixtureUntilIdle(t, m, func(context.Context, int, string) healthkit.Evidence {
-		return healthkit.Evidence{Completed: true, TextPresent: true}
+		return oneTokenProbeReply()
 	})
-	assert.Equal(t, "disabled", m.states[line.Key()].Status, "an empty alias must not disappear from coverage")
+	assert.Equal(t, "available", m.states[line.Key()].Status, "a usable candidate restores the line despite an empty alias")
 	assert.Zero(t, healthRule(cfg, 1).CooldownSeconds)
 	cfg.Recovery.CooldownSeconds = nil
 	assert.Equal(t, 60, healthRule(cfg, 1).CooldownSeconds, "legacy missing cooldown keeps 60 seconds")
@@ -651,7 +704,7 @@ func TestRecoveryEmptyAliasAndCooldownConfiguration(t *testing.T) {
 	assert.Error(t, cfg.Validate())
 }
 
-func TestRecoveryBatchResumeAfterRestartRetainsCoverageAndEpoch(t *testing.T) {
+func TestRecoveryBatchResumeAfterRestartRetainsEpochAndAttempts(t *testing.T) {
 	m, line := recoveryFixture(t, "")
 	penalizeRecoveryEntity(t, m, line)
 	batch, tasks, err := m.createProbeBatch(ProbeBatchInput{RequestID: "restart-coverage", Keys: []string{line.Key()}, Mode: "recovery", Reason: "restart fixture"}, 1)
@@ -660,28 +713,28 @@ func TestRecoveryBatchResumeAfterRestartRetainsCoverageAndEpoch(t *testing.T) {
 	m.runProbeBatches(context.Background(), func(context.Context, int, string) healthkit.Evidence {
 		calls++
 		require.NoError(t, m.controlProbeBatch(batch.ID, "pause", "pause before restart", 1))
-		return healthkit.Evidence{Completed: true, TextPresent: true}
+		return healthkit.Evidence{Completed: true}
 	})
 	require.Equal(t, 1, calls)
 	before := m.engine.Snapshot(line.Key())
-	require.Equal(t, tasks[0].ID, before.Recovery.RoundID)
-	require.Len(t, before.Recovery.Requirements, 3)
+	require.Equal(t, healthkit.Disabled, before.Phase)
 	restarted, err := Open(m.db)
 	require.NoError(t, err)
 	after := restarted.engine.Snapshot(line.Key())
-	assert.Equal(t, before.Recovery, after.Recovery)
+	assert.Equal(t, before.Phase, after.Phase)
 	assert.Equal(t, before.Epoch, after.Epoch)
 	require.NoError(t, restarted.controlProbeBatch(batch.ID, "resume", "continue after restart", 1))
 	runProbeBatchFixtureUntilIdle(t, restarted, func(context.Context, int, string) healthkit.Evidence {
 		calls++
-		return healthkit.Evidence{Completed: true, TextPresent: true}
+		return oneTokenProbeReply()
 	})
 	assert.Equal(t, "available", restarted.states[line.Key()].Status)
 	var task ProbeTask
 	require.NoError(t, m.db.First(&task, "id = ?", tasks[0].ID).Error)
 	assert.Equal(t, "recovered", task.Status)
+	assert.Equal(t, 2, calls, "resume continues after the persisted unsuccessful attempt")
 	assert.Equal(t, calls, task.Actual)
-	assert.Less(t, calls, task.Planned, "already passing groups must not consume all planned calls")
+	assert.Less(t, calls, task.Planned, "a successful probe ends the remaining plan")
 }
 
 func TestProbeHTTPPaginationReconcileAndMissingTokenIsRejected(t *testing.T) {

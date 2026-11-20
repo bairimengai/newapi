@@ -391,7 +391,7 @@ export function PolicyEditor() {
           <CardTitle>{t('Scheduled recovery')}</CardTitle>
           <CardDescription>
             {t(
-              'Probe automatically disabled candidates during the allowed time window. Example: 3 probes with 2 consecutive successes restores service. Probes may consume upstream tokens.'
+              'One valid probe reply clears the automatic penalty on the target. Short replies qualify even below the minimum output for user requests. Probes may consume upstream tokens.'
             )}
           </CardDescription>
         </CardHeader>
@@ -400,19 +400,6 @@ export function PolicyEditor() {
             <ConfigToggle
               name='recovery.enabled'
               label='Enable scheduled recovery'
-            />
-            <ConfigSelect
-              name='recovery.coverage_mode'
-              label='Recovery coverage'
-              options={[
-                { value: '', label: 'Per alias (default)' },
-                {
-                  value: 'per_alias',
-                  label: 'At least one normal candidate per alias',
-                },
-                { value: 'all', label: 'All configured candidates' },
-              ]}
-              help='Per-alias recovery requires a passing normal-priority candidate for each entry. Shared channel and model recovery still covers all configured targets.'
             />
             <ConfigInput
               name='recovery.cooldown_seconds'
@@ -431,10 +418,6 @@ export function PolicyEditor() {
               min={0}
               max={60000}
             />
-            <ConfigToggle
-              name='recovery.consecutive'
-              label='Require consecutive successes'
-            />
             <ConfigInput
               name='recovery.interval_seconds'
               label='Probe interval (seconds)'
@@ -452,13 +435,6 @@ export function PolicyEditor() {
             <ConfigInput
               name='recovery.attempts'
               label='Probes per recovery round'
-              numeric
-              min={1}
-              max={100}
-            />
-            <ConfigInput
-              name='recovery.successes'
-              label='Successes required to recover'
               numeric
               min={1}
               max={100}

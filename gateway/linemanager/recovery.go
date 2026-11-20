@@ -58,9 +58,9 @@ func recoveryTargets(cfg Config, e HealthEntity) []recoveryTarget {
 					matched = true
 				}
 			}
+			// Preserve ordinal positions in tasks that started before an upgrade.
+			// An empty entry cannot dispatch a probe or prevent another entry's recovery.
 			if !matched && (e.Scope == "route_line" || e.Scope == "route_alias") {
-				// Keep empty entries in coverage; another healthy alias cannot hide
-				// an entry with no enabled candidate.
 				t := recoveryTarget{LineID: line.ID, Alias: pool.Alias}
 				t.Policy = cfg.PolicyFor(t.route())
 				unique[t.key()] = t
@@ -120,8 +120,8 @@ func (m *Manager) runRecovery(ctx context.Context, probe func(context.Context, i
 		if err != nil || (explicit > 0 && record.NextProbe != -1) {
 			continue
 		}
-		// A yielded round keeps its task ID, persisted target coverage and used
-		// ordinals. Starting a new round here would discard earlier successes.
+		// A yielded task keeps its reserved ordinals, so a restart cannot
+		// repeat an already attempted provider call.
 		var task ProbeTask
 		if err = m.healthTransaction(func(tx *gorm.DB) error {
 			base := tx.Model(&ProbeTask{}).Where(clause.Eq{Column: "key", Value: record.Key}).Where("batch_id = ? AND status = ?", "", "queued")
@@ -212,7 +212,7 @@ func (m *Manager) runRecovery(ctx context.Context, probe func(context.Context, i
 				continue
 			}
 		}
-		status, reason := m.recoverTask(ctx, probe, snapshot, entity, state, policy, targets, &task, manual)
+		status, reason := m.recoverTask(ctx, probe, snapshot, entity, state, targets, &task, manual)
 		if err := m.finishProbeSlice(task, status, reason); err != nil {
 			common.SysError("line manager probe finish: " + err.Error())
 		}
@@ -282,16 +282,16 @@ func (m *Manager) probeHealthBlockReasonLocked(parent HealthEntity, target recov
 	return ""
 }
 
-func targetPassed(progress *healthkit.RecoveryState, rule RecoveryConfig) bool {
-	if progress == nil {
-		return false
+// A probe establishes availability, independently of a real reply's quality limits.
+// A complete visible reply also proves nonzero output when usage was omitted.
+func assessProbe(e healthkit.Evidence, requireText bool) healthkit.Assessment {
+	rule := healthkit.QualityRule{RequireText: requireText, EmptyIsFailure: true, MinOutputTokens: 1}
+	if e.OutputTokens == nil && (e.UsageSource == "" || e.UsageSource == "unknown") && e.TextPresent {
+		rule.MinOutputTokens = 0
 	}
-	count := progress.Successes
-	if rule.Consecutive {
-		count = progress.Streak
-	}
-	return count >= rule.Successes
+	return healthkit.Assess(rule, e)
 }
+
 func (m *Manager) taskControl(ctx context.Context, task ProbeTask) (string, error) {
 	if task.BatchID == "" {
 		return "running", nil
@@ -316,7 +316,7 @@ func (m *Manager) taskControl(ctx context.Context, task ProbeTask) (string, erro
 	}
 	return current.Status, err
 }
-func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, int, string) healthkit.Evidence, snapshot Snapshot, entity HealthEntity, state healthkit.State, policy EffectivePolicy, targets []recoveryTarget, task *ProbeTask, manual bool) (string, string) {
+func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, int, string) healthkit.Evidence, snapshot Snapshot, entity HealthEntity, state healthkit.State, targets []recoveryTarget, task *ProbeTask, manual bool) (string, string) {
 	if len(targets) == 0 {
 		return "blocked", "no configured recovery targets"
 	}
@@ -337,18 +337,10 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 		seen[id] = true
 	}
 	inspection := task.Mode == "inspection"
-	coverage := make([]string, 0, len(targets))
-	requirements := map[string]healthkit.RecoveryRequirement{}
-	mode := "all"
-	if (entity.Scope == "route_line" || entity.Scope == "route_alias") && policy.Recovery.CoverageMode != "all" {
-		mode = "per_alias"
-	}
+	recovering := state.Phase == healthkit.Disabled || state.Phase == healthkit.Deprioritized
 	maxAttempts := 0
-	for _, t := range targets {
-		coverage = append(coverage, t.key())
-		r := t.Policy.Recovery
-		requirements[t.key()] = healthkit.RecoveryRequirement{Group: HealthEntity{Scope: "route_alias", LineID: t.LineID, Alias: t.Alias}.Key(), Attempts: r.Attempts, Successes: r.Successes, Consecutive: r.Consecutive}
-		maxAttempts = max(maxAttempts, r.Attempts)
+	for _, target := range targets {
+		maxAttempts = max(maxAttempts, target.Policy.Recovery.Attempts)
 	}
 	blockedReason := ""
 	actual := 0
@@ -381,38 +373,18 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 			if active.Epoch != state.Epoch || active.Manual || revision != snapshot.Revision {
 				return "stale", "state epoch or configuration changed"
 			}
-			if !inspection && active.Phase != healthkit.Disabled && active.Phase != healthkit.Deprioritized {
+			if !inspection && !recovering {
 				return "completed", "entity already available"
 			}
 			if !inspection && !manual && time.Now().Before(active.Since.Add(time.Duration(active.Rule.CooldownSeconds)*time.Second)) {
 				return "cooldown", "recovery cooldown has not elapsed"
 			}
-			if !inspection && active.Recovery.RoundID == task.ID {
-				if targetPassed(active.Recovery.Targets[target.key()], target.Policy.Recovery) {
-					continue
-				}
-				if mode == "per_alias" {
-					groupPassed := false
-					for _, other := range targets {
-						if other.LineID == target.LineID && other.Alias == target.Alias && targetPassed(active.Recovery.Targets[other.key()], other.Policy.Recovery) {
-							groupPassed = true
-						}
-					}
-					if groupPassed {
-						continue
-					}
-				}
-			}
-			if reason := m.probeTargetBlockReason(entity, target, inspection); reason != "" {
+			if reason := m.probeTargetBlockReason(entity, target, inspection && !recovering); reason != "" {
 				blockedReason = reason
 				continue
 			}
 			if !manual && !inspection && (!target.Policy.Recovery.Enabled || !recoveryWindow(target.Policy.Recovery, time.Now())) {
 				blockedReason = "candidate automatic recovery is disabled or outside its effective schedule"
-				continue
-			}
-			if int64(target.Policy.Quality.MinOutputTokens) > snapshot.Config.Probes.normalized().MaxOutputTokens {
-				blockedReason = "probe output cap is below a candidate minimum quality threshold"
 				continue
 			}
 			// An ordinal includes the full semantic target identity. The same
@@ -429,18 +401,18 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 			probeCtx, cancel := context.WithTimeout(ContextWithProbeLimits(ctx, ProbeLimits{MaxOutputTokens: p.MaxOutputTokens, InputTokenReserve: p.InputTokenReserve, ChannelFingerprint: reserved.CostChannelFingerprint}), time.Duration(target.Policy.Recovery.TimeoutSeconds)*time.Second)
 			evidence := probe(probeCtx, target.ChannelID, target.Model)
 			cancel()
-			assessment := healthkit.Assess(qualityRule(target.Policy.Quality), evidence)
+			assessment := assessProbe(evidence, target.Policy.Quality.RequireText)
 			if err := m.completeProbe(reserved, evidence, assessment.Outcome, assessment.Primary); err != nil {
 				return "persistence_failed", "probe result unavailable; reservation retained"
 			}
 			task.NextRunAt = time.Now().Add(time.Duration(target.Policy.Recovery.ProbeIntervalMS) * time.Millisecond).UnixMilli()
-			if !inspection {
-				// Recheck every previously passing target: a concurrent independent
-				// penalty must not leave stale evidence that revives this ancestor.
-				for _, other := range targets {
-					if targetPassed(active.Recovery.Targets[other.key()], other.Policy.Recovery) && m.probeTargetBlockReason(entity, other) != "" {
-						return "stale", "previously passing candidate is no longer usable"
-					}
+			if recovering && assessment.Outcome == healthkit.Success {
+				status, err := m.taskControl(ctx, *task)
+				if err != nil {
+					return "persistence_failed", "probe control state unavailable"
+				}
+				if status != "running" {
+					return status, "probe batch control applied; in-flight usage retained"
 				}
 				if reason := m.probeTargetBlockReason(entity, target); reason != "" {
 					return "stale", reason
@@ -455,17 +427,21 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 					endHealth()
 					return "stale", "configuration changed during probe"
 				}
-				for _, other := range targets {
-					if other.key() == target.key() || targetPassed(active.Recovery.Targets[other.key()], other.Policy.Recovery) {
-						if reason := m.probeHealthBlockReasonLocked(entity, other); reason != "" {
-							m.mu.Unlock()
-							endHealth()
-							return "stale", reason
-						}
-					}
+				if reason := m.probeHealthBlockReasonLocked(entity, target); reason != "" {
+					m.mu.Unlock()
+					endHealth()
+					return "stale", reason
 				}
 				checkpoint := m.engine.SnapshotAll()
-				result, event, err := m.engine.Recover(entity.Key(), healthkit.Probe{RoundID: task.ID, RequestID: reserved.ID, Epoch: state.Epoch, At: time.Now(), Outcome: assessment.Outcome, CoverageTarget: target.key(), CoverageTargets: coverage, Requirements: requirements, CoverageMode: mode, BypassCooldown: manual})
+				// Each confirmation is a fresh round: a legacy partial round or a
+				// success for another target cannot restore this entity.
+				targetKey := target.key()
+				result, event, err := m.engine.Recover(entity.Key(), healthkit.Probe{
+					RoundID: reserved.ID, RequestID: reserved.ID, Epoch: state.Epoch,
+					At: time.Now(), Outcome: assessment.Outcome, BypassCooldown: manual,
+					CoverageTarget: targetKey, CoverageTargets: []string{targetKey},
+					Requirements: map[string]healthkit.RecoveryRequirement{targetKey: {Attempts: 1, Successes: 1}},
+				})
 				if err != nil {
 					m.mu.Unlock()
 					endHealth()
@@ -491,7 +467,7 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 					m.syncNativeHealth(result, false)
 				}
 				if result.Phase == healthkit.Available {
-					return "recovered", "configured recovery coverage met: " + mode
+					return "recovered", "probe confirmed an available candidate"
 				}
 			}
 			// The configured spacing is persisted, never slept on in this shared
@@ -502,8 +478,8 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 	if blockedReason != "" && actual == 0 {
 		return "blocked", blockedReason
 	}
-	if inspection {
-		return "completed", "inspection finished; health state unchanged"
+	if inspection && !recovering {
+		return "completed", "inspection finished"
 	}
-	return "failed", "configured recovery coverage not met: " + mode
+	return "failed", "no eligible candidate returned a valid probe reply"
 }

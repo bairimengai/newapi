@@ -36,13 +36,11 @@ func (b *managedProbeResponseBody) Read(p []byte) (int, error) {
 }
 func (b *managedProbeResponseBody) evidence() healthkit.Evidence {
 	if b.overflow {
-		return healthkit.Evidence{UsageSource: "unknown"}
+		return healthkit.Evidence{UsageSource: "unknown", ObservationIncomplete: true}
 	}
-	evidence := linemanager.EvidenceFromBody(b.body, nil)
-	if evidence.InputTokens == nil || evidence.OutputTokens == nil {
-		evidence.UsageSource = "unknown"
-	}
-	return evidence
+	// Output alone is sufficient for a recovery check. Probe accounting
+	// independently requires both input and output before settling the reservation.
+	return linemanager.EvidenceFromBody(b.body, nil)
 }
 
 // Managed recovery never inherits arbitrary prompts/tools/output counts from

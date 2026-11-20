@@ -51,13 +51,10 @@ const labels: Record<string, string> = {
   enabled: 'Enable scheduled recovery',
   interval_seconds: 'Probe interval (seconds)',
   attempts: 'Probes per recovery round',
-  successes: 'Successes required to recover',
-  consecutive: 'Require consecutive successes',
   timezone: 'Schedule timezone',
   start_hour: 'Start hour',
   end_hour: 'End hour',
   timeout_seconds: 'Probe timeout (seconds)',
-  coverage_mode: 'Recovery coverage',
   cooldown_seconds: 'Recovery cooldown (seconds)',
   probe_interval_ms: 'Delay between recovery probes (ms)',
 }
@@ -66,7 +63,6 @@ const options: Record<string, string[]> = {
   comparison: ['success_below', 'failure_at_least'],
   action: ['disable', 'deprioritize'],
   scope: ['model', 'channel', 'both'],
-  coverage_mode: ['', 'per_alias', 'all'],
 }
 const sections = ['quality', 'health', 'recovery'] as const
 type Section = (typeof sections)[number]
@@ -83,13 +79,15 @@ function SectionFields({
       {Object.entries(
         prefix.endsWith('.recovery')
           ? {
-              coverage_mode: '',
               cooldown_seconds: undefined,
               probe_interval_ms: undefined,
               ...value,
             }
           : value
       ).map(([key, v]) => {
+        if (['coverage_mode', 'successes', 'consecutive'].includes(key)) {
+          return null
+        }
         if (key === 'scope' && prefix.startsWith('policies.overrides.')) {
           return null
         }
@@ -106,7 +104,7 @@ function SectionFields({
               label={label}
               options={options[key].map((value) => ({
                 value,
-                label: value || 'Per alias (default)',
+                label: value,
               }))}
             />
           )

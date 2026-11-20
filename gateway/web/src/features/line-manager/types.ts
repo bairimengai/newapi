@@ -298,13 +298,6 @@ export const configSchema = z
         aliases.add(pool.alias)
       }
     }
-    if (config.recovery.successes > config.recovery.attempts) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['recovery', 'successes'],
-        message: 'Required successes cannot exceed probe attempts',
-      })
-    }
     if (
       config.quality.max_output_tokens > 0 &&
       config.quality.min_output_tokens > config.quality.max_output_tokens

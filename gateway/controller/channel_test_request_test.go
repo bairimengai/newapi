@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -180,6 +181,22 @@ func TestManagedProbeUsesOriginalUsageBeforeAdapterFallback(t *testing.T) {
 	require.ErrorContains(t, err, "exceeds 1 MiB")
 	assert.Len(t, data, 1<<20)
 	assert.Equal(t, "unknown", oversized.evidence().UsageSource)
+	assert.True(t, oversized.evidence().ObservationIncomplete)
+}
+
+func TestManagedProbeKeepsReportedOutputWithoutInputUsage(t *testing.T) {
+	for _, output := range []int64{0, 1} {
+		body := fmt.Sprintf(`{"choices":[{"message":{"content":"hi"}}],"usage":{"completion_tokens":%d}}`, output)
+		capture := &managedProbeResponseBody{ReadCloser: io.NopCloser(strings.NewReader(body))}
+		_, err := io.ReadAll(capture)
+		require.NoError(t, err)
+		evidence := capture.evidence()
+		require.NotNil(t, evidence.OutputTokens)
+		assert.Equal(t, output, *evidence.OutputTokens)
+		assert.Nil(t, evidence.InputTokens)
+		assert.Equal(t, "upstream", evidence.UsageSource)
+		assert.True(t, evidence.TextPresent)
+	}
 }
 
 func convertChatCompatibilityRequest(t *testing.T, request *dto.GeneralOpenAIRequest, channelType int, mapping map[string]string) []byte {

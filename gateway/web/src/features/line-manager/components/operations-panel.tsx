@@ -212,11 +212,8 @@ export function OperationsPanel({ config }: { config: Config }) {
               </dd>
             </div>
             <div>
-              <dt>{t('Successes required to recover')}</dt>
-              <dd>
-                {formatNumber(policy.data.policy.recovery.successes)} /{' '}
-                {formatNumber(policy.data.policy.recovery.attempts)}
-              </dd>
+              <dt>{t('Probes per recovery round')}</dt>
+              <dd>{formatNumber(policy.data.policy.recovery.attempts)}</dd>
             </div>
           </dl>
         )}

@@ -87,7 +87,9 @@ func healthRule(cfg Config, revision int64) healthkit.Rule {
 	r.InstantFailure = cfg.Health.InstantFailure
 	r.Action = cfg.Health.Action
 	r.RecoveryAttempts = cfg.Recovery.Attempts
-	r.RecoverySuccesses = cfg.Recovery.Successes
+	// Preserve legacy health windows when loading an existing rule. Managed
+	// probes supply their own single-confirmation requirement.
+	r.RecoverySuccesses = max(1, min(cfg.Recovery.Successes, r.RecoveryAttempts))
 	r.Consecutive = cfg.Recovery.Consecutive
 	if cfg.Recovery.CooldownSeconds != nil {
 		r.CooldownSeconds = *cfg.Recovery.CooldownSeconds

@@ -628,14 +628,20 @@ func ProbeManagedChannel(ctx context.Context, channelID int, modelName string) h
 		}
 		return healthkit.Evidence{Error: linemanager.SanitizeDiagnosticMessage(message), Attribution: attribution, Cancelled: errors.Is(ctx.Err(), context.Canceled)}
 	}
-	evidence := linemanager.EvidenceFromBody(result.body, result.usage)
+	evidence := linemanager.EvidenceFromBody(result.body, nil)
 	// Adapter output may contain synthesized fallback usage. Only bytes read
 	// from the original upstream response can release a probe reservation.
 	evidence.InputTokens, evidence.OutputTokens, evidence.UsageSource = nil, nil, "unknown"
-	if result.probeUsage != nil {
+	if result.probeUsage == nil {
+		evidence.ObservationIncomplete = true
+	} else {
 		evidence.InputTokens = result.probeUsage.InputTokens
 		evidence.OutputTokens = result.probeUsage.OutputTokens
 		evidence.UsageSource = result.probeUsage.UsageSource
+		evidence.ObservationIncomplete = evidence.ObservationIncomplete || result.probeUsage.ObservationIncomplete
+		if result.probeUsage.Error != "" {
+			evidence.Error = result.probeUsage.Error
+		}
 	}
 	return evidence
 }

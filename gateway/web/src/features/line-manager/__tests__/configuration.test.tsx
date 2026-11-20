@@ -213,18 +213,17 @@ describe('line configuration editing', () => {
     ])
   })
 
-  it('rejects duplicate line IDs and impossible recovery success counts', () => {
+  it('accepts legacy recovery settings and rejects duplicate line IDs', () => {
     const config = configFixture()
-    config.routing.lines.push(structuredClone(config.routing.lines[0]))
     config.recovery.successes = 4
+    config.recovery.attempts = 1
+    expect(configSchema.safeParse(config).success).toBe(true)
+    config.routing.lines.push(structuredClone(config.routing.lines[0]))
     const result = configSchema.safeParse(config)
     expect(result.success).toBe(false)
     if (!result.success) {
-      expect(result.error.issues.map((issue) => issue.message)).toEqual(
-        expect.arrayContaining([
-          'Line IDs must be unique',
-          'Required successes cannot exceed probe attempts',
-        ])
+      expect(result.error.issues.map((issue) => issue.message)).toContain(
+        'Line IDs must be unique'
       )
     }
   })

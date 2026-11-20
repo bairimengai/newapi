@@ -125,7 +125,7 @@ export function ProbeBatchesPanel() {
       </div>
       <p className='text-muted-foreground text-sm'>
         {t(
-          'Inspection records evidence without changing health. Recovery applies only to automatic penalties. Manual disables and native restrictions remain in force. Probes may consume supplier tokens.'
+          'One valid probe reply clears the automatic penalty on the target. Short replies qualify even below the minimum output for user requests. Probes may consume upstream tokens.'
         )}
       </p>
       {query.isError && (
@@ -312,7 +312,7 @@ export function ProbeBatchesPanel() {
               }}
             >
               <NativeSelectOption value='inspection'>
-                {t('Inspection only')}
+                {t('inspection')}
               </NativeSelectOption>
               <NativeSelectOption value='recovery'>
                 {t('Recovery')}

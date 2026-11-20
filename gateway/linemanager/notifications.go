@@ -403,12 +403,8 @@ func incidentMail(incident Incident) (string, string) {
 		var detail healthIncidentDetail
 		if common.UnmarshalJsonStr(string(incident.Detail), &detail) == nil {
 			body += "<p>当前配置引用范围：" + html.EscapeString(strings.Join(detail.Affected, "、")) + "。</p><p>" + html.EscapeString(detail.ResponseBoundary) + "</p>"
-			mode := "本轮累计"
-			if detail.Recovery.Consecutive {
-				mode = "连续"
-			}
 			if detail.Recovery.Enabled {
-				body += fmt.Sprintf("<p>恢复检测：%s %02d:00–%02d:00，每 %d 秒安排一轮；每目标最多 %d 次，%s成功 %d 次达标，覆盖当前配置全部目标模型。冷却 %d 秒。人工停用不参与自动恢复。</p>", html.EscapeString(detail.Recovery.Timezone), detail.Recovery.StartHour, detail.Recovery.EndHour, detail.Recovery.IntervalSeconds, detail.Recovery.Attempts, mode, detail.Recovery.Successes, event.Rule.CooldownSeconds)
+				body += fmt.Sprintf("<p>%s %02d:00–%02d:00，每 %d 秒安排一轮恢复检测，每个候选最多探测 %d 次。任一可用候选返回一次有效回复即可恢复本次探测的目标。冷却时间为 %d 秒。人工停用须由管理员解除。</p>", html.EscapeString(detail.Recovery.Timezone), detail.Recovery.StartHour, detail.Recovery.EndHour, detail.Recovery.IntervalSeconds, detail.Recovery.Attempts, event.Rule.CooldownSeconds)
 			} else {
 				body += "<p>自动恢复检测当前关闭；可在后台明确发起手动探测或强制启用。强制不会绕过人工停用、原生权限或失效凭据。</p>"
 			}

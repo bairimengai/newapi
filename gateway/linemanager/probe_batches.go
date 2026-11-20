@@ -242,7 +242,7 @@ func (m *Manager) runProbeBatches(ctx context.Context, probe func(context.Contex
 	endHealth()
 	status, reason := "stale", "state epoch or configuration changed"
 	if entityErr == nil && snapshot.Revision == task.Revision && state.Epoch == task.Epoch && !state.Manual {
-		status, reason = m.recoverTask(ctx, probe, snapshot, entity, state, snapshot.Config.policyForEntity(entity), recoveryTargets(snapshot.Config, entity), &task, true)
+		status, reason = m.recoverTask(ctx, probe, snapshot, entity, state, recoveryTargets(snapshot.Config, entity), &task, true)
 	}
 	if err = m.finishProbeSlice(task, status, reason); err != nil {
 		common.SysError("line manager batch task finish: " + err.Error())

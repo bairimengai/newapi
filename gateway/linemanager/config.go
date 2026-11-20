@@ -174,8 +174,8 @@ func validatePolicy(p EffectivePolicy) error {
 	if h.Scope != "channel" && h.Scope != "model" && h.Scope != "both" {
 		return errors.New("invalid health scope")
 	}
-	if r.IntervalSeconds < 10 || r.IntervalSeconds > 604800 || r.Attempts < 1 || r.Attempts > 100 || r.Successes < 1 || r.Successes > r.Attempts || r.TimeoutSeconds < 1 || r.TimeoutSeconds > 300 || r.StartHour < 0 || r.StartHour > 23 || r.EndHour < 0 || r.EndHour > 24 {
-		return errors.New("invalid recovery schedule or success count")
+	if r.IntervalSeconds < 10 || r.IntervalSeconds > 604800 || r.Attempts < 1 || r.Attempts > 100 || r.TimeoutSeconds < 1 || r.TimeoutSeconds > 300 || r.StartHour < 0 || r.StartHour > 23 || r.EndHour < 0 || r.EndHour > 24 {
+		return errors.New("invalid recovery schedule")
 	}
 	if _, err := time.LoadLocation(r.Timezone); err != nil {
 		return fmt.Errorf("invalid recovery timezone: %w", err)
