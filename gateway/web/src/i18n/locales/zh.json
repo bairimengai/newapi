@@ -25,6 +25,8 @@
     "Redistribute queue for {{channel}}?": "将「{{channel}}」的排队请求分流？",
     "Waiting text requests will try another configured channel. Requests without an eligible alternative may fail. In-flight calls continue.": "仍在排队的文本请求会尝试其他已配置渠道，没有可用渠道的请求可能失败。在途调用继续执行。",
     "Invalid traffic response": "流量接口响应格式异常",
+    "Enable filtered auto-disabled items ({{total}})": "一键启用筛选出的自动禁用项（{{total}}）",
+    "Enabled {{enabled}}, skipped {{skipped}}, failed {{failed}}.": "已启用 {{enabled}} 项，跳过 {{skipped}} 项，失败 {{failed}} 项。",
     "Add a channel to a model pool before replacing it.": "还没有可替换的渠道。请先到线路管理，把渠道加入模型池。",
     "Back to overview": "返回总览",
     "More records": "更多记录",

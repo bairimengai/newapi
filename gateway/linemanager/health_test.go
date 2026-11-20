@@ -950,3 +950,32 @@ func verifyProbeBatchDatabaseContract(t *testing.T, m *Manager) {
 	assert.Contains(t, response.Body.String(), `"total":1`)
 	assert.Contains(t, response.Body.String(), `"status":"cancelled"`)
 }
+func TestEnableFilteredAutoDisabled(t *testing.T) {
+	m := testHealthManager(t)
+	require.NoError(t, m.db.AutoMigrate(&model.Channel{}))
+	old := model.DB
+	model.DB = m.db
+	t.Cleanup(func() { model.DB = old })
+	require.NoError(t, m.db.Create(&model.Channel{Id: 1, Status: common.ChannelStatusEnabled, Key: "fixture"}).Error)
+	const key = "model:1:m"
+	penalize := func(id string) uint64 {
+		epochs := m.Epochs(routekit.Target{ChannelID: 1, Model: "m"})
+		m.ObserveRequest(id, []Attempt{{ChannelID: 1, Model: "m", Quality: "failure"}}, epochs, m.Snapshot().Config)
+		return m.states[key].Epoch
+	}
+	enable := func(epoch uint64) error { return m.applyHealthAction(key, "enable_auto", 0, "batch", epoch) }
+	first := penalize("one")
+	require.True(t, m.states[key].automaticallyDisabled())
+	require.NoError(t, enable(first))
+	require.Equal(t, "available", m.states[key].Status)
+	require.ErrorIs(t, enable(first), errAutoEnableSkipped)
+	next := penalize("two")
+	require.ErrorIs(t, enable(first), errAutoEnableSkipped)
+	require.NoError(t, m.db.Model(&model.Channel{}).Where("id = 1").Update("status", common.ChannelStatusManuallyDisabled).Error)
+	require.ErrorIs(t, enable(next), errAutoEnableSkipped)
+	require.NoError(t, m.db.Model(&model.Channel{}).Where("id = 1").Update("status", common.ChannelStatusEnabled).Error)
+	require.NoError(t, m.Action(key, "disable", 0, "manual"))
+	require.False(t, m.states[key].automaticallyDisabled())
+	require.ErrorIs(t, enable(m.states[key].Epoch), errAutoEnableSkipped)
+	require.Equal(t, "disabled", m.states[key].Status)
+}

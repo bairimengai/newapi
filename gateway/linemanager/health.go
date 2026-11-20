@@ -156,6 +156,16 @@ func (m *Manager) initHealth() error {
 	return nil
 }
 
+func (r StateRecord) automaticallyDisabled() bool {
+	if r.Status != string(healthkit.Disabled) {
+		return false
+	}
+	var flags struct {
+		Manual *bool `json:"manual"`
+	}
+	return common.UnmarshalJsonStr(string(r.Payload), &flags) == nil && flags.Manual != nil && !*flags.Manual
+}
+
 func (m *Manager) States() []StateRecord {
 	if m.clustered() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -169,6 +179,7 @@ func (m *Manager) States() []StateRecord {
 		defer m.mu.RUnlock()
 		for i := range records {
 			entity := HealthEntity{Scope: records[i].Scope, LineID: records[i].LineID, Alias: records[i].Alias, ChannelID: records[i].ChannelID, Model: records[i].Model}
+			records[i].AutoDisabled = records[i].automaticallyDisabled()
 			records[i].EffectiveMinSamples = m.snapshot.Config.policyForEntity(entity).Health.MinSamples
 		}
 		return records
@@ -177,6 +188,7 @@ func (m *Manager) States() []StateRecord {
 	defer m.mu.RUnlock()
 	result := make([]StateRecord, 0, len(m.states))
 	for _, record := range m.states {
+		record.AutoDisabled = record.automaticallyDisabled()
 		if entity, err := m.entityLocked(record.Key); err == nil {
 			record.EffectiveMinSamples = m.snapshot.Config.policyForEntity(entity).Health.MinSamples
 		}
@@ -412,7 +424,13 @@ func (m *Manager) Deprioritized(target routekit.Target) bool {
 	return false
 }
 
+var errAutoEnableSkipped = errors.New("target no longer eligible for automatic-disable release")
+
 func (m *Manager) Action(key, action string, duration int, reason string) error {
+	return m.applyHealthAction(key, action, duration, reason, 0)
+}
+
+func (m *Manager) applyHealthAction(key, action string, duration int, reason string, expectedEpoch uint64) error {
 	end, err := m.beginHealthChange()
 	if err != nil {
 		return err
@@ -439,6 +457,12 @@ func (m *Manager) Action(key, action string, duration int, reason string) error 
 		nativeManual = nativeChannel.Status == common.ChannelStatusManuallyDisabled
 	}
 	m.mu.Lock()
+	if action == "enable_auto" {
+		if record, ok := m.states[key]; !ok || record.Epoch != expectedEpoch || record.Status != string(healthkit.Disabled) {
+			m.mu.Unlock()
+			return errAutoEnableSkipped
+		}
+	}
 	if err = m.ensureHealthLocked([]string{key}, time.Now()); err != nil {
 		m.mu.Unlock()
 		return err
@@ -461,6 +485,13 @@ func (m *Manager) Action(key, action string, duration int, reason string) error 
 		event = &healthkit.Event{Key: key, Kind: "probe_requested", Before: state.Phase, After: state.Phase, Epoch: state.Epoch, At: now, Reason: "manual probe requested; bypass automatic schedule and cooldown, preserve native restrictions", Rule: state.Rule, Successes: state.Successes, Failures: state.Failures, ValidSamples: state.ValidSamples()}
 	case "disable":
 		state, event = m.engine.Disable(key, true, now)
+	case "enable_auto":
+		current := m.engine.Snapshot(key)
+		if nativeManual || current.Manual || current.Phase != healthkit.Disabled || current.Epoch != expectedEpoch {
+			m.mu.Unlock()
+			return errAutoEnableSkipped
+		}
+		state, event = m.engine.Enable(key, now)
 	case "enable":
 		state, event = m.engine.Enable(key, now)
 	case "force":

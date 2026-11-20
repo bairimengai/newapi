@@ -232,6 +232,62 @@ describe('scoped health policy administration', () => {
     )
   })
 
+  it('enables only filtered automatic disables and reports partial outcomes', async () => {
+    const row = {
+      status: 'disabled',
+      auto_disabled: true,
+      channel_id: 1,
+      model: 'm',
+      epoch: 3,
+      samples: 0,
+      failures: 0,
+      reason: '',
+      updated_at: 0,
+      next_probe: 0,
+      force_until: 0,
+    }
+    const data = [
+      { ...row, key: 'pick-first' },
+      { ...row, key: 'pick-stale' },
+      { ...row, key: 'pick-error' },
+      { ...row, key: 'other-auto' },
+      { ...row, key: 'pick-manual', auto_disabled: false },
+      { ...row, key: 'pick-available', status: 'available' },
+      { ...row, key: 'pick-legacy', auto_disabled: undefined },
+    ]
+    vi.spyOn(api, 'get').mockResolvedValue({ data: { success: true, data } })
+    const post = vi
+      .spyOn(api, 'post')
+      .mockResolvedValueOnce({
+        data: { success: true, data: { enabled: true } },
+      })
+      .mockResolvedValueOnce({
+        data: { success: true, data: { enabled: false } },
+      })
+      .mockRejectedValueOnce(new Error('offline'))
+    render(
+      <QueryClientProvider client={client()}>
+        <HealthPanel />
+      </QueryClientProvider>
+    )
+    const user = userEvent.setup()
+    await user.type(await screen.findByRole('textbox'), 'pick')
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Enable filtered auto-disabled items (3)',
+      })
+    )
+    expect(
+      await screen.findByText('Enabled 1, skipped 1, failed 1.')
+    ).toBeVisible()
+    expect(post.mock.calls).toEqual(
+      ['pick-first', 'pick-stale', 'pick-error'].map((key) => [
+        '/api/line-manager/states/enable-auto',
+        { key, epoch: 3 },
+      ])
+    )
+  })
+
   it('shows a line scope and uses its effective sample threshold instead of the global threshold', async () => {
     vi.spyOn(api, 'get').mockResolvedValue({
       data: {

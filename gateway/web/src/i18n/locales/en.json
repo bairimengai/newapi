@@ -25,6 +25,8 @@
     "Redistribute queue for {{channel}}?": "Redistribute queue for {{channel}}?",
     "Waiting text requests will try another configured channel. Requests without an eligible alternative may fail. In-flight calls continue.": "Waiting text requests will try another configured channel. Requests without an eligible alternative may fail. In-flight calls continue.",
     "Invalid traffic response": "Invalid traffic response",
+    "Enable filtered auto-disabled items ({{total}})": "Enable filtered auto-disabled items ({{total}})",
+    "Enabled {{enabled}}, skipped {{skipped}}, failed {{failed}}.": "Enabled {{enabled}}, skipped {{skipped}}, failed {{failed}}.",
     "Add a channel to a model pool before replacing it.": "Add a channel to a model pool before replacing it.",
     "Back to overview": "Back to overview",
     "More records": "More records",

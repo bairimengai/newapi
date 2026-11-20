@@ -140,6 +140,16 @@ export async function rollbackConfig(body: {
   )
   return requireServerSuccess(response.data).data
 }
+export async function enableAutoDisabled(
+  target: Pick<HealthState, 'key' | 'epoch'>
+) {
+  const response = await api.post<Envelope<{ enabled: boolean }>>(
+    `${prefix}/states/enable-auto`,
+    { key: target.key, epoch: target.epoch }
+  )
+  return requireServerSuccess(response.data).data.enabled
+}
+
 export async function changeState(body: StateAction): Promise<void> {
   const response = await api.post<Envelope<unknown>>(
     `${prefix}/states/action`,

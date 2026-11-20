@@ -25,6 +25,8 @@
     "Redistribute queue for {{channel}}?": "要分流「{{channel}}」的排隊請求嗎？",
     "Waiting text requests will try another configured channel. Requests without an eligible alternative may fail. In-flight calls continue.": "仍在排隊的文字請求會嘗試其他已設定渠道，沒有可用渠道的請求可能失敗。執行中的呼叫會繼續。",
     "Invalid traffic response": "流量介面回應格式異常",
+    "Enable filtered auto-disabled items ({{total}})": "一鍵啟用篩選出的自動停用項目（{{total}}）",
+    "Enabled {{enabled}}, skipped {{skipped}}, failed {{failed}}.": "已啟用 {{enabled}} 項，略過 {{skipped}} 項，失敗 {{failed}} 項。",
     "Too many requests. Try again in {{seconds}} seconds.": "操作過於頻繁，請在 {{seconds}} 秒後重試。",
     "Channel monitor": "渠道監控",
     "Abnormal requests": "異常請求",

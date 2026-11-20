@@ -39,7 +39,7 @@ import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber, formatTimestamp } from '@/lib/format'
 
-import { changeState, getStates } from '../api'
+import { changeState, enableAutoDisabled, getStates } from '../api'
 import { diagnosticLabel } from '../diagnostic-label'
 import type { HealthState, StateAction } from '../types'
 
@@ -82,6 +82,33 @@ export function HealthPanel(props: {
         item.status === 'disabled' ||
         item.status === 'deprioritized')
   )
+  const autoDisabled = states.filter(
+    (row) => row.status === 'disabled' && row.auto_disabled
+  )
+  const bulkEnable = useMutation({
+    mutationFn: async (targets: HealthState[]) => {
+      let enabled = 0
+      let skipped = 0
+      const failed: string[] = []
+      for (const target of targets) {
+        try {
+          if (await enableAutoDisabled(target)) enabled++
+          else skipped++
+        } catch {
+          failed.push(target.key)
+        }
+      }
+      return { enabled, skipped, failed }
+    },
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['line-manager', 'states'] }),
+        queryClient.invalidateQueries({
+          queryKey: ['line-manager', 'incidents'],
+        }),
+      ])
+    },
+  })
   const actions: { value: StateAction['action']; label: string }[] = [
     { value: 'disable', label: 'Disable' },
     { value: 'enable', label: 'Enable' },
@@ -148,6 +175,28 @@ export function HealthPanel(props: {
           {t('Refresh')}
         </Button>
       </FieldGroup>
+      <Button
+        disabled={!autoDisabled.length || bulkEnable.isPending}
+        onClick={() => bulkEnable.mutate(autoDisabled)}
+      >
+        {bulkEnable.isPending
+          ? t('Applying...')
+          : t('Enable filtered auto-disabled items ({{total}})', {
+              total: formatNumber(autoDisabled.length, locale),
+            })}
+      </Button>
+      {bulkEnable.data && (
+        <div role='status' className='text-muted-foreground text-sm'>
+          {t('Enabled {{enabled}}, skipped {{skipped}}, failed {{failed}}.', {
+            enabled: formatNumber(bulkEnable.data.enabled, locale),
+            skipped: formatNumber(bulkEnable.data.skipped, locale),
+            failed: formatNumber(bulkEnable.data.failed.length, locale),
+          })}
+          {bulkEnable.data.failed.length > 0 && (
+            <p className='break-all'>{bulkEnable.data.failed.join(', ')}</p>
+          )}
+        </div>
+      )}
       <StaticDataTable<HealthState>
         data={states}
         getRowKey={(row) => row.key}

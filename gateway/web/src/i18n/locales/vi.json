@@ -25,6 +25,8 @@
     "Redistribute queue for {{channel}}?": "Phân luồng hàng đợi của {{channel}}?",
     "Waiting text requests will try another configured channel. Requests without an eligible alternative may fail. In-flight calls continue.": "Yêu cầu văn bản đang chờ sẽ thử kênh khác đã cấu hình và có thể thất bại nếu không có kênh phù hợp. Các lượt gọi đang chạy sẽ tiếp tục.",
     "Invalid traffic response": "Phản hồi lưu lượng không hợp lệ",
+    "Enable filtered auto-disabled items ({{total}})": "Bật các mục tự động bị tắt trong bộ lọc ({{total}})",
+    "Enabled {{enabled}}, skipped {{skipped}}, failed {{failed}}.": "Đã bật {{enabled}}, bỏ qua {{skipped}}, lỗi {{failed}}.",
     "Too many requests. Try again in {{seconds}} seconds.": "Quá nhiều yêu cầu. Hãy thử lại sau {{seconds}} giây.",
     "Channel monitor": "Giám sát kênh",
     "Abnormal requests": "Yêu cầu bất thường",

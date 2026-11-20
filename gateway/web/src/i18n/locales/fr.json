@@ -25,6 +25,8 @@
     "Redistribute queue for {{channel}}?": "Redistribuer la file de {{channel}} ?",
     "Waiting text requests will try another configured channel. Requests without an eligible alternative may fail. In-flight calls continue.": "Les requêtes texte en attente tenteront un autre canal configuré. Sans solution disponible, elles peuvent échouer. Les appels en cours continuent.",
     "Invalid traffic response": "Réponse de trafic invalide",
+    "Enable filtered auto-disabled items ({{total}})": "Activer les éléments désactivés automatiquement du filtre ({{total}})",
+    "Enabled {{enabled}}, skipped {{skipped}}, failed {{failed}}.": "Activés : {{enabled}}, ignorés : {{skipped}}, en échec : {{failed}}.",
     "Too many requests. Try again in {{seconds}} seconds.": "Trop de requêtes. Réessayez dans {{seconds}} secondes.",
     "Channel monitor": "Suivi des canaux",
     "Abnormal requests": "Requêtes anormales",

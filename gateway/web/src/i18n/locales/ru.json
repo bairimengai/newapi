@@ -25,6 +25,8 @@
     "Redistribute queue for {{channel}}?": "Перенаправить очередь {{channel}}?",
     "Waiting text requests will try another configured channel. Requests without an eligible alternative may fail. In-flight calls continue.": "Ожидающие текстовые запросы попробуют другой настроенный канал. Без доступного канала возможен отказ. Текущие вызовы продолжатся.",
     "Invalid traffic response": "Некорректный ответ о трафике",
+    "Enable filtered auto-disabled items ({{total}})": "Включить автоматически отключённые элементы фильтра ({{total}})",
+    "Enabled {{enabled}}, skipped {{skipped}}, failed {{failed}}.": "Включено {{enabled}}, пропущено {{skipped}}, ошибок {{failed}}.",
     "Too many requests. Try again in {{seconds}} seconds.": "Слишком много запросов. Повторите попытку через {{seconds}} сек.",
     "Channel monitor": "Мониторинг каналов",
     "Abnormal requests": "Проблемные запросы",

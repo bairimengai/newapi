@@ -25,6 +25,8 @@
     "Redistribute queue for {{channel}}?": "{{channel}} のキューを再配分しますか？",
     "Waiting text requests will try another configured channel. Requests without an eligible alternative may fail. In-flight calls continue.": "待機中のテキスト要求は別の設定済みチャネルを試します。代替がなければ失敗する場合があります。処理中の呼び出しは継続します。",
     "Invalid traffic response": "トラフィック情報の応答形式が不正です",
+    "Enable filtered auto-disabled items ({{total}})": "絞り込み中の自動無効化項目を一括で有効化（{{total}}）",
+    "Enabled {{enabled}}, skipped {{skipped}}, failed {{failed}}.": "有効化 {{enabled}} 件、スキップ {{skipped}} 件、失敗 {{failed}} 件。",
     "Too many requests. Try again in {{seconds}} seconds.": "リクエストが多すぎます。{{seconds}} 秒後に再試行してください。",
     "Channel monitor": "チャネル監視",
     "Abnormal requests": "異常なリクエスト",

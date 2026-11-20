@@ -128,6 +128,22 @@ func Register(group *gin.RouterGroup) {
 		ok(c, snapshot)
 	})
 	group.GET("/states", func(c *gin.Context) { ok(c, Default.States()) })
+	group.POST("/states/enable-auto", func(c *gin.Context) {
+		var input struct {
+			Key   string `json:"key"`
+			Epoch uint64 `json:"epoch"`
+		}
+		if err := common.DecodeJson(c.Request.Body, &input); err != nil || input.Epoch == 0 || input.Key == "" {
+			fail(c, errors.New("key and positive epoch required"))
+			return
+		}
+		err := Default.applyHealthAction(input.Key, "enable_auto", 0, fmt.Sprintf("Bulk enable by administrator #%d", c.GetInt("id")), input.Epoch)
+		if err != nil && !errors.Is(err, errAutoEnableSkipped) {
+			fail(c, err)
+			return
+		}
+		ok(c, gin.H{"enabled": err == nil})
+	})
 	group.POST("/states/action", func(c *gin.Context) {
 		var input struct {
 			Key      string `json:"key"`

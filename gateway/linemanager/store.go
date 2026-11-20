@@ -39,6 +39,7 @@ type Version struct {
 	Payload   LargeText `json:"-"`
 }
 type StateRecord struct {
+	AutoDisabled        bool      `gorm:"-" json:"auto_disabled"`
 	EffectiveMinSamples int       `gorm:"-" json:"effective_min_samples"`
 	Key                 string    `gorm:"primaryKey;size:240" json:"key"`
 	Scope               string    `gorm:"size:30" json:"scope"`

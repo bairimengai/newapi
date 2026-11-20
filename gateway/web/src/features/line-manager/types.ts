@@ -353,6 +353,7 @@ export type NativeChannel = {
   group: string
 }
 export type HealthState = {
+  auto_disabled?: boolean
   key: string
   scope?: string
   line_id?: string
