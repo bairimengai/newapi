@@ -20,7 +20,7 @@ func TestUpstreamConversationExpires(t *testing.T) {
 	previous, ttl := common.RDB, retention
 	common.RDB = redis.NewClient(&redis.Options{Addr: r.Addr()})
 	t.Cleanup(func() { common.RDB.Close(); common.RDB, retention = previous, ttl })
-	body := `{"messages":[{"role":"user","content":"hello"}]}`
+	body := `{"messages":[{"role":"user","content":"` + strings.Repeat("x", 512<<10) + `"}]}`
 	reply := "data: " + strings.Repeat("a", maxBody) + "\n\ndata: [DONE]\n\n"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		received, e := io.ReadAll(req.Body)
