@@ -47,13 +47,17 @@ type RecoveryConfig struct {
 	TimeoutSeconds  int    `json:"timeout_seconds"`
 }
 type NotificationsConfig struct {
-	Enabled            bool                `json:"enabled"`
-	Recipients         []string            `json:"recipients"`
-	MaxRetries         int                 `json:"max_retries"`
-	Groups             []NotificationGroup `json:"groups"`
-	Events             []string            `json:"events"`
-	MergeWindowSeconds int                 `json:"merge_window_seconds"`
-	MaxPerMinute       int                 `json:"max_per_minute"`
+	DigestSeconds        int                 `json:"digest_seconds,omitempty"`
+	FailureWindowSeconds int                 `json:"failure_window_seconds,omitempty"`
+	FailureMinRequests   int                 `json:"failure_min_requests,omitempty"`
+	FailurePercent       int                 `json:"failure_percent,omitempty"`
+	Enabled              bool                `json:"enabled"`
+	Recipients           []string            `json:"recipients"`
+	MaxRetries           int                 `json:"max_retries"`
+	Groups               []NotificationGroup `json:"groups"`
+	Events               []string            `json:"events"`
+	MergeWindowSeconds   int                 `json:"merge_window_seconds"`
+	MaxPerMinute         int                 `json:"max_per_minute"`
 }
 type Config struct {
 	Routing       routekit.Config     `json:"routing"`

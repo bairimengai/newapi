@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"local/newapi/healthkit"
+	"local/newapi/routekit"
 )
 
 func TestNotificationIngestionKeepsCommittedProgressWhenBudgetEnds(t *testing.T) {
@@ -106,7 +108,7 @@ func TestNotificationIncidentDurableReplayIsIdempotent(t *testing.T) {
 	assert.EqualValues(t, 2, count, "uncertain commit replay must not duplicate alerts")
 	require.NoError(t, m.queueNotifications(time.Now()))
 	require.NoError(t, m.db.Model(&Notification{}).Count(&count).Error)
-	assert.EqualValues(t, 2, count, "only queue synthetic events; never call external SMTP")
+	assert.EqualValues(t, 1, count, "only queue synthetic events; never call external SMTP")
 }
 
 func TestNotificationLateSwitchJoinsResolvedCaseWithoutRegressingEpoch(t *testing.T) {
@@ -162,12 +164,9 @@ func TestNotificationsMergeWithoutRemovingEvidenceAndEscalate(t *testing.T) {
 	require.NoError(t, m.queueNotifications(now))
 	var notifications []Notification
 	require.NoError(t, m.db.Order("id ASC").Find(&notifications).Error)
-	require.Len(t, notifications, 2)
-	assert.EqualValues(t, 1, notifications[0].EventCount)
-	assert.EqualValues(t, 5, notifications[1].EventCount)
-	assert.Equal(t, now.Unix(), notifications[0].DueAt)
-	assert.Equal(t, now.Add(5*time.Minute).Unix(), notifications[1].DueAt)
-	assert.Equal(t, notifications[0].CaseID, notifications[1].CaseID)
+	require.Len(t, notifications, 1)
+	assert.EqualValues(t, 6, notifications[0].EventCount)
+	assert.Equal(t, now.Add(6*time.Hour).Unix(), notifications[0].DueAt)
 	for _, fixture := range []struct {
 		kind, key string
 		epoch     uint64
@@ -188,15 +187,11 @@ func TestNotificationsMergeWithoutRemovingEvidenceAndEscalate(t *testing.T) {
 	assert.EqualValues(t, 10, events)
 	assert.Equal(t, events, links)
 	require.NoError(t, m.db.Order("id ASC").Find(&notifications).Error)
-	require.Len(t, notifications, 6)
-	assert.Equal(t, notifications[0].CaseID, notifications[2].CaseID, "explicit no-backup event stays in its incident")
-	assert.Equal(t, now.Unix(), notifications[2].DueAt, "escalation does not wait for the summary window")
-	for _, n := range notifications[3:] {
-		assert.NotEqual(t, notifications[0].CaseID, n.CaseID, "different case-sensitive scope, rule or epoch cannot merge")
-	}
+	require.Len(t, notifications, 1)
+	assert.EqualValues(t, 10, notifications[0].EventCount)
 	status, err := m.NotificationStatus(now.Add(time.Minute))
 	require.NoError(t, err)
-	assert.EqualValues(t, 6, status.Pending)
+	assert.EqualValues(t, 1, status.Pending)
 	assert.EqualValues(t, 60, status.OldestPendingSeconds)
 	assert.Zero(t, status.UnbatchedEvents)
 }
@@ -251,6 +246,7 @@ func TestNotificationDeliveryRetriesResendsAndRevokedRecipients(t *testing.T) {
 	now := time.Unix(1900000000, 0)
 	addTestIncident(t, m, now, "probe_requested", "model:1:m", 1, 2)
 	require.NoError(t, m.queueNotifications(now))
+	now = now.Add(6 * time.Hour)
 	sends := 0
 	send := func(subject, to, body string) error {
 		sends++
@@ -301,14 +297,14 @@ func TestNotificationDeliveryRetriesResendsAndRevokedRecipients(t *testing.T) {
 func TestNotificationSubscriptionRateAndUnknownAcknowledgement(t *testing.T) {
 	m := testHealthManager(t)
 	snapshot := m.Snapshot()
-	snapshot.Config.Notifications = NotificationsConfig{Enabled: true, MaxRetries: 3, MaxPerMinute: 1, Groups: []NotificationGroup{{ID: "escalation", Enabled: true, Recipients: []string{"ops@example.invalid"}, Events: []string{"no_backup"}}}}
+	snapshot.Config.Notifications = NotificationsConfig{Enabled: true, MaxRetries: 3, MaxPerMinute: 1, Groups: []NotificationGroup{{ID: "escalation", Enabled: true, Recipients: []string{"ops@example.invalid"}, Events: []string{"service_impact"}}}}
 	_, err := m.Publish(snapshot.Revision, snapshot.Config, 1, "subscription")
 	require.NoError(t, err)
 	now := time.Unix(1900000000, 0)
 	ignored := addTestIncident(t, m, now, "request_switch", "model:1:m", 1, 2)
 	assert.Equal(t, "disabled", ignored.Delivery)
 	for i := range 2 {
-		addTestIncident(t, m, now, "no_backup", fmt.Sprintf("model:%d:m", i+1), 1, 2)
+		addTestIncident(t, m, now, "service_impact", fmt.Sprintf("model:%d:m", i+1), 1, 2)
 	}
 	require.NoError(t, m.queueNotifications(now))
 	sends := 0
@@ -337,6 +333,7 @@ func TestNotificationSubscriptionRateAndUnknownAcknowledgement(t *testing.T) {
 func verifyNotificationDatabaseContract(t *testing.T, m *Manager) {
 	t.Helper()
 	enableTestNotifications(t, m)
+	require.NoError(t, m.checkMailImpact(context.Background(), time.Now()))
 	now := time.Now()
 	entity := "matrix-notifications:" + t.Name()
 	first := addTestIncident(t, m, now, "request_switch", entity, 1, 2)
@@ -352,7 +349,7 @@ func verifyNotificationDatabaseContract(t *testing.T, m *Manager) {
 	require.NoError(t, m.db.Where("case_id = ?", link.CaseID).Order("id ASC").Find(&items).Error)
 	require.Len(t, items, 1)
 	assert.EqualValues(t, 2, items[0].EventCount)
-	assert.Equal(t, now.Add(time.Hour).Unix(), items[0].DueAt)
+	assert.Equal(t, now.Add(6*time.Hour).Unix(), items[0].DueAt)
 	require.NoError(t, Migrate(m.db))
 	require.NoError(t, m.queueNotifications(now))
 	var count int64
@@ -360,8 +357,8 @@ func verifyNotificationDatabaseContract(t *testing.T, m *Manager) {
 	assert.EqualValues(t, 1, count)
 	// Restrict older fixture notifications so this verifies a specific SMTP
 	// claim/ack transaction without involving any configured external mailbox.
-	require.NoError(t, m.db.Model(&Notification{}).Where("id <> ? AND status = ?", items[0].ID, "pending").Update("due_at", now.Add(2*time.Hour).Unix()).Error)
-	require.NoError(t, m.deliverNotification(now.Add(time.Hour), func(_, to, _ string) error { assert.Equal(t, "ops@example.invalid", to); return nil }))
+	require.NoError(t, m.db.Model(&Notification{}).Where("id <> ? AND status = ?", items[0].ID, "pending").Update("due_at", now.Add(7*time.Hour).Unix()).Error)
+	require.NoError(t, m.deliverNotification(now.Add(6*time.Hour), func(_, to, _ string) error { assert.Equal(t, "ops@example.invalid", to); return nil }))
 	require.NoError(t, m.db.First(&items[0], items[0].ID).Error)
 	assert.Equal(t, "smtp_accepted", items[0].Status)
 	resend, err := m.ResendNotification(items[0].ID, 1, "matrix-resend", "")
@@ -405,18 +402,18 @@ func TestSwitchMailDigestPreservesAllEventsSubscription(t *testing.T) {
 	for range 30 {
 		addTestIncident(t, m, now, "request_switch", "route_candidate:abc", 1, 2)
 	}
-	addTestIncident(t, m, now, "no_backup", "route_candidate:abc", 1, 2)
+	addTestIncident(t, m, now, "service_impact", "route_candidate:abc", 1, 2)
 	require.NoError(t, m.queueNotifications(now))
 	var items []Notification
 	require.NoError(t, m.db.Order("id ASC").Find(&items).Error)
 	require.Len(t, items, 2)
 	assert.EqualValues(t, 30, items[0].EventCount)
-	assert.Equal(t, now.Add(time.Hour).Unix(), items[0].DueAt)
+	assert.Equal(t, now.Add(6*time.Hour).Unix(), items[0].DueAt)
 	assert.Equal(t, now.Unix(), items[1].DueAt)
 	events, err := m.notificationEvents(items[0].ID)
 	require.NoError(t, err)
 	subject, body := notificationMail(items[0], events)
-	assert.Contains(t, subject, "换线 30 次")
+	assert.Contains(t, subject, "运行汇总")
 	assert.NotContains(t, subject, "route_candidate")
 	assert.Contains(t, body, "渠道 1")
 	assert.Contains(t, body, "渠道 2")
@@ -426,15 +423,91 @@ func TestSwitchMailDigestPreservesAllEventsSubscription(t *testing.T) {
 	var subjects []string
 	send := func(title, to, html string) error {
 		subjects = append(subjects, title)
-		assert.Contains(t, html, "上述请求在网关的最终记录：请求失败，共尝试 3 次，总耗时 4200 ms")
+		if titleContains := strings.Contains(title, "运行汇总"); titleContains {
+			assert.Contains(t, html, "最终成功 0 个，失败 1 个")
+		}
 		return nil
 	}
-	require.NoError(t, m.deliverNotification(now.Add(time.Hour), send))
-	require.NoError(t, m.deliverNotification(now.Add(time.Hour), send))
+	require.NoError(t, m.deliverNotification(now.Add(6*time.Hour), send))
+	require.NoError(t, m.deliverNotification(now.Add(6*time.Hour), send))
 	require.Len(t, subjects, 2)
-	assert.Contains(t, subjects[1], "换线 30 次")
+	assert.Contains(t, subjects[1], "运行汇总")
 	cfg.Config.Notifications.Events = []string{"no_backup"}
 	_, selected, err := activeNotificationRecipients(cfg.Config.Notifications, items[0], events)
 	require.NoError(t, err)
 	assert.Empty(t, selected)
+}
+
+func TestImpactMailThresholdEscalationAndQuietWindow(t *testing.T) {
+	m := testHealthManager(t)
+	enableTestNotifications(t, m)
+	now := time.Now().Truncate(time.Second)
+	write := func(id, status, quality, group string, httpStatus int, unavailable bool) {
+		t.Helper()
+		tr := Trace{ID: id, Alias: "入口", LineID: "主线", GroupName: group, Status: status, CreatedAt: now.Unix(), ClosedNS: now.UnixNano(), AttemptsCount: 1}
+		if unavailable {
+			tr.Error = routekit.ErrExhausted.Error()
+			tr.AttemptsCount = 0
+		} else {
+			require.NoError(t, m.db.Create(&AttemptRecord{ID: id + "a", TraceID: id, Attempt: Attempt{Number: 1, ChannelID: 11, ChannelName: "一号", UpstreamStatus: httpStatus, Quality: quality}}).Error)
+		}
+		require.NoError(t, m.db.Create(&tr).Error)
+	}
+	check := func(n int) {
+		t.Helper()
+		require.NoError(t, m.checkMailImpact(context.Background(), now))
+		var count int64
+		require.NoError(t, m.db.Model(&Incident{}).Where("kind = ?", "service_impact").Count(&count).Error)
+		require.EqualValues(t, n, count)
+	}
+	write("1", "failed", "failure", "甲", 500, false)
+	write("2", "interrupted", "failure", "甲", 503, false)
+	write("3", "failed", "caller_error", "甲", 400, false)
+	write("4", "failed", "failure", "乙", 503, false)
+	check(0)
+	write("5", "failed", "failure", "甲", 503, false)
+	write("6", "success", "success", "甲", 200, false)
+	check(1)
+	check(1)
+	write("7", "failed", "failure", "甲", 401, false)
+	write("8", "success", "success", "甲", 200, false)
+	check(2)
+	write("9", "failed", "", "甲", 0, true)
+	check(3)
+	check(3)
+	now = now.Add(301 * time.Second)
+	check(3)
+	write("10", "failed", "", "甲", 0, true)
+	check(4)
+	addTestIncident(t, m, now, "request_switch", "另一条线路", 1, 2)
+	require.NoError(t, m.queueNotifications(now))
+	var items []Notification
+	require.NoError(t, m.db.Order("id ASC").Find(&items).Error)
+	require.Len(t, items, 5)
+	require.NoError(t, m.db.Model(&Notification{}).Where("mail_class = ?", "digest").Update("due_at", now.Add(-time.Hour).Unix()).Error)
+	require.NoError(t, m.deliverNotification(now, func(subject, to, body string) error {
+		assert.Contains(t, subject, "【需要处理】")
+		assert.Contains(t, body, "入口")
+		assert.Contains(t, body, "失败 2 个、响应中断 1 个")
+		return nil
+	}))
+}
+
+func TestDigestProbeResultsLast(t *testing.T) {
+	events := []Incident{{Kind: "probe_completed", Detail: "success"}, {Kind: "request_switch", Detail: `{}`}, {Kind: "probe_completed", Detail: "failure"}}
+	title, body := notificationMail(Notification{MailClass: "digest"}, events)
+	assert.Contains(t, title, "运行汇总")
+	assert.Contains(t, body, "成功 1 次，失败 1 次")
+	assert.Greater(t, strings.LastIndex(body, "<b>探测"), strings.LastIndex(body, "换线后的尝试"))
+	assert.True(t, notificationSubscribed([]string{"probe_requested"}, "probe_completed"))
+}
+
+func TestLastBackupCountsReachableConfiguredModels(t *testing.T) {
+	model := []routekit.Model{{Name: "m", Enabled: true}}
+	primary := routekit.Line{Enabled: true, Fallbacks: []string{"backup"}, Pools: []routekit.Pool{{Alias: "m", Channels: []routekit.Channel{{ID: 1, Enabled: true, Models: model}}}}}
+	backup := routekit.Line{Enabled: true, Pools: []routekit.Pool{{Alias: "m", Channels: []routekit.Channel{{ID: 2, Enabled: true, Models: model}}}}}
+	lines := map[string]routekit.Line{"primary": primary, "backup": backup}
+	assert.True(t, onlyBackup(lines, "primary", "m", 1, 2))
+	backup.Pools[0].Channels = append(backup.Pools[0].Channels, routekit.Channel{ID: 3, Enabled: true, Models: model})
+	assert.False(t, onlyBackup(lines, "primary", "m", 1, 2))
 }

@@ -274,7 +274,7 @@ func (m *Manager) persistHealthLocked(states []healthkit.State, events []healthk
 			if err != nil {
 				return err
 			}
-			detail, err := common.Marshal(healthIncidentDetail{Event: event, Affected: affectedRoutes(m.snapshot.Config, event.Key), Recovery: m.snapshot.Config.policyForEntity(entity).Recovery, ResponseBoundary: "此处置影响后续候选选择；已写给调用方的响应不得重试或拼接第二份回答。是否实际切换以及是否救回，以同请求的切换事件和最终日志为准。"})
+			detail, err := common.Marshal(healthIncidentDetail{Entity: entity, Event: event, Affected: affectedRoutes(m.snapshot.Config, event.Key), Recovery: m.snapshot.Config.policyForEntity(entity).Recovery, ResponseBoundary: "此处置影响后续候选选择；已写给调用方的响应不得重试或拼接第二份回答。是否实际切换以及是否救回，以同请求的切换事件和最终日志为准。"})
 			if err != nil {
 				return err
 			}

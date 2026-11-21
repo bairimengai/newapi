@@ -266,6 +266,7 @@ func (m *Manager) completeProbe(attempt ProbeAttempt, evidence healthkit.Evidenc
 		accounted = *evidence.InputTokens + *evidence.OutputTokens
 		status = "completed"
 	}
+	cfg := m.Snapshot().Config.Notifications
 	return m.healthTransaction(func(tx *gorm.DB) error {
 		values := map[string]any{"status": status, "finished_at": time.Now().Unix(), "outcome": string(outcome), "usage_source": evidence.UsageSource, "input_tokens": evidence.InputTokens, "output_tokens": evidence.OutputTokens, "accounted_tokens": accounted}
 		if len(reasons) > 0 {
@@ -299,7 +300,17 @@ func (m *Manager) completeProbe(attempt ProbeAttempt, evidence healthkit.Evidenc
 			updates["unknown_usage"] = gorm.Expr("unknown_usage + 1")
 		}
 		if len(updates) > 0 {
-			return tx.Model(&ProbeTask{}).Where("id = ?", attempt.TaskID).Updates(updates).Error
+			if err := tx.Model(&ProbeTask{}).Where("id = ?", attempt.TaskID).Updates(updates).Error; err != nil {
+				return err
+			}
+		}
+		if len(notificationGroups(cfg, "probe_completed")) > 0 {
+			now := time.Now().Unix()
+			event := Incident{CreatedAt: now, NextAttempt: now, Kind: "probe_completed", Key: attempt.Key, Detail: LargeText(outcome)}
+			if err := prepareIncident(&event, cfg); err != nil {
+				return err
+			}
+			return tx.Create(&event).Error
 		}
 		return nil
 	})

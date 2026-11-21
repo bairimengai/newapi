@@ -131,6 +131,10 @@ export const configSchema = z
       recipients: z.array(z.email()).max(20),
       max_retries: positive.max(20),
       events: z.array(notificationEventSchema).max(50).nullish(),
+      digest_seconds: z.number().int().min(0).max(604800).optional(),
+      failure_window_seconds: z.number().int().min(0).max(3600).optional(),
+      failure_min_requests: z.number().int().min(0).max(10000).optional(),
+      failure_percent: z.number().int().min(0).max(100).optional(),
       merge_window_seconds: z.number().int().min(0).max(86400).optional(),
       max_per_minute: z.number().int().min(0).max(120).optional(),
       groups: z

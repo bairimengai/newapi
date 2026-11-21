@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 export const notificationEventLabels: Record<string, string> = {
+  service_impact: 'Service impact requiring action',
   automatic_penalty: 'Automatic penalty',
   request_switch: 'Request channel switch',
   no_backup: 'No backup available',
