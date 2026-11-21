@@ -54,7 +54,7 @@ export function ProbeCostEditor(props: {
   // so external draft loads and typing do not remount focused inputs. Removing
   // a row removes its identity; newly appended rows use an unused identity.
   const [rowKeys, setRowKeys] = useState(() =>
-    Array.from({ length: 1000 }, () => crypto.randomUUID())
+    Array.from({ length: 1000 }, (_, index) => index)
   )
   const contracts = props.value.cost_contracts ?? []
   const update = (index: number, patch: Partial<ProbeCostContract>) => {
@@ -277,7 +277,7 @@ export function ProbeCostEditor(props: {
         handleConfirm={() => {
           setRowKeys((before) => [
             ...before.filter((_, index) => index !== remove),
-            crypto.randomUUID(),
+            (before.at(-1) ?? -1) + 1,
           ])
           props.onChange({
             cost_contracts: contracts.filter((_, index) => index !== remove),
