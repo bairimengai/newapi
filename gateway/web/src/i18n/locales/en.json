@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Successful requests in the last minute": "Successful requests in the last minute",
     "Peak concurrency in the last minute": "Peak concurrency in the last minute",
     "Current concurrency": "Current concurrency",
     "Concurrency at request start": "Concurrency at request start",

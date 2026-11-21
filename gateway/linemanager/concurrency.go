@@ -7,8 +7,9 @@ import (
 )
 
 type concurrencyStats struct {
-	Current int `json:"current"`
-	Peak    int `json:"peak_1m"`
+	Current      int `json:"current"`
+	Peak         int `json:"peak_1m"`
+	Successful1m int `json:"successful_1m"`
 }
 
 // Read one snapshot, including requests that were active at the window boundary.
@@ -33,6 +34,9 @@ func (m *Manager) concurrency(ctx context.Context, userID *int, now time.Time) (
 	// A timestamp delta represents all starts and finishes at that instant.
 	deltas := make(map[int64]int)
 	for _, row := range rows {
+		if row.Status == "success" && row.ClosedNS <= now.UnixNano() {
+			stats.Successful1m++
+		}
 		start := row.RegisteredNS
 		if start == 0 {
 			start = time.Unix(row.CreatedAt, 0).UnixNano()

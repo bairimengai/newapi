@@ -94,7 +94,11 @@ export function UserResultsTable({ userId }: { userId?: number }) {
   const running = useQuery({
     queryKey: ['line-manager', 'concurrency', userId],
     queryFn: () =>
-      readManager<{ current: number; peak_1m: number }>('/concurrency', {
+      readManager<{
+        current: number
+        peak_1m: number
+        successful_1m: number
+      }>('/concurrency', {
         user_id: userId,
       }),
     refetchInterval: 5000,
@@ -320,6 +324,14 @@ export function UserResultsTable({ userId }: { userId?: number }) {
         <strong className='font-mono tabular-nums'>
           {running.data && !running.isError
             ? formatNumber(running.data.peak_1m)
+            : '—'}
+        </strong>
+      </span>
+      <span className='px-1 text-xs'>
+        {t('Successful requests in the last minute')}{' '}
+        <strong className='font-mono tabular-nums'>
+          {running.data?.successful_1m != null && !running.isError
+            ? formatNumber(running.data.successful_1m)
             : '—'}
         </strong>
       </span>

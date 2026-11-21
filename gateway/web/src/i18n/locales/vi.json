@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Successful requests in the last minute": "Số yêu cầu thành công trong phút qua",
     "Peak concurrency in the last minute": "Số yêu cầu đồng thời cao nhất trong phút qua",
     "Current concurrency": "Số yêu cầu đồng thời hiện tại",
     "Concurrency at request start": "Tổng yêu cầu đồng thời khi bắt đầu",

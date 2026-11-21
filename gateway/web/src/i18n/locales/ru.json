@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Successful requests in the last minute": "Успешные запросы за последнюю минуту",
     "Peak concurrency in the last minute": "Пик одновременных запросов за последнюю минуту",
     "Current concurrency": "Текущие параллельные запросы",
     "Concurrency at request start": "Всего запросов на момент старта",

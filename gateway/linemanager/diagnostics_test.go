@@ -275,8 +275,8 @@ func verifyConcurrencyWindow(t *testing.T, m *Manager) {
 	now := time.Now()
 	at := func(seconds int) int64 { return now.Add(time.Duration(seconds) * time.Second).UnixNano() }
 	rows := []Trace{
-		{ID: "window-expired", UserID: 123, RegisteredNS: at(-80), ClosedNS: at(-60), Status: "failed"},
-		{ID: "window-boundary", UserID: 123, RegisteredNS: at(-80), ClosedNS: at(-55), Status: "success"},
+		{ID: "window-expired", UserID: 123, RegisteredNS: at(-80), ClosedNS: at(-60), Status: "success"},
+		{ID: "window-boundary", UserID: 123, RegisteredNS: at(-80), ClosedNS: at(-55), Status: "success", AttemptsCount: 3},
 		{ID: "window-old", UserID: 123, RegisteredNS: at(-65), Status: "running"},
 		{ID: "window-short", UserID: 123, RegisteredNS: at(-58), ClosedNS: at(-58) + 1, Status: "success"},
 		{ID: "window-next", UserID: 123, RegisteredNS: at(-58) + 1, ClosedNS: at(-54), Status: "cancelled"},
@@ -291,7 +291,7 @@ func verifyConcurrencyWindow(t *testing.T, m *Manager) {
 	userID := 123
 	scoped, err := m.concurrency(context.Background(), &userID, now)
 	require.NoError(t, err)
-	require.Equal(t, concurrencyStats{Current: 1, Peak: 3}, scoped)
+	require.Equal(t, concurrencyStats{Current: 1, Peak: 3, Successful1m: 2}, scoped)
 	global, err := m.concurrency(context.Background(), nil, now)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, global.Peak, 4)

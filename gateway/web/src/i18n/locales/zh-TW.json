@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Successful requests in the last minute": "近 1 分鐘成功請求數",
     "Peak concurrency in the last minute": "近 1 分鐘峰值並行數",
     "Current concurrency": "目前並行數",
     "Concurrency at request start": "開始時總並行數",

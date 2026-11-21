@@ -58,7 +58,12 @@ it('counts a recovered request once and separates terminal outcomes within the r
   const get = vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
     if (url.endsWith('/concurrency')) {
       expect(config?.params).toEqual({ user_id: 7 })
-      return { data: { success: true, data: { current: 1, peak_1m: 4 } } }
+      return {
+        data: {
+          success: true,
+          data: { current: 1, peak_1m: 4, successful_1m: 2 },
+        },
+      }
     }
     if (url.startsWith('/api/log/self?')) {
       const id = new URL(url, 'http://localhost').searchParams.get('request_id')
@@ -111,6 +116,9 @@ it('counts a recovered request once and separates terminal outcomes within the r
   expect(
     screen.getByText('Peak concurrency in the last minute').textContent
   ).toContain('4')
+  expect(
+    screen.getByText('Successful requests in the last minute').textContent
+  ).toContain('2')
   expect(screen.queryByText('earlier-error')).toBeNull()
   expect(screen.queryByText('other-user')).toBeNull()
   fireEvent.click(
