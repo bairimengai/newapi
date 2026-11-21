@@ -352,6 +352,23 @@ func TestImmutableSnapshotAndVersion(t *testing.T) {
 	}
 }
 
+func TestGroupRouteWithoutDefaultOrLocalModels(t *testing.T) {
+	cfg := config(channel(1))
+	cfg.Bindings = Bindings{Groups: map[string]string{"team": "main"}}
+	cfg.Lines[0].Fallbacks = []string{"backup"}
+	cfg.Lines = append(cfg.Lines, Line{ID: "backup", Enabled: true, Version: 1,
+		Pools: []Pool{{Alias: "a", Mode: Sequential, Channels: []Channel{channel(2, "upstream")}}}})
+	r := router(t, cfg)
+	session, err := r.Begin(Request{Group: "team", Alias: "a", Authorized: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := next(t, session)
+	if target.LineID != "backup" || target.ChannelID != 2 || target.Model != "upstream" || target.Attempt != 1 {
+		t.Fatalf("unexpected dispatch: %+v", target)
+	}
+}
+
 func TestValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

@@ -261,7 +261,7 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
                   const channel = newChannel(Number(e.target.value))
                   updatePool(pi, {
                     ...pool,
-                    channels: [...pool.channels, { ...channel, models: [] }],
+                    channels: [...pool.channels, channel],
                   })
                 }}
               >

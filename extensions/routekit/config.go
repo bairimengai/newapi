@@ -70,10 +70,7 @@ func Validate(c Config) error {
 					models[m.Name] = true
 					active = active || m.Enabled
 				}
-				if ch.Enabled && !active {
-					return fmt.Errorf("channel %d: enabled channel requires an enabled model", ch.ID)
-				}
-				if ch.Enabled {
+				if ch.Enabled && active {
 					weights[ch.Priority] += int64(ch.Weight)
 				}
 			}

@@ -54,18 +54,18 @@ export const routeChannelSchema = z.object({
   priority: z.number().int(),
   weight: z.number().int().min(0),
   model_mode: z.enum(['rotate', 'priority']),
-  models: z.array(modelSchema).min(1),
+  models: z.array(modelSchema),
 })
 export const poolSchema = z.object({
   alias: z.string().trim().min(1),
   mode: z.enum(['sequential', 'weighted']),
-  channels: z.array(routeChannelSchema).min(1),
+  channels: z.array(routeChannelSchema),
 })
 export const lineSchema = z.object({
   id: z.string().trim().min(1),
   version: positive,
   enabled: z.boolean(),
-  pools: z.array(poolSchema).min(1),
+  pools: z.array(poolSchema),
   fallbacks: z.array(z.string()).optional(),
   skip_failed_models: z.boolean().optional(),
   budget: z.object({
@@ -477,6 +477,6 @@ export function newChannel(id = 0): RouteChannel {
     priority: 0,
     weight: 1,
     model_mode: 'rotate',
-    models: [{ name: '', enabled: true }],
+    models: [],
   }
 }

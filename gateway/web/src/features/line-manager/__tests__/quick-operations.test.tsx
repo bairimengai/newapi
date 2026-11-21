@@ -90,6 +90,63 @@ afterEach(() => {
 })
 
 describe('routing quick operations', () => {
+  it('previews both empty alias pools of a fallback entry line', async () => {
+    const config = configFixture()
+    const primary = config.routing.lines[0]
+    const secondary = structuredClone(primary)
+    secondary.id = 'secondary'
+    secondary.pools[0].alias = 'b'
+    const entry = {
+      ...structuredClone(primary),
+      id: 'entry',
+      fallbacks: [primary.id, secondary.id],
+      pools: [primary, secondary].map((line) => ({
+        ...line.pools[0],
+        channels: [],
+      })),
+    }
+    config.routing.lines.push(secondary, entry)
+    config.routing.bindings.global = entry.id
+    const preview = vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: { impacts: [], warnings: [] } },
+    })
+    const user = await renderEditor(config, false, true)
+    fireEvent.change(screen.getByLabelText('Minimum samples'), {
+      target: { value: '30' },
+    })
+    await user.click(
+      screen.getByRole('button', { name: 'Preview and publish' })
+    )
+    await screen.findByRole('dialog', { name: 'Review configuration impact' })
+    expect(preview).toHaveBeenCalledWith('/api/line-manager/preview', {
+      config: { ...config, health: { ...config.health, min_samples: 30 } },
+    })
+  })
+
+  it('allows empty lines, empty pools and candidates with no models', () => {
+    const config = configFixture()
+    const line = config.routing.lines[0]
+    line.pools[0].channels[0].models = []
+    line.pools.push({ alias: 'unused', mode: 'sequential', channels: [] })
+    config.routing.lines.push({ ...line, id: 'default', pools: [] })
+    expect(configSchema.parse(config)).toEqual(config)
+  })
+
+  it('allows a forwarding alias to reach its channel through nested fallbacks', () => {
+    const config = configFixture()
+    const line = config.routing.lines[0]
+    const target = { ...structuredClone(line), id: 'target' }
+    line.pools[0].channels = []
+    const relay = {
+      ...structuredClone(line),
+      id: 'relay',
+      fallbacks: ['target'],
+    }
+    line.fallbacks = ['relay']
+    config.routing.lines.push(relay, target)
+    expect(configSchema.safeParse(config).success).toBe(true)
+  })
+
   it('publishes the dragged priority and removes only the selected candidate and its local override', async () => {
     const config = configFixture()
     const line = config.routing.lines[0]
@@ -369,6 +426,11 @@ describe('routing quick operations', () => {
   })
   it('replaces only the selected pool slot before impact preview', async () => {
     const config = configFixture()
+    config.routing.bindings = { global: '', groups: { team: 'daily' }, tokens: {} }
+    const unused = structuredClone(config.routing.lines[0])
+    unused.id = 'default'
+    unused.pools[0].channels[0].models = []
+    config.routing.lines.push(unused)
     const original = config.routing.lines[0].pools[0]
     config.routing.lines[0].pools.push({
       ...structuredClone(original),
@@ -395,7 +457,7 @@ describe('routing quick operations', () => {
     expect(preview).toHaveBeenCalledWith('/api/line-manager/preview', {
       config: expect.objectContaining({
         routing: expect.objectContaining({
-          lines: [expect.objectContaining({ pools: updated })],
+          lines: [expect.objectContaining({ pools: updated }), unused],
         }),
       }),
     })

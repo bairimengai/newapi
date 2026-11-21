@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Successful requests in the last minute": "直近1分間に成功したリクエスト数",
     "Peak concurrency in the last minute": "直近1分間の最大同時リクエスト数",
     "Current concurrency": "現在の同時リクエスト数",
     "Concurrency at request start": "開始時の総同時リクエスト数",

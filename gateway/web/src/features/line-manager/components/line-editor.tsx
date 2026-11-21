@@ -175,11 +175,6 @@ function LineCard(props: {
             {t('Add model alias')}
           </Button>
         </div>
-        {pools.fields.length === 0 && (
-          <p className='text-muted-foreground text-sm'>
-            {t('Add at least one model alias before publishing.')}
-          </p>
-        )}
         {pools.fields.map((field, index) => (
           <PoolEditor
             key={field.id}
