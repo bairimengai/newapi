@@ -13,13 +13,13 @@ import (
 	"github.com/go-redis/redis/v8"
 )
 
-const maxBody = 256 << 10
+const maxBody = 1 << 20
 const prefix = "new-api:conversation:v1:"
 const deletedPrefix = "new-api:conversation-deleted:v1:"
 const sizes = "new-api:conversation-index:v1:sizes"
 const order = "new-api:conversation-index:v1:order"
 const total = "new-api:conversation-index:v1:total"
-const maxStoredBytes = 16 << 20
+const maxStoredBytes = 48 << 20
 
 var retention = time.Duration(max(0, min(1440, common.GetEnvOrDefault("CONVERSATION_LOG_TTL_MINUTES", 0)))) * time.Minute
 

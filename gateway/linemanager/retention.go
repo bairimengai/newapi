@@ -15,8 +15,11 @@ func archiveQuery(db *gorm.DB, kind string, before int64) *gorm.DB {
 		return db.Model(&ProbeTask{}).Where("finished_at > 0 AND finished_at < ? AND status NOT IN ? AND id NOT IN (?)", before, []string{"running", "queued", "paused"}, unsettled)
 	case "notifications":
 		active := db.Model(&Notification{}).Select("case_id").Where("status IN ?", []string{"pending", "sending"})
+		pendingMessages := db.Model(&Notification{}).Select("id").Where("status IN ?", []string{"pending", "sending"})
+		linked := db.Model(&NotificationEvent{}).Select("incident_id").Where("notification_id IN (?)", pendingMessages)
+		protected := db.Model(&NotificationCaseEvent{}).Select("case_id").Where("incident_id IN (?)", linked)
 		unhealthy := db.Model(&StateRecord{}).Select("key").Where("status <> ?", "available")
-		return db.Model(&NotificationCase{}).Where("updated_at < ? AND id NOT IN (?) AND (status IN ? OR (status = ? AND entity_key NOT IN (?)))", before, active, []string{"resolved", "archived"}, "open", unhealthy)
+		return db.Model(&NotificationCase{}).Where("updated_at < ? AND id NOT IN (?) AND (status IN ? OR (status = ? AND entity_key NOT IN (?)))", before, active, []string{"resolved", "archived"}, "open", unhealthy).Where("id NOT IN (?)", protected)
 	case "windows":
 		return db.Model(&HealthWindow{}).Where("archived_at < ?", before)
 	default:

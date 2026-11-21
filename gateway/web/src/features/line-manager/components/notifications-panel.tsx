@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { v4 as uuidv4 } from 'uuid'
 
 import { StaticDataTable } from '@/components/data-table'
 import { Dialog } from '@/components/dialog'
@@ -311,7 +312,7 @@ export function NotificationsPanel(props: {
                       onClick={() => {
                         setResending(row)
                         setNote('')
-                        setRequestID(crypto.randomUUID())
+                        setRequestID(uuidv4())
                         resend.reset()
                       }}
                     >

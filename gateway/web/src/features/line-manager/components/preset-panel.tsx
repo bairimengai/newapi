@@ -20,6 +20,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useFormContext } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
+import { v4 as uuidv4 } from 'uuid'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Dialog } from '@/components/dialog'
@@ -59,7 +60,7 @@ export function PresetPanel(props: {
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [visibility, setVisibility] = useState<'private' | 'admins'>('private')
-  const [clientID, setClientID] = useState(() => crypto.randomUUID())
+  const [clientID, setClientID] = useState(() => uuidv4())
   const [detail, setDetail] = useState<PresetDetail | null>(null)
   const [includeBindings, setIncludeBindings] = useState(false)
   const [deleting, setDeleting] = useState<RoutingPreset | null>(null)
@@ -78,7 +79,7 @@ export function PresetPanel(props: {
       refresh()
       setName('')
       setDescription('')
-      setClientID(crypto.randomUUID())
+      setClientID(uuidv4())
       setError('')
     },
   })
@@ -143,7 +144,7 @@ export function PresetPanel(props: {
                   maxLength={120}
                   onChange={(event) => {
                     setName(event.target.value)
-                    setClientID(crypto.randomUUID())
+                    setClientID(uuidv4())
                   }}
                 />
               </Field>
@@ -156,7 +157,7 @@ export function PresetPanel(props: {
                   value={visibility}
                   onChange={(event) => {
                     setVisibility(event.target.value as 'private' | 'admins')
-                    setClientID(crypto.randomUUID())
+                    setClientID(uuidv4())
                   }}
                 >
                   <NativeSelectOption value='private'>
@@ -178,7 +179,7 @@ export function PresetPanel(props: {
                 maxLength={2000}
                 onChange={(event) => {
                   setDescription(event.target.value)
-                  setClientID(crypto.randomUUID())
+                  setClientID(uuidv4())
                 }}
               />
             </Field>

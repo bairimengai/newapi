@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { v4 as uuidv4 } from 'uuid'
 
 import { StaticDataTable } from '@/components/data-table'
 import { Dialog } from '@/components/dialog'
@@ -90,7 +91,7 @@ export function ExportJobsPanel(props: { filters: TraceQuery }) {
         ).data
       ).data,
     onSuccess: () => {
-      setRequestID(crypto.randomUUID())
+      setRequestID(uuidv4())
       void client.invalidateQueries({ queryKey: ['line-manager', 'exports'] })
     },
   })
@@ -121,7 +122,7 @@ export function ExportJobsPanel(props: { filters: TraceQuery }) {
                 .map(([key, value]) => [key, String(value)])
             )
           )
-          setRequestID(crypto.randomUUID())
+          setRequestID(uuidv4())
           create.reset()
           setOpen(true)
         }}
@@ -162,7 +163,7 @@ export function ExportJobsPanel(props: { filters: TraceQuery }) {
                 value={maxRows}
                 onChange={(event) => {
                   setMaxRows(Number(event.target.value))
-                  setRequestID(crypto.randomUUID())
+                  setRequestID(uuidv4())
                 }}
               />
             </Field>

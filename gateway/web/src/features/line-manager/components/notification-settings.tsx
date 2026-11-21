@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { Controller, useFieldArray, useFormContext } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
+import { v4 as uuidv4 } from 'uuid'
 
 import { MultiSelect } from '@/components/multi-select'
 import { Button } from '@/components/ui/button'
@@ -45,24 +46,41 @@ export function NotificationSettings() {
   return (
     <div className='space-y-4'>
       <div className='grid gap-4 sm:grid-cols-2'>
-        <Controller
-          control={form.control}
-          name='notifications.merge_window_seconds'
-          render={({ field }) => (
-            <Field>
-              <FieldLabel htmlFor='notification-merge'>
-                {t('Notification merge window (seconds)')}
-              </FieldLabel>
-              <Input
-                id='notification-merge'
-                type='number'
-                min={0}
-                max={86400}
-                value={field.value ?? 300}
-                onChange={(event) => field.onChange(Number(event.target.value))}
-              />
-            </Field>
-          )}
+        <ConfigInput
+          name='notifications.digest_seconds'
+          label='Digest interval (seconds)'
+          numeric
+          optional
+          min={0}
+          max={604800}
+          placeholder='21600'
+        />
+        <ConfigInput
+          name='notifications.failure_window_seconds'
+          label='Failure observation window (seconds)'
+          numeric
+          optional
+          min={0}
+          max={3600}
+          placeholder='300'
+        />
+        <ConfigInput
+          name='notifications.failure_min_requests'
+          label='Minimum failed requests'
+          numeric
+          optional
+          min={0}
+          max={10000}
+          placeholder='3'
+        />
+        <ConfigInput
+          name='notifications.failure_percent'
+          label='Minimum failed share (%)'
+          numeric
+          optional
+          min={0}
+          max={100}
+          placeholder='50'
         />
         <Controller
           control={form.control}
@@ -107,7 +125,7 @@ export function NotificationSettings() {
           'Email uses the existing native SMTP settings. Saving subscriptions does not send a test email.'
         )}{' '}
         {t(
-          'Empty subscriptions include all events. Request switches are summarized per incident and recipient group over at least one hour. Other alerts use the configured merge window. Zero uses the defaults (300 seconds / 10 emails per minute).'
+          'Urgent service impact alerts take priority. Other events share one digest per recipient group. Empty subscriptions include all events. Zero or blank uses the displayed defaults.'
         )}
       </p>
       <div className='flex items-center justify-between gap-2'>
@@ -118,7 +136,7 @@ export function NotificationSettings() {
           disabled={groups.fields.length >= 20}
           onClick={() =>
             groups.append({
-              id: `group_${crypto.randomUUID().slice(0, 8)}`,
+              id: `group_${uuidv4().slice(0, 8)}`,
               name: '',
               enabled: true,
               recipients: [],

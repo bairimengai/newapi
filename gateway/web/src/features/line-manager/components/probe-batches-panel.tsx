@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { v4 as uuidv4 } from 'uuid'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StaticDataTable } from '@/components/data-table'
@@ -50,7 +51,7 @@ export function ProbeBatchesPanel() {
   const [keys, setKeys] = useState<string[]>([])
   const [mode, setMode] = useState('inspection')
   const [reason, setReason] = useState('')
-  const [requestID, setRequestID] = useState(() => crypto.randomUUID())
+  const [requestID, setRequestID] = useState(() => uuidv4())
   const [selected, setSelected] = useState('')
   const [action, setAction] = useState<{ id: string; action: string } | null>(
     null
@@ -105,7 +106,7 @@ export function ProbeBatchesPanel() {
     },
   })
   const edit = () => {
-    setRequestID(crypto.randomUUID())
+    setRequestID(uuidv4())
     create.reset()
   }
   return (

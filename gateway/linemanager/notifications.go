@@ -51,6 +51,7 @@ type NotificationCaseEvent struct {
 	CaseID     string `gorm:"index;size:64" json:"case_id"`
 }
 type Notification struct {
+	MailClass    string    `gorm:"size:16;index" json:"mail_class,omitempty"`
 	SwitchDigest bool      `json:"switch_digest,omitempty"`
 	ID           uint64    `gorm:"primaryKey" json:"id"`
 	CaseID       string    `gorm:"index;size:64" json:"case_id"`
@@ -114,10 +115,10 @@ func (NotificationDelivery) TableName() string  { return "line_manager_notificat
 func (NotificationCursor) TableName() string    { return "line_manager_notification_cursors" }
 func (NotificationResend) TableName() string    { return "line_manager_notification_resends" }
 func notificationModels() []any {
-	return []any{&NotificationCase{}, &NotificationCaseEvent{}, &Notification{}, &NotificationEvent{}, &NotificationDelivery{}, &NotificationCursor{}, &NotificationResend{}, &IncidentReceipt{}, &NotificationCaseEpoch{}}
+	return []any{&MailImpactState{}, &NotificationCase{}, &NotificationCaseEvent{}, &Notification{}, &NotificationEvent{}, &NotificationDelivery{}, &NotificationCursor{}, &NotificationResend{}, &IncidentReceipt{}, &NotificationCaseEpoch{}}
 }
 
-var notificationEventKinds = []string{"automatic_penalty", "request_switch", "no_backup", "recovered", "force_enabled", "force_cancelled", "force_expired", "manual_disable", "manual_enable", "statistics_restarted", "probe_requested"}
+var notificationEventKinds = []string{"service_impact", "automatic_penalty", "request_switch", "no_backup", "recovered", "force_enabled", "force_cancelled", "force_expired", "manual_disable", "manual_enable", "statistics_restarted", "probe_requested"}
 
 func canonicalNotificationEvent(kind string) string {
 	switch kind {
@@ -149,6 +150,9 @@ func NormalizeNotificationSubscriptions(cfg *Config) {
 	}
 }
 func notificationSubscribed(events []string, kind string) bool {
+	if kind == "probe_completed" {
+		kind = "probe_requested"
+	}
 	if len(events) == 0 {
 		return true
 	}
@@ -161,6 +165,9 @@ func notificationSubscribed(events []string, kind string) bool {
 }
 
 func validateNotifications(cfg NotificationsConfig) error {
+	if cfg.DigestSeconds < 0 || cfg.DigestSeconds > 604800 || cfg.FailureWindowSeconds < 0 || cfg.FailureWindowSeconds > 3600 || cfg.FailureMinRequests < 0 || cfg.FailureMinRequests > 10000 || cfg.FailurePercent < 0 || cfg.FailurePercent > 100 {
+		return errors.New("invalid notification impact thresholds or digest interval")
+	}
 	if cfg.MaxRetries < 1 || cfg.MaxRetries > 20 || len(cfg.Groups) > 20 || cfg.MergeWindowSeconds < 0 || cfg.MergeWindowSeconds > 86400 || cfg.MaxPerMinute < 0 || cfg.MaxPerMinute > 120 {
 		return errors.New("invalid notification retries, groups, merge window or rate limit")
 	}
@@ -232,6 +239,7 @@ func decodeIncidentGroups(payload string) ([]NotificationGroup, error) {
 var incidentSecrets = regexp.MustCompile(`(?i)(bearer\s+|(?:api[_-]?key|authorization|access[_-]?token|token|key|secret|password)["']?\s*[=:]\s*["']?)[^\s,;"'&]+|sk-[a-z0-9_-]{8,}`)
 
 type healthIncidentDetail struct {
+	Entity HealthEntity `json:"entity"`
 	healthkit.Event
 	Affected         []string       `json:"affected"`
 	Recovery         RecoveryConfig `json:"recovery"`
@@ -395,6 +403,7 @@ type switchAttempts struct {
 }
 
 var mailDescriptions = map[string]string{
+	"probe_completed": "探测结果", "service_impact": "需要人工处理",
 	"automatic_penalty": "触发自动处置", "no_backup": "请求无法继续重试", "recovered": "恢复探测通过",
 	"force_enabled": "已强制启用", "force_cancelled": "已取消强制启用", "force_expired": "强制启用已到期",
 	"manual_disable": "管理员停用", "manual_enable": "管理员启用", "statistics_restarted": "已重建统计窗口",
@@ -630,9 +639,9 @@ func (m *Manager) queueNotificationsContext(ctx context.Context, now time.Time) 
 	defer m.maintenanceMu.Unlock()
 	db := m.db.WithContext(ctx)
 	cfg := m.Snapshot().Config.Notifications
-	window := cfg.MergeWindowSeconds
+	window := cfg.DigestSeconds
 	if window == 0 {
-		window = 300
+		window = 21600
 	}
 	for processed := 0; processed < 100; processed++ {
 		empty := false
@@ -681,38 +690,28 @@ func (m *Manager) queueNotificationsContext(ctx context.Context, now time.Time) 
 					}
 					var notification Notification
 					err = gorm.ErrRecordNotFound
-					switchDigest := event.Kind == "request_switch"
-					scope := tx.Model(&Notification{}).Where("case_id = ? AND group_id = ?", item.ID, group.ID)
-					if switchDigest {
-						scope = scope.Where("switch_digest = ?", true)
-					} else {
-						scope = scope.Where("(switch_digest = ? OR switch_digest IS NULL)", false)
+					class := "digest"
+					if event.Kind == "service_impact" {
+						class = "urgent"
 					}
-					if event.Kind != "no_backup" && event.Tries == 0 && event.Delivery != "sending" {
-						err = scope.Session(&gorm.Session{}).Where("status = ? AND tries = 0 AND due_at > ? AND recipients = ? AND resend_of = 0", "pending", now.Unix(), string(encoded)).Order("id DESC").First(&notification).Error
+					scope := tx.Where("mail_class = ? AND group_id = ? AND recipients = ? AND status = ? AND tries = 0 AND resend_of = 0", class, group.ID, string(encoded), "pending")
+					if class == "digest" && event.Tries == 0 && event.Delivery != "sending" {
+						err = scope.Where("due_at > ?", now.Unix()).Order("id DESC").First(&notification).Error
 					}
 					if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 						return err
 					}
 					if errors.Is(err, gorm.ErrRecordNotFound) {
 						due := now.Unix()
-						if switchDigest {
-							due = now.Add(time.Duration(max(window, 3600)) * time.Second).Unix()
-						} else if event.Kind != "no_backup" {
-							var previous int64
-							if err = scope.Count(&previous).Error; err != nil {
-								return err
-							}
-							if previous > 0 {
-								due = now.Add(time.Duration(window) * time.Second).Unix()
-							}
+						if class == "digest" {
+							due += int64(window)
 						}
 						// Preserve the old outbox's retry budget and cooldown on upgrade.
 						// Its pre-upgrade attempts have no invented per-attempt history.
 						if event.Tries > 0 || event.Delivery == "sending" {
 							due = max(due, event.NextAttempt)
 						}
-						notification = Notification{SwitchDigest: switchDigest, CaseID: item.ID, GroupID: group.ID, CreatedAt: now.Unix(), DueAt: due, Status: "pending", Recipients: LargeText(encoded), Tries: event.Tries, LastError: event.LastError}
+						notification = Notification{MailClass: class, CaseID: item.ID, GroupID: group.ID, CreatedAt: now.Unix(), DueAt: due, Status: "pending", Recipients: LargeText(encoded), Tries: event.Tries, LastError: event.LastError}
 					}
 					notification.EventCount++
 					if err = tx.Save(&notification).Error; err != nil {
@@ -792,14 +791,41 @@ func activeNotificationRecipients(cfg NotificationsConfig, notification Notifica
 
 func notificationMail(notification Notification, events []Incident) (string, string) {
 	latest := events[len(events)-1]
+	if notification.MailClass == "digest" {
+		for j := len(events) - 1; j >= 0; j-- {
+			if events[j].Kind != "probe_completed" && events[j].Kind != "probe_requested" {
+				latest = events[j]
+				break
+			}
+		}
+	}
 	title, body := incidentMail(latest)
+	probeRequests, probeSuccess, probeFailure, probeUnknown := 0, 0, 0, 0
 	counts := map[string]int{}
 	routes := map[string]int{}
 	succeeded, failed, unknown := 0, 0, 0
 	start, end := latest.CreatedAt, latest.CreatedAt
 	for _, event := range events {
-		counts[mailDescription(event.Kind)]++
 		start, end = min(start, event.CreatedAt), max(end, event.CreatedAt)
+		if notification.MailClass == "digest" {
+			switch event.Kind {
+			case "probe_requested":
+				probeRequests++
+				continue
+			case "probe_completed":
+				switch string(event.Detail) {
+				case "success":
+					probeSuccess++
+				case "failure":
+					probeFailure++
+				default:
+					probeUnknown++
+				}
+				continue
+			}
+		}
+		counts[mailDescription(event.Kind)]++
+
 		if event.Kind != "request_switch" {
 			continue
 		}
@@ -825,7 +851,7 @@ func notificationMail(notification Notification, events []Incident) (string, str
 	}
 	var summary strings.Builder
 	fmt.Fprintf(&summary, "<p>事件时间（UTC+8）：%s</p>", period)
-	if len(events) > 1 {
+	if len(events) > 1 || notification.MailClass == "digest" {
 		keys := make([]string, 0, len(counts))
 		for k := range counts {
 			keys = append(keys, k)
@@ -869,13 +895,45 @@ func notificationMail(notification Notification, events []Incident) (string, str
 				}
 			}
 		}
-		summary.WriteString("<p><b>最近记录的事件</b></p>")
+		if notification.MailClass != "digest" {
+			summary.WriteString("<p><b>最近记录的事件</b></p>")
+		}
 	}
 	if r := []rune(title); len(r) > 140 {
 		title = string(r[:139]) + "…"
 	}
 	body = summary.String() + body + fmt.Sprintf("<p>后台通知编号：%d</p>", notification.ID)
 
+	switch notification.MailClass {
+	case "urgent":
+		var impact mailImpact
+		if common.UnmarshalJsonStr(string(latest.Detail), &impact) == nil {
+			return impact.mail(latest.RequestID)
+		}
+	case "digest":
+		var highlights []string
+		for _, kind := range []string{"no_backup", "automatic_penalty", "request_switch", "recovered"} {
+			label := mailDescription(kind)
+			if n := counts[label]; n > 0 {
+				highlights = append(highlights, fmt.Sprintf("%s %d 次", label, n))
+			}
+		}
+		if len(highlights) == 0 && probeSuccess+probeFailure+probeUnknown > 0 {
+			highlights = append(highlights, fmt.Sprintf("探测成功 %d 次、失败 %d 次", probeSuccess, probeFailure))
+		}
+		if len(highlights) == 0 {
+			highlights = append(highlights, fmt.Sprintf("%d 条线路记录", len(events)))
+		}
+		title = "【运行汇总】" + strings.Join(highlights, "，")
+		if latest.Kind == "probe_requested" || latest.Kind == "probe_completed" {
+			body = fmt.Sprintf("<p>事件时间（UTC+8）：%s</p>", period)
+		} else {
+			body = digestOverview(events) + summary.String()
+		}
+		if probeRequests+probeSuccess+probeFailure+probeUnknown > 0 {
+			body += fmt.Sprintf("<p><b>探测</b>：发起人工探测 %d 次。已结束的探测尝试中，成功 %d 次，失败 %d 次，结果待确认 %d 次。</p>", probeRequests, probeSuccess, probeFailure, probeUnknown)
+		}
+	}
 	return title, body
 }
 
@@ -936,7 +994,7 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 		return nil
 	}
 	var item Notification
-	if err := db.Where("status = ? AND due_at <= ?", "pending", now.Unix()).Order("due_at ASC, id ASC").First(&item).Error; err != nil {
+	if err := db.Where("status = ? AND due_at <= ?", "pending", now.Unix()).Order("CASE WHEN mail_class = 'urgent' THEN 0 ELSE 1 END, due_at ASC, id ASC").First(&item).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}
@@ -979,7 +1037,14 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 	}
 	subject, body := notificationMail(item, events)
 	latest := events[len(events)-1]
-	if latest.RequestID != "" && (latest.Kind == "request_switch" || latest.Kind == "no_backup") {
+	if item.MailClass == "digest" {
+		results := digestRequestResults(db, events)
+		if at := strings.LastIndex(body, "<p><b>探测"); at >= 0 {
+			body = body[:at] + results + body[at:]
+		} else {
+			body += results
+		}
+	} else if latest.RequestID != "" && (latest.Kind == "request_switch" || latest.Kind == "no_backup") {
 		var trace Trace
 		result := db.Select("status", "attempts_count", "complete_ms").Where("id = ?", latest.RequestID).Limit(1).Find(&trace)
 		final := "尚无可确认的最终结果"
@@ -1072,13 +1137,21 @@ func (m *Manager) ResendNotification(id uint64, actorID int, requestID, note str
 			return errors.New("notification is already queued or sending")
 		}
 		now := time.Now().Unix()
-		result = Notification{SwitchDigest: source.SwitchDigest, CaseID: source.CaseID, GroupID: source.GroupID, CreatedAt: now, DueAt: now, Status: "pending", EventCount: source.EventCount, Recipients: source.Recipients, ResendOf: id, ActorID: actorID, Note: safeIncidentText(note)}
+		result = Notification{MailClass: source.MailClass, SwitchDigest: source.SwitchDigest, CaseID: source.CaseID, GroupID: source.GroupID, CreatedAt: now, DueAt: now, Status: "pending", EventCount: source.EventCount, Recipients: source.Recipients, ResendOf: id, ActorID: actorID, Note: safeIncidentText(note)}
 		if err = tx.Create(&result).Error; err != nil {
 			return err
 		}
 		var links []NotificationEvent
 		if err = tx.Where("notification_id = ?", id).Find(&links).Error; err != nil {
 			return err
+		}
+		var evidenceCount int64
+		incidentIDs := tx.Model(&NotificationEvent{}).Select("incident_id").Where("notification_id = ?", id)
+		if err = tx.Model(&Incident{}).Where("id IN (?)", incidentIDs).Count(&evidenceCount).Error; err != nil {
+			return err
+		}
+		if evidenceCount != source.EventCount {
+			return errors.New("notification evidence expired; cannot resend")
 		}
 		for _, link := range links {
 			copy := NotificationEvent{ID: notificationHash(fmt.Sprintf("resend:%d:%d", result.ID, link.IncidentID)), NotificationID: result.ID, IncidentID: link.IncidentID}
@@ -1214,7 +1287,13 @@ func RegisterNotifications(group *gin.RouterGroup) {
 		query := db.Model(&Notification{})
 		for _, field := range []string{"status", "case_id"} {
 			if value := c.Query(field); value != "" {
-				query = query.Where(field+" = ?", value)
+				if field == "case_id" {
+					cases := db.Model(&NotificationCaseEvent{}).Select("incident_id").Where("case_id = ?", value)
+					messages := db.Model(&NotificationEvent{}).Select("notification_id").Where("incident_id IN (?)", cases)
+					query = query.Where("(case_id = ? OR id IN (?))", value, messages)
+				} else {
+					query = query.Where("status = ?", value)
+				}
 			}
 		}
 		if err := query.Count(&total).Error; err != nil {

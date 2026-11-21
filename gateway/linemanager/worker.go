@@ -68,7 +68,17 @@ func (m *Manager) StartWorker(probe func(context.Context, int, string) healthkit
 				lastNativeSync = time.Now()
 			}
 		}, false)
-		launch(func(context.Context) { m.deliverOneIncident() }, false)
+		var lastImpactCheck time.Time
+		launch(func(ctx context.Context) {
+			now := time.Now()
+			if now.Sub(lastImpactCheck) >= 5*time.Second {
+				lastImpactCheck = now
+				if err := m.checkMailImpact(ctx, now); err != nil {
+					common.SysError("line manager impact notifications: " + err.Error())
+				}
+			}
+			m.deliverOneIncident()
+		}, false)
 		launch(func(context.Context) {
 			if err := m.RunOneExport(); err != nil {
 				common.SysError("line manager export worker: " + err.Error())
