@@ -1,5 +1,13 @@
 {
   "translation": {
+    "Model call order": "Thứ tự gọi mô hình",
+    "Use this order": "Dùng thứ tự này",
+    "Move together": "Phạm vi di chuyển",
+    "Move one model": "Di chuyển một mô hình",
+    "Move entire channel": "Di chuyển cả kênh",
+    "Channel scheduling is active. Reordering switches this alias to model call order.": "Hiện đang điều phối theo kênh. Sắp xếp lại để gọi theo thứ tự danh sách mô hình cho bí danh này.",
+    "Remove channel from pool": "Xóa kênh khỏi nhóm này",
+    "Position in model list": "Vị trí trong danh sách mô hình",
     "Successful requests in the last minute": "Số yêu cầu thành công trong phút qua",
     "Peak concurrency in the last minute": "Số yêu cầu đồng thời cao nhất trong phút qua",
     "Current concurrency": "Số yêu cầu đồng thời hiện tại",

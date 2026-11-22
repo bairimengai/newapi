@@ -7,14 +7,15 @@ import (
 )
 
 type lineState struct {
-	line       Line
-	pool       Pool
-	visited    map[int]bool
-	selected   bool
-	start      int
-	channel    *Channel
-	models     []Model
-	modelIndex int
+	line         Line
+	pool         Pool
+	visited      map[int]bool
+	selected     bool
+	start        int
+	channel      *Channel
+	models       []Model
+	modelIndex   int
+	visitedRanks map[int]bool
 }
 
 // Session is one user request. It permits at most one outstanding dispatch.
@@ -200,6 +201,9 @@ func (s *Session) availableModels(ls *lineState, ch Channel) []Model {
 }
 
 func (s *Session) selectChannel(ctx context.Context, ls *lineState) (bool, error) {
+	if ls.pool.Mode == ModelPriority {
+		return s.selectRankedModel(ls), nil
+	}
 	candidates := []Channel{}
 	models := map[int][]Model{}
 	for _, ch := range ls.pool.Channels {
@@ -282,6 +286,41 @@ func (s *Session) selectChannel(ctx context.Context, ls *lineState) (bool, error
 	return true, nil
 }
 
+// A channel can occur at several non-adjacent ranks. Exhausting a candidate
+// only skips that rank; a channel-level failure skips its other ranks as well.
+func (s *Session) selectRankedModel(ls *lineState) bool {
+	order := s.snapshot.modelOrders[[2]string{ls.line.ID, ls.pool.Alias}]
+	chosen := -1
+	for rank, candidate := range order {
+		ch, m := candidate.channel, candidate.model
+		if ls.visitedRanks[rank] || ls.visited[ch.ID] || s.skippedChannels[ch.ID] ||
+			s.counts.Channels[ch.ID] >= s.metadata.Budget.Channel || s.modelExhausted(ch.ID, m.Name) {
+			continue
+		}
+		if s.eligible != nil && !s.eligible(s.target(ls, *ch, m)) {
+			continue
+		}
+		if chosen < 0 {
+			chosen = rank
+		}
+		if s.deprioritized == nil || (!s.deprioritized(s.target(ls, *ch, Model{})) && !s.deprioritized(s.target(ls, *ch, m))) {
+			chosen = rank
+			break
+		}
+	}
+	if chosen < 0 {
+		return false
+	}
+	if ls.visitedRanks == nil {
+		ls.visitedRanks = make(map[int]bool)
+	}
+	ls.visitedRanks[chosen] = true
+	ls.channel = order[chosen].channel
+	ls.models = []Model{order[chosen].model}
+	ls.modelIndex = 0
+	return true
+}
+
 // RedirectBeforeDispatch releases a selection that was still waiting for local
 // admission. No upstream attempt took place. Exclude this channel throughout
 // the request, even if a fallback line includes it.
@@ -335,6 +374,7 @@ func (s *Session) Record(result Result) error {
 		s.failedModels[s.last.Model] = true
 	}
 	if result.NextChannel {
+		s.current.visited[s.last.ChannelID] = true
 		s.current.channel = nil
 	} else if result.NextModel {
 		s.current.modelIndex++

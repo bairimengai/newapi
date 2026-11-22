@@ -1,5 +1,13 @@
 {
   "translation": {
+    "Model call order": "Ordre d’appel des modèles",
+    "Use this order": "Utiliser cet ordre",
+    "Move together": "Éléments à déplacer",
+    "Move one model": "Déplacer un modèle",
+    "Move entire channel": "Déplacer tout le canal",
+    "Channel scheduling is active. Reordering switches this alias to model call order.": "La sélection par canal est active. Réorganiser cette liste active l’ordre d’appel des modèles pour cet alias.",
+    "Remove channel from pool": "Retirer le canal de ce groupe",
+    "Position in model list": "Position dans la liste des modèles",
     "Successful requests in the last minute": "Requêtes réussies au cours de la dernière minute",
     "Peak concurrency in the last minute": "Pic de requêtes simultanées sur la dernière minute",
     "Current concurrency": "Requêtes en cours",

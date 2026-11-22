@@ -167,8 +167,11 @@ describe('routing quick operations', () => {
     }
     const expected = structuredClone(config)
     const updated = expected.routing.lines[0].pools[0].channels[0]
-    updated.models = [updated.models[2], updated.models[0]]
-    updated.model_mode = 'priority'
+    expected.routing.lines[0].pools[0].mode = 'model_priority'
+    updated.models = [
+      { ...updated.models[0], position: 2 },
+      { ...updated.models[2], position: 1 },
+    ]
     expected.policies = {
       enabled: true,
       overrides: [{ ...override, alias: 'b' }],
@@ -184,7 +187,7 @@ describe('routing quick operations', () => {
     const handle = pool.getByRole('button', {
       name: /Drag to change priority.* last$/,
     })
-    const destination = pool.getByRole('button', { name: 'model-one' })
+    const destination = pool.getByText('model-one')
     // jsdom has no layout hit-testing or native pointer capture.
     const hit = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
     const hitTest = vi.fn().mockReturnValue(destination)
@@ -212,17 +215,15 @@ describe('routing quick operations', () => {
     try {
       // Dropping onto a similarly named chip in another pool is a no-op.
       hitTest.mockReturnValueOnce(
-        within(screen.getByRole('region', { name: 'b' })).getByRole('button', {
-          name: 'model-one',
-        })
+        within(screen.getByRole('region', { name: 'b' })).getByText('model-one')
       )
       fireEvent.pointerDown(handle, pointer)
       fireEvent.pointerUp(handle, pointer)
-      expect(pool.getAllByRole('group')[0]).toHaveAccessibleName('model-one')
+      expect(pool.getAllByRole('listitem')[0]).toHaveTextContent('model-one')
       fireEvent.pointerDown(handle, pointer)
       fireEvent.pointerMove(handle, pointer)
       fireEvent.pointerUp(handle, pointer)
-      expect(pool.getAllByRole('group')[0]).toHaveAccessibleName('last')
+      expect(pool.getAllByRole('listitem')[0]).toHaveTextContent('last')
     } finally {
       if (hit) Object.defineProperty(document, 'elementFromPoint', hit)
       else Reflect.deleteProperty(document, 'elementFromPoint')
@@ -243,6 +244,52 @@ describe('routing quick operations', () => {
     })
   })
 
+  it('interleaves two channels under one alias and removes a channel only from its pool', async () => {
+    const config = configFixture()
+    const pool = config.routing.lines[0].pools[0]
+    pool.channels[0].models = ['a', 'b'].map((name) => ({
+      name,
+      enabled: true,
+    }))
+    pool.channels.push({
+      ...pool.channels[0],
+      id: 2,
+      models: ['c', 'd'].map((name) => ({ name, enabled: true })),
+    })
+    config.routing.lines[0].pools.push({
+      ...structuredClone(pool),
+      alias: 'second',
+    })
+    const preview = vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: { impacts: [], warnings: [] } },
+    })
+    const user = await renderEditor(config, false, true)
+    const primary = within(screen.getByRole('region', { name: 'a' }))
+    await user.click(primary.getByRole('button', { name: 'Move model up d' }))
+    await user.click(primary.getByRole('button', { name: 'Move model up d' }))
+    const second = within(screen.getByRole('region', { name: 'second' }))
+    await user.click(
+      second.getByRole('button', { name: 'Remove channel from pool #2' })
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Preview and publish' })
+    )
+    await screen.findByRole('dialog')
+    const expected = structuredClone(config)
+    const [ranked, other] = expected.routing.lines[0].pools
+    ranked.mode = 'model_priority'
+    const names = ['a', 'd', 'b', 'c']
+    for (const channel of ranked.channels) {
+      for (const model of channel.models) {
+        model.position = names.indexOf(model.name) + 1
+      }
+    }
+    other.channels.pop()
+    expect(preview).toHaveBeenCalledWith('/api/line-manager/preview', {
+      config: expected,
+    })
+  })
+
   it('supports keyboard priority changes and adding a candidate after removing the last chip', async () => {
     const user = await renderEditor(configFixture(), false, true)
     const pool = within(screen.getByRole('region', { name: 'a' }))
@@ -251,7 +298,7 @@ describe('routing quick operations', () => {
     })
     handle.focus()
     await user.keyboard('{ArrowLeft}')
-    expect(pool.getAllByRole('group')[0]).toHaveAccessibleName('model-two')
+    expect(pool.getAllByRole('listitem')[0]).toHaveTextContent('model-two')
     await user.click(
       pool.getByRole('button', { name: 'Remove model model-one' })
     )
@@ -261,7 +308,10 @@ describe('routing quick operations', () => {
     expect(pool.getByRole('textbox')).toBeVisible()
     await user.click(pool.getByRole('button', { name: 'model-one' }))
     expect(
-      pool.getByRole('button', { name: 'model-one', pressed: true })
+      pool.getByRole('switch', {
+        name: /Model enabled.*model-one$/,
+        checked: true,
+      })
     ).toBeVisible()
   })
 
@@ -282,8 +332,12 @@ describe('routing quick operations', () => {
     })
     const user = await renderEditor(config, false, true)
     const preferred = within(screen.getByRole('region', { name: 'a' }))
+    await user.selectOptions(
+      preferred.getByLabelText('Move together'),
+      'channel'
+    )
     await user.click(
-      preferred.getByRole('button', { name: 'Prefer this channel' })
+      preferred.getAllByRole('button', { name: 'Move channel up #2 Backup' })[0]
     )
     await user.click(
       preferred.getAllByRole('button', {
@@ -296,7 +350,12 @@ describe('routing quick operations', () => {
     await screen.findByRole('dialog')
     const expected = original.routing.lines[0]
     for (const p of expected.pools) p.channels[0].enabled = false
-    expected.pools[0].channels[1].priority = 11
+    expected.pools[0].mode = 'model_priority'
+    for (const ch of expected.pools[0].channels) {
+      ch.models.forEach((model, i) => {
+        model.position = (ch.id === 2 ? 1 : 3) + i
+      })
+    }
     expect(preview).toHaveBeenCalledWith('/api/line-manager/preview', {
       config: original,
     })
@@ -396,7 +455,9 @@ describe('routing quick operations', () => {
     await user.click(
       screen.getByRole('switch', { name: 'Candidate enabled #2' })
     )
-    await user.click(screen.getByRole('button', { name: 'model-one' }))
+    await user.click(
+      screen.getByRole('switch', { name: /Model enabled.*model-one$/ })
+    )
     await user.click(screen.getByRole('button', { name: 'Models' }))
     fireEvent.change(screen.getByRole('textbox', { name: /Add models/ }), {
       target: { value: 'other,other\nthird' },
@@ -426,7 +487,11 @@ describe('routing quick operations', () => {
   })
   it('replaces only the selected pool slot before impact preview', async () => {
     const config = configFixture()
-    config.routing.bindings = { global: '', groups: { team: 'daily' }, tokens: {} }
+    config.routing.bindings = {
+      global: '',
+      groups: { team: 'daily' },
+      tokens: {},
+    }
     const unused = structuredClone(config.routing.lines[0])
     unused.id = 'default'
     unused.pools[0].channels[0].models = []

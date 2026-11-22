@@ -40,10 +40,19 @@ type StreamErrorEntry struct {
 	Timestamp time.Time
 }
 
+// DownstreamTerminal describes the final SSE delimiter as observed by the gateway writer.
+type DownstreamTerminal string
+
+const (
+	TerminalFlushed     DownstreamTerminal = "flushed"
+	TerminalWriteFailed DownstreamTerminal = "write_failed"
+)
+
 type StreamStatus struct {
-	EndReason StreamEndReason
-	EndError  error
-	endOnce   sync.Once
+	DownstreamTerminal DownstreamTerminal // set by the adaptor after the scanner has joined
+	EndReason          StreamEndReason
+	EndError           error
+	endOnce            sync.Once
 
 	mu         sync.Mutex
 	Errors     []StreamErrorEntry

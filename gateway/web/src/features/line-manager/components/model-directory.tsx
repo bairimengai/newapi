@@ -27,6 +27,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { formatNumber } from '@/lib/format'
 
+import { orderedModels, poolModeLabels } from '../quick-config'
 import type { Config, NativeChannel } from '../types'
 import { RuntimeHealth } from './runtime-health'
 
@@ -85,11 +86,7 @@ export function ModelDirectory(props: { channels: NativeChannel[] }) {
               <Badge variant={line.enabled ? 'secondary' : 'destructive'}>
                 {line.enabled ? t('Enabled') : t('Disabled')}
               </Badge>
-              <Badge variant='outline'>
-                {pool.mode === 'weighted'
-                  ? t('Weighted allocation')
-                  : t('Sequential rotation')}
-              </Badge>
+              <Badge variant='outline'>{t(poolModeLabels[pool.mode])}</Badge>
             </div>
             <p className='text-muted-foreground text-sm'>
               {t('Bound scopes')}:{' '}
@@ -103,6 +100,19 @@ export function ModelDirectory(props: { channels: NativeChannel[] }) {
                 .map(([token]) => `${t('Token ID')}: ${token}`)
                 .join(' · ') || ''}
             </p>
+            {pool.mode === 'model_priority' && (
+              <ol className='list-inside list-decimal text-sm'>
+                {orderedModels(pool).map(({ channel, model }) => (
+                  <li
+                    className='break-all'
+                    key={JSON.stringify([channel.id, model.name])}
+                  >
+                    {model.name} · #{channel.id}{' '}
+                    {(!channel.enabled || !model.enabled) && t('Disabled')}
+                  </li>
+                ))}
+              </ol>
+            )}
             <ol className='space-y-2'>
               {pool.channels.map((channel) => {
                 const native = props.channels.find(
@@ -122,10 +132,12 @@ export function ModelDirectory(props: { channels: NativeChannel[] }) {
                       <span>
                         {native?.name ?? `#${channel.id}`} · {status}
                       </span>
-                      <span>
-                        {t('Priority')}: {formatNumber(channel.priority)} ·{' '}
-                        {t('Weight')}: {formatNumber(channel.weight)}
-                      </span>
+                      {pool.mode !== 'model_priority' && (
+                        <span>
+                          {t('Priority')}: {formatNumber(channel.priority)} ·{' '}
+                          {t('Weight')}: {formatNumber(channel.weight)}
+                        </span>
+                      )}
                     </div>
                     <p className='mt-1 font-mono text-xs break-all'>
                       {channel.models
@@ -141,11 +153,13 @@ export function ModelDirectory(props: { channels: NativeChannel[] }) {
                       channelID={channel.id}
                       alias={pool.alias}
                     />
-                    <p className='text-muted-foreground mt-1 text-xs'>
-                      {channel.model_mode === 'rotate'
-                        ? t('Rotate upstream models')
-                        : t('Prioritize upstream model order')}
-                    </p>
+                    {pool.mode !== 'model_priority' && (
+                      <p className='text-muted-foreground mt-1 text-xs'>
+                        {channel.model_mode === 'rotate'
+                          ? t('Rotate upstream models')
+                          : t('Prioritize upstream model order')}
+                      </p>
+                    )}
                   </li>
                 )
               })}

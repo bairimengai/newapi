@@ -276,7 +276,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 					newAPIError = types.NewError(commitErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 				}
 			}
-			lineRetry = lineRequest.Record(c, lineObservation, newAPIError)
+			lineRetry = lineRequest.Record(c, lineObservation, newAPIError, relayInfo.StreamStatus)
 			lineObservation.Restore(c)
 		}
 
@@ -693,7 +693,7 @@ func executeTaskSubmissionWith(
 				finalTaskErr = service.TaskErrorWrapperLocal(commitErr, "task_response_failed", http.StatusBadGateway)
 				outcome = nil
 			}
-			lineRequest.Record(c, lineObservation, finalErr)
+			lineRequest.Record(c, lineObservation, finalErr, nil)
 			lineObservation.Restore(c)
 		}
 		if finalTaskErr != nil {
@@ -837,7 +837,7 @@ func executeTaskSubmissionWith(
 		relayInfo.LastError = taskAPIError
 		decision := decideTaskRetry(c, taskErr, common.RetryTimes-retryParam.GetRetry())
 		if lineObservation != nil {
-			lineRetry := lineRequest.Record(c, lineObservation, taskAPIError)
+			lineRetry := lineRequest.Record(c, lineObservation, taskAPIError, nil)
 			lineObservation.Restore(c)
 			lineObservation = nil
 			decision = service.PolicyDecision{Action: "stop", Source: "line", Reason: "submission_outcome_not_safe_to_replay"}

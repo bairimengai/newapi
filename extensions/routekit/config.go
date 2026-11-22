@@ -1,15 +1,23 @@
 package routekit
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
 type snapshot struct {
-	config Config
-	lines  map[string]Line
+	config      Config
+	lines       map[string]Line
+	modelOrders map[[2]string][]rankedModel
+}
+
+type rankedModel struct {
+	channel *Channel
+	model   Model
 }
 
 func key(parts ...any) string { b, _ := json.Marshal(parts); return string(b) }
@@ -45,7 +53,7 @@ func Validate(c Config) error {
 				return fmt.Errorf("line %q: missing or duplicate alias %q", l.ID, p.Alias)
 			}
 			aliases[p.Alias] = true
-			if p.Mode != Sequential && p.Mode != Weighted {
+			if p.Mode != Sequential && p.Mode != Weighted && p.Mode != ModelPriority {
 				return fmt.Errorf("line %q alias %q: invalid channel mode", l.ID, p.Alias)
 			}
 			ids := map[int]bool{}
@@ -64,6 +72,9 @@ func Validate(c Config) error {
 				models := map[string]bool{}
 				active := false
 				for _, m := range ch.Models {
+					if m.Position < 0 {
+						return fmt.Errorf("channel %d: negative model position", ch.ID)
+					}
 					if strings.TrimSpace(m.Name) == "" || models[m.Name] {
 						return fmt.Errorf("channel %d: missing or duplicate model %q", ch.ID, m.Name)
 					}
@@ -141,9 +152,32 @@ func makeSnapshot(c Config) (*snapshot, error) {
 		return nil, err
 	}
 	copy := cloneConfig(c)
-	s := &snapshot{config: copy, lines: make(map[string]Line, len(copy.Lines))}
+	s := &snapshot{config: copy, lines: make(map[string]Line, len(copy.Lines)), modelOrders: make(map[[2]string][]rankedModel)}
 	for _, l := range copy.Lines {
 		s.lines[l.ID] = l
+		for _, pool := range l.Pools {
+			if pool.Mode != ModelPriority {
+				continue
+			}
+			var order []rankedModel
+			for i := range pool.Channels {
+				ch := &pool.Channels[i]
+				if ch.Enabled {
+					for _, m := range ch.Models {
+						if m.Enabled {
+							order = append(order, rankedModel{ch, m})
+						}
+					}
+				}
+			}
+			slices.SortStableFunc(order, func(a, b rankedModel) int {
+				if a.model.Position == 0 || b.model.Position == 0 {
+					return cmp.Compare(b.model.Position, a.model.Position)
+				}
+				return cmp.Compare(a.model.Position, b.model.Position)
+			})
+			s.modelOrders[[2]string{l.ID, pool.Alias}] = order
+		}
 	}
 	return s, nil
 }

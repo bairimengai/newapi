@@ -199,9 +199,19 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 		if info.ShouldIncludeUsage && !containStreamUsage {
 			response := helper.GenerateFinalUsageResponse(responseId, createAt, model, *usage)
 			response.SetSystemFingerprint(systemFingerprint)
-			helper.ObjectData(c, response)
+			if err := helper.ObjectData(c, response); err != nil {
+				info.StreamStatus.RecordError("failed to write final usage")
+			}
 		}
-		helper.Done(c)
+		err := helper.Done(c)
+		if status := info.StreamStatus; status != nil {
+			if err != nil {
+				status.DownstreamTerminal = relaycommon.TerminalWriteFailed
+				status.RecordError("failed to write stream terminator")
+			} else {
+				status.DownstreamTerminal = relaycommon.TerminalFlushed
+			}
+		}
 
 	case types.RelayFormatClaude:
 		var streamResponse dto.ChatCompletionsStreamResponse

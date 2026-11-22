@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { configSchema, type Config, type Line } from './types'
+import { configSchema, type Config, type Line, type Pool } from './types'
 
 export type CandidateSelection = {
   lineID: string
@@ -107,4 +107,49 @@ export function restoreRouting(
   next.routing.lines.push(...restored.values())
   if (includeBindings) next.routing.bindings = structuredClone(routing.bindings)
   return configSchema.parse(next)
+}
+
+export const poolModeLabels = {
+  model_priority: 'Model call order',
+  weighted: 'Weighted allocation',
+  sequential: 'Sequential rotation',
+} as const
+
+export function orderedModels(pool: Pool) {
+  const channels = [...pool.channels]
+  if (pool.mode !== 'model_priority') {
+    channels.sort((a, b) => b.priority - a.priority)
+  }
+  const rows = channels.flatMap((channel) =>
+    channel.models.map((model) => ({ channel, model }))
+  )
+  if (pool.mode === 'model_priority') {
+    rows.sort(
+      (a, b) => (a.model.position || Infinity) - (b.model.position || Infinity)
+    )
+  }
+  return rows
+}
+
+export function withModelOrder(
+  pool: Pool,
+  rows: ReturnType<typeof orderedModels>
+): Pool {
+  const positions = new Map(
+    rows.map(({ channel, model }, i) => [
+      JSON.stringify([channel.id, model.name]),
+      i + 1,
+    ])
+  )
+  return {
+    ...pool,
+    mode: 'model_priority',
+    channels: pool.channels.map((channel) => ({
+      ...channel,
+      models: channel.models.map((model) => ({
+        ...model,
+        position: positions.get(JSON.stringify([channel.id, model.name])),
+      })),
+    })),
+  }
 }

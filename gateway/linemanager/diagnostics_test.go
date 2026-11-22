@@ -289,13 +289,48 @@ func verifyConcurrencyWindow(t *testing.T, m *Manager) {
 		}
 	}()
 	userID := 123
-	scoped, err := m.concurrency(context.Background(), &userID, now)
+	scoped, err := m.concurrency(context.Background(), concurrencyFilter{UserID: &userID}, now)
 	require.NoError(t, err)
 	require.Equal(t, concurrencyStats{Current: 1, Peak: 3, Successful1m: 2}, scoped)
-	global, err := m.concurrency(context.Background(), nil, now)
+	global, err := m.concurrency(context.Background(), concurrencyFilter{}, now)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, global.Peak, 4)
-	next, err := m.concurrency(context.Background(), &userID, now.Add(time.Minute))
+	next, err := m.concurrency(context.Background(), concurrencyFilter{UserID: &userID}, now.Add(time.Minute))
 	require.NoError(t, err)
 	require.Equal(t, concurrencyStats{Current: 1, Peak: 1}, next)
+}
+
+func TestModelConcurrencyTracksDispatchAndRetry(t *testing.T) {
+	m := testHealthManager(t)
+	now := time.Now()
+	start := now.Add(-30 * time.Second)
+	user := 143
+	for _, trace := range []Trace{
+		{ID: "retried", Alias: "public", UserID: user, RegisteredNS: start.UnixNano(), ClosedNS: now.Add(-5 * time.Second).UnixNano(), Status: "success", Attempts: []Attempt{
+			{Model: "A", Phase: "completed", ElapsedMS: 4000},
+			{Model: "A", Phase: "completed", StartedMS: 4000, ElapsedMS: 1000},
+			{Model: "B", ReturnedModel: "actual", Phase: "completed", Success: true, StartedMS: 5000, ElapsedMS: 20000},
+		}},
+		{ID: "switched", Alias: "public", UserID: user, RegisteredNS: start.UnixNano(), Status: "running", Attempts: []Attempt{
+			{Model: "A", Phase: "completed", ElapsedMS: 2000},
+			{Model: "B", Phase: "running", StartedMS: 2000},
+		}},
+		{ID: "other", Alias: "another", UserID: 144, RegisteredNS: start.UnixNano(), Status: "running", Attempts: []Attempt{{Model: "A", Phase: "running"}}},
+	} {
+		require.NoError(t, m.SaveTrace(trace))
+	}
+	for _, tc := range []struct {
+		filter concurrencyFilter
+		want   concurrencyStats
+	}{
+		{concurrencyFilter{UserID: &user, Model: "A"}, concurrencyStats{Peak: 2}},
+		{concurrencyFilter{Alias: "public", Model: "B"}, concurrencyStats{Current: 1, Peak: 2, Successful1m: 1}},
+		{concurrencyFilter{Model: "B", ReturnedModel: "actual"}, concurrencyStats{Peak: 1, Successful1m: 1}},
+		{concurrencyFilter{Alias: "another", UserID: &user}, concurrencyStats{}},
+		{concurrencyFilter{Alias: "public"}, concurrencyStats{Current: 1, Peak: 2, Successful1m: 1}},
+	} {
+		got, err := m.concurrency(context.Background(), tc.filter, now)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got, "%+v", tc.filter)
+	}
 }

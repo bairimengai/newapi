@@ -1,5 +1,13 @@
 {
   "translation": {
+    "Model call order": "モデル呼び出し順",
+    "Use this order": "この順序を使用",
+    "Move together": "移動単位",
+    "Move one model": "モデルを個別に移動",
+    "Move entire channel": "チャンネル全体を移動",
+    "Channel scheduling is active. Reordering switches this alias to model call order.": "現在はチャンネル単位で振り分けています。並べ替えると、このエイリアスはモデルの一覧順で呼び出します。",
+    "Remove channel from pool": "このプールからチャンネルを削除",
+    "Position in model list": "モデル一覧の順位",
     "Successful requests in the last minute": "直近1分間に成功したリクエスト数",
     "Peak concurrency in the last minute": "直近1分間の最大同時リクエスト数",
     "Current concurrency": "現在の同時リクエスト数",

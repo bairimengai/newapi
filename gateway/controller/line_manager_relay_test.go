@@ -28,6 +28,46 @@ import (
 	"local/newapi/routekit"
 )
 
+// terminalRecorder controls the disconnect at the actual write/flush boundary.
+type terminalRecorder struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+	mode   string
+	atDone bool
+}
+
+func (w *terminalRecorder) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
+
+func (w *terminalRecorder) Write(b []byte) (int, error) {
+	if strings.Contains(string(b), "[DONE]") {
+		w.atDone = true
+		if w.mode == "write-fails" {
+			return 0, io.ErrClosedPipe
+		}
+	}
+	n, err := w.ResponseRecorder.Write(b)
+	if w.mode == "early-close" && strings.Contains(string(b), "hello") {
+		w.cancel()
+	}
+	return n, err
+}
+
+func (w *terminalRecorder) Flush() {
+	w.ResponseRecorder.Flush()
+	if w.atDone && w.mode == "late-close" {
+		w.cancel()
+	}
+}
+
+func (w *terminalRecorder) FlushError() error {
+	if w.atDone && w.mode == "flush-fails" {
+		return io.ErrClosedPipe
+	}
+	return nil
+}
+
 // This exercises native token auth, distribution, all retry attempts, adapters,
 // the real wallet/token settlement and both native and extension SQL logs.
 func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
@@ -86,6 +126,14 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 			firstHeldBalance.Store(int64(held.Quota))
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if badMode.Load() == 10 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"id":"complete","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hello"}}]}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: {"id":"complete","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)
+			fmt.Fprint(w, "\ndata: [DONE]\n\n")
+			return
+		}
 		if badMode.Load() == 9 {
 			_, _ = io.WriteString(w, `{"id":"short-ok","object":"chat.completion","model":"lm-real","choices":[{"index":0,"message":{"role":"assistant","content":"Short answer."},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)
 			return
@@ -797,4 +845,51 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		assert.Equal(t, beforeToken.RemainQuota-consumed[0].Quota, afterToken.RemainQuota)
 		require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 7201).Update("status", common.ChannelStatusEnabled).Error)
 	})
+	for _, tc := range []struct {
+		name, mode, status string
+		minTokens          int
+	}{
+		{"close-after-final-flush", "late-close", "success", 0},
+		{"close-before-final-frame", "early-close", "cancelled", 0},
+		{"final-write-failure", "write-fails", "interrupted", 0},
+		{"final-flush-failure", "flush-fails", "interrupted", 0},
+		{"short-response-then-close", "late-close", "interrupted", 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testConfig := cfg
+			testConfig.Quality.MinOutputTokens = tc.minTokens
+			_, err := manager.Publish(manager.Snapshot().Revision, testConfig, user.Id, "terminal delivery fixture")
+			require.NoError(t, err)
+			badMode.Store(10)
+			t.Cleanup(func() { badMode.Store(0) })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"lm-alias","messages":[{"role":"user","content":"hello"}],"stream":true}`))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Authorization", "Bearer sk-"+token.Key)
+			request.Header.Set("X-Test-Request-Id", tc.name)
+			w := &terminalRecorder{ResponseRecorder: httptest.NewRecorder(), cancel: cancel, mode: tc.mode}
+			engine.ServeHTTP(w, request)
+			saved, err := manager.TraceDetail(tc.name)
+			require.NoError(t, err)
+			require.Len(t, saved.Attempts, 1)
+			assert.Equal(t, tc.status, saved.Status)
+			var bill model.Log
+			require.NoError(t, db.Where("request_id = ? AND type = ?", tc.name, model.LogTypeConsume).First(&bill).Error)
+			var metadata struct {
+				Stream struct {
+					Terminal string `json:"downstream_terminal"`
+				} `json:"stream_status"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(bill.Other, &metadata))
+			if tc.mode == "late-close" {
+				assert.Equal(t, "flushed", metadata.Stream.Terminal)
+			} else {
+				assert.Equal(t, "write_failed", metadata.Stream.Terminal)
+			}
+			if tc.minTokens > 0 {
+				assert.Equal(t, "output_tokens_below_minimum", saved.Attempts[0].QualityReason)
+			}
+		})
+	}
 }

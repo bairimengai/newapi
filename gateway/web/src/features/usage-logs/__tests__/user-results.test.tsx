@@ -57,11 +57,18 @@ it('counts a recovered request once and separates terminal outcomes within the r
   ]
   const get = vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
     if (url.endsWith('/concurrency')) {
-      expect(config?.params).toEqual({ user_id: 7 })
+      const scope = config?.params as
+        | { user_id?: number; model?: string; alias?: string }
+        | undefined
+      expect(scope).toMatchObject({ user_id: 7 })
       return {
         data: {
           success: true,
-          data: { current: 1, peak_1m: 4, successful_1m: 2 },
+          data: {
+            current: scope?.model || scope?.alias === 'Gxilie' ? 8 : 1,
+            peak_1m: scope?.alias === 'Gxilie' ? 11 : 4,
+            successful_1m: scope?.alias === 'Gxilie' ? 9 : 2,
+          },
         },
       }
     }
@@ -135,6 +142,19 @@ it('counts a recovered request once and separates terminal outcomes within the r
           (config?.params as { user_id?: number } | undefined)?.user_id === 7
       )
   ).toBe(true)
+  fireEvent.change(screen.getByLabelText('Public model alias'), {
+    target: { value: ' Gxilie ' },
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Search' }))
+  await waitFor(() => {
+    expect(screen.getByText('Current concurrency').textContent).toContain('8')
+    expect(
+      screen.getByText('Peak concurrency in the last minute').textContent
+    ).toContain('11')
+    expect(
+      screen.getByText('Successful requests in the last minute').textContent
+    ).toContain('9')
+  })
   fireEvent.change(screen.getByLabelText('Upstream model name'), {
     target: { value: ' model-a ' },
   })
@@ -145,7 +165,19 @@ it('counts a recovered request once and separates terminal outcomes within the r
   fireEvent.click(await screen.findByRole('button', { name: 'Today' }))
   fireEvent.click(screen.getByRole('button', { name: 'Search' }))
   await waitFor(() => {
+    expect(get).toHaveBeenCalledWith(
+      '/api/line-manager/concurrency',
+      expect.objectContaining({
+        params: expect.objectContaining({
+          user_id: 7,
+          alias: 'Gxilie',
+          model: 'model-a',
+          returned_model: 'model-b',
+        }),
+      })
+    )
     const filtered = get.mock.calls
+      .filter(([url]) => url.endsWith('/traces'))
       .map(
         ([, config]) =>
           config?.params as
@@ -174,7 +206,13 @@ it('counts a recovered request once and separates terminal outcomes within the r
       expect(params.status).not.toBe('running')
     }
   })
+  await waitFor(() =>
+    expect(screen.getByText('Current concurrency').textContent).toContain('8')
+  )
   fireEvent.click(screen.getByRole('button', { name: 'Reset' }))
+  await waitFor(() =>
+    expect(screen.getByText('Current concurrency').textContent).toContain('1')
+  )
   expect(screen.getByRole('button', { name: 'Date Range' })).toBeTruthy()
   expect(
     (screen.getByLabelText('Returned model') as HTMLInputElement).value

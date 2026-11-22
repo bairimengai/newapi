@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -43,6 +44,7 @@ type Request struct {
 	releaseAdmission func()
 	retryDelay       time.Duration
 	pendingAttempt   *Attempt
+	streamDelivered  bool
 }
 
 func RequestOf(c *gin.Context) *Request {
@@ -341,14 +343,23 @@ func (r *Request) selectedChannel(id int) (*model.Channel, error) {
 	return &selected, nil
 }
 
-func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError) bool {
+func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError, stream *relaycommon.StreamStatus) bool {
 	attemptCause := context.Cause(c.Request.Context())
 	attemptTimedOut := r.execution != nil && r.context.Err() == nil && attemptCause != nil && !errors.Is(attemptCause, context.Canceled) && !errors.Is(attemptCause, context.DeadlineExceeded)
 	var qualityError *QualityError
 	qualityRejected := apiErr != nil && errors.As(apiErr, &qualityError)
 	evidence := o.Evidence(apiErr == nil || qualityRejected)
 	evidence = r.ProtocolEvidence(c, o, evidence, apiErr)
-	if errors.Is(r.context.Err(), context.Canceled) {
+	// The caller can close its connection between the final flush and settlement.
+	// Keep transport completion separate from the existing quality assessment.
+	r.streamDelivered = stream != nil && stream.DownstreamTerminal == relaycommon.TerminalFlushed &&
+		stream.IsNormalEnd() && !stream.HasErrors() && stream.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) &&
+		apiErr == nil && evidence.Error == "" && r.Termination == ""
+	if stream != nil && stream.DownstreamTerminal == relaycommon.TerminalWriteFailed && evidence.Error == "" {
+		evidence.Error = "failed to write stream terminator"
+		evidence.Attribution = "caller"
+	}
+	if !r.streamDelivered && errors.Is(r.context.Err(), context.Canceled) {
 		evidence.Cancelled = true
 	}
 	if errors.Is(r.context.Err(), context.DeadlineExceeded) {
@@ -518,7 +529,7 @@ func (r *Request) Finish(c *gin.Context) {
 	trace.Status = "failed"
 	if trace.Success {
 		trace.Status = "success"
-	} else if errors.Is(contextError, context.Canceled) {
+	} else if errors.Is(contextError, context.Canceled) && (unfinished || !r.streamDelivered || r.Termination != "") {
 		trace.Status = "cancelled"
 	} else if unfinished && trace.Attempts[len(trace.Attempts)-1].Phase == "unknown" {
 		trace.Status = "unknown"

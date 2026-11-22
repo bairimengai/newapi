@@ -91,16 +91,20 @@ export function UserResultsTable({ userId }: { userId?: number }) {
   })
   const [draft, setDraft] = useState(emptyFilters)
   const [filters, setFilters] = useState(emptyFilters)
+  const concurrencyParams = {
+    user_id: userId,
+    alias: filters.alias || undefined,
+    model: filters.model || undefined,
+    returned_model: filters.returned_model || undefined,
+  }
   const running = useQuery({
-    queryKey: ['line-manager', 'concurrency', userId],
+    queryKey: ['line-manager', 'concurrency', concurrencyParams],
     queryFn: () =>
       readManager<{
         current: number
         peak_1m: number
         successful_1m: number
-      }>('/concurrency', {
-        user_id: userId,
-      }),
+      }>('/concurrency', concurrencyParams),
     refetchInterval: 5000,
   })
   const results = useQueries({

@@ -199,6 +199,9 @@ function PoolEditor(props: {
   const form = useFormContext<Config>()
   const path =
     `routing.lines.${props.lineIndex}.pools.${props.poolIndex}` as const
+  const ranked =
+    useWatch({ control: form.control, name: `${path}.mode` }) ===
+    'model_priority'
   const channels = useFieldArray({
     control: form.control,
     name: `${path}.channels`,
@@ -216,10 +219,15 @@ function PoolEditor(props: {
           name={`${path}.mode`}
           label='Channel scheduling'
           options={[
+            { value: 'model_priority', label: 'Model call order' },
             { value: 'sequential', label: 'Sequential round-robin' },
             { value: 'weighted', label: 'Weighted distribution' },
           ]}
-          help='Priority chooses the preferred tier. Weight divides new requests within that tier; round-robin follows channel order.'
+          help={
+            ranked
+              ? 'Model call order'
+              : 'Priority chooses the preferred tier. Weight divides new requests within that tier; round-robin follows channel order.'
+          }
         />
         <Button type='button' variant='ghost' onClick={props.onRemove}>
           <Trash2 aria-hidden='true' />
@@ -232,6 +240,7 @@ function PoolEditor(props: {
           path={`${path}.channels.${index}`}
           channels={props.channels}
           index={index}
+          ranked={ranked}
           count={channels.fields.length}
           move={(to) => channels.move(index, to)}
           onRemove={() => channels.remove(index)}
@@ -253,6 +262,7 @@ function ChannelEditor(props: {
   path: `routing.lines.${number}.pools.${number}.channels.${number}`
   channels: NativeChannel[]
   index: number
+  ranked: boolean
   count: number
   move: (to: number) => void
   onRemove: () => void
@@ -325,27 +335,31 @@ function ChannelEditor(props: {
           options={options}
           numeric
         />
-        <ConfigInput
-          name={`${props.path}.priority`}
-          label='Priority'
-          numeric
-          help='Higher numbers are tried first.'
-        />
-        <ConfigInput
-          name={`${props.path}.weight`}
-          label='Weight'
-          numeric
-          min={0}
-          help='Example: 3 and 1 distribute about 75% and 25% of new assignments.'
-        />
-        <ConfigSelect
-          name={`${props.path}.model_mode`}
-          label='Model scheduling'
-          options={[
-            { value: 'rotate', label: 'Rotate model starting point' },
-            { value: 'priority', label: 'Always start with first model' },
-          ]}
-        />
+        {!props.ranked && (
+          <>
+            <ConfigInput
+              name={`${props.path}.priority`}
+              label='Priority'
+              numeric
+              help='Higher numbers are tried first.'
+            />
+            <ConfigInput
+              name={`${props.path}.weight`}
+              label='Weight'
+              numeric
+              min={0}
+              help='Example: 3 and 1 distribute about 75% and 25% of new assignments.'
+            />
+            <ConfigSelect
+              name={`${props.path}.model_mode`}
+              label='Model scheduling'
+              options={[
+                { value: 'rotate', label: 'Rotate model starting point' },
+                { value: 'priority', label: 'Always start with first model' },
+              ]}
+            />
+          </>
+        )}
         <ConfigToggle
           name={`${props.path}.enabled`}
           label='Candidate enabled'
@@ -356,11 +370,13 @@ function ChannelEditor(props: {
           {t('Native models')}: {native.models || t('None')}
         </p>
       )}
-      <p className='text-muted-foreground text-xs'>
-        {t(
-          'Model order is explicit. Move a model up or down to change its order; retries stay within the configured budgets.'
-        )}
-      </p>
+      {!props.ranked && (
+        <p className='text-muted-foreground text-xs'>
+          {t(
+            'Model order is explicit. Move a model up or down to change its order; retries stay within the configured budgets.'
+          )}
+        </p>
+      )}
       {models.fields.map((field, index) => (
         <div
           key={field.id}
@@ -371,6 +387,15 @@ function ChannelEditor(props: {
             label='Upstream model name'
             placeholder='gpt-4.1'
           />
+          {props.ranked && (
+            <ConfigInput
+              name={`${props.path}.models.${index}.position`}
+              label='Position in model list'
+              numeric
+              optional
+              min={0}
+            />
+          )}
           <ConfigToggle
             name={`${props.path}.models.${index}.enabled`}
             label='Model enabled'
@@ -379,7 +404,7 @@ function ChannelEditor(props: {
             <Button
               type='button'
               variant='ghost'
-              disabled={index === 0}
+              disabled={props.ranked || index === 0}
               aria-label={t('Move model up')}
               onClick={() => models.move(index, index - 1)}
             >
@@ -388,7 +413,7 @@ function ChannelEditor(props: {
             <Button
               type='button'
               variant='ghost'
-              disabled={index === models.fields.length - 1}
+              disabled={props.ranked || index === models.fields.length - 1}
               aria-label={t('Move model down')}
               onClick={() => models.move(index, index + 1)}
             >

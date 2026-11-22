@@ -34,6 +34,7 @@ const notificationEventSchema = z
 const positive = z.number().int().min(1)
 const ratio = z.number().min(0).max(1)
 export const modelSchema = z.object({
+  position: z.number().int().nonnegative().optional(),
   name: z
     .string()
     .min(1)
@@ -58,7 +59,7 @@ export const routeChannelSchema = z.object({
 })
 export const poolSchema = z.object({
   alias: z.string().trim().min(1),
-  mode: z.enum(['sequential', 'weighted']),
+  mode: z.enum(['sequential', 'weighted', 'model_priority']),
   channels: z.array(routeChannelSchema),
 })
 export const lineSchema = z.object({
@@ -472,7 +473,7 @@ export function newLine(): Line {
   }
 }
 export function newPool(): Pool {
-  return { alias: '', mode: 'sequential', channels: [] }
+  return { alias: '', mode: 'model_priority', channels: [] }
 }
 export function newChannel(id = 0): RouteChannel {
   return {

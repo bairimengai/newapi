@@ -60,6 +60,57 @@ func first(t *testing.T, r *Router) Target {
 	return v
 }
 
+func TestModelPriorityAcrossChannels(t *testing.T) {
+	a, b := channel(1, "a", "b"), channel(2, "c", "d")
+	a.Models[0].Position, a.Models[1].Position = 1, 3
+	b.Models[0].Position, b.Models[1].Position = 4, 2
+	b.Priority = 999
+	c := config(a, b)
+	c.Lines[0].Pools[0].Mode = ModelPriority
+	r := router(t, c)
+	for _, tc := range []struct {
+		name   string
+		result Result
+		want   []string
+	}{
+		{"model failures", Result{Retryable: true, NextModel: true}, []string{"a", "d", "b", "c"}},
+		{"channel failures", Result{Retryable: true, NextChannel: true}, []string{"a", "d"}},
+		{"candidate and channel budgets", Result{Retryable: true}, []string{"a", "a", "d", "d"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := begin(t, r)
+			for _, want := range tc.want {
+				if got := next(t, s); got.Model != want {
+					t.Fatalf("expected %s, dispatched %+v", want, got)
+				}
+				if err := s.Record(tc.result); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.Next(context.Background()); !errors.Is(err, ErrExhausted) {
+				t.Fatalf("expected exhaustion, got %v", err)
+			}
+		})
+	}
+	s := begin(t, r)
+	s.SetEligibility(func(v Target) bool { return v.Model != "d" })
+	s.SetDeprioritized(func(v Target) bool { return v.Model == "a" })
+	if got := next(t, s); got.Model != "b" {
+		t.Fatalf("expected first healthy eligible model b: %+v", got)
+	}
+	if err := s.RedirectBeforeDispatch(s.LastTarget()); err != nil {
+		t.Fatal(err)
+	}
+	if got := next(t, s); got.Model != "c" || got.Attempt != 1 {
+		t.Fatalf("redirect must skip channel without using an attempt: %+v", got)
+	}
+	c.Lines[0].Pools[0].Channels[0].Enabled = false
+	c.Lines[0].Pools[0].Channels[1].Models[1].Enabled = false
+	if got := first(t, router(t, c)); got.Model != "c" {
+		t.Fatalf("disabled routes were selected: %+v", got)
+	}
+}
+
 func TestRedistributedSelectionUsesOnlyRealDispatchBudget(t *testing.T) {
 	firstLine := config(channel(1, "a1", "a2"))
 	firstLine.Lines[0].Budget = Budget{Candidate: 1, Channel: 1, Line: 1, Total: 1}

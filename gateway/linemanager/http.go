@@ -171,7 +171,8 @@ func Register(group *gin.RouterGroup) {
 			}
 			userID = &id
 		}
-		stats, err := Default.concurrency(c.Request.Context(), userID, time.Now())
+		filter := concurrencyFilter{UserID: userID, Alias: c.Query("alias"), Model: c.Query("model"), ReturnedModel: c.Query("returned_model")}
+		stats, err := Default.concurrency(c.Request.Context(), filter, time.Now())
 		if err != nil {
 			fail(c, err)
 			return

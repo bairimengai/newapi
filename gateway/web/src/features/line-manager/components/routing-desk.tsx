@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Copy, Plus, Settings2 } from 'lucide-react'
+import { Copy, Plus, Settings2, Trash2 } from 'lucide-react'
 import { useId, useState } from 'react'
 import { useFormContext, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -32,7 +32,7 @@ import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 
-import { copyLine } from '../quick-config'
+import { copyLine, orderedModels, withModelOrder } from '../quick-config'
 import {
   newChannel,
   newLine,
@@ -43,8 +43,8 @@ import {
   type Pool,
   type RouteChannel,
 } from '../types'
-import { CandidateModelChips } from './candidate-model-chips'
 import { AttemptBudget } from './line-editor'
+import { ModelPriorityList } from './model-priority-list'
 
 export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
   const { t } = useTranslation()
@@ -72,6 +72,37 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
     updateLine({
       ...line,
       pools: line.pools.map((pool, i) => (i === index ? value : pool)),
+    })
+  }
+  function removeCandidate(pi: number, id: number, name?: string) {
+    const pool = line.pools[pi]
+    const overrides = form.getValues('policies.overrides')
+    const retained = overrides?.filter(
+      (rule) =>
+        !(
+          rule.scope === 'candidate' &&
+          rule.line_id === line.id &&
+          rule.alias === pool.alias &&
+          rule.channel_id === id &&
+          (name === undefined || rule.model === name)
+        )
+    )
+    if (retained && retained.length !== overrides?.length) {
+      form.setValue('policies.overrides', retained, { shouldDirty: true })
+    }
+    updatePool(pi, {
+      ...pool,
+      channels:
+        name === undefined
+          ? pool.channels.filter((ch) => ch.id !== id)
+          : pool.channels.map((ch) =>
+              ch.id === id
+                ? {
+                    ...ch,
+                    models: ch.models.filter((model) => model.name !== name),
+                  }
+                : ch
+            ),
     })
   }
   function add() {
@@ -281,7 +312,16 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
                   ))}
               </NativeSelect>
             </div>
-            <div className='divide-y'>
+            <ModelPriorityList
+              pool={pool}
+              channels={channels}
+              onChange={(value) => updatePool(pi, value)}
+              onRemove={(id, name) => removeCandidate(pi, id, name)}
+            />
+            <div className='divide-y border-t'>
+              <h4 className='bg-muted/40 px-4 py-2 text-sm font-medium'>
+                {t('Channels')}
+              </h4>
               {pool.channels.map((member, ci) => (
                 <ChannelRow
                   key={member.id}
@@ -306,54 +346,32 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
                           })
                       : undefined
                   }
-                  onRemoveModel={(name) => {
-                    const overrides = form.getValues('policies.overrides')
-                    const retained = overrides?.filter(
-                      (rule) =>
-                        !(
-                          rule.scope === 'candidate' &&
-                          rule.line_id === line.id &&
-                          rule.alias === pool.alias &&
-                          rule.channel_id === member.id &&
-                          rule.model === name
-                        )
-                    )
-                    if (retained && retained.length !== overrides?.length) {
-                      form.setValue('policies.overrides', retained, {
-                        shouldDirty: true,
-                      })
+                  onRemove={() => removeCandidate(pi, member.id)}
+                  onAddModels={(names) => {
+                    const models = names.map((name) => ({
+                      name,
+                      enabled: true,
+                    }))
+                    const next = {
+                      ...pool,
+                      channels: pool.channels.map((ch) =>
+                        ch.id === member.id
+                          ? { ...ch, models: [...ch.models, ...models] }
+                          : ch
+                      ),
                     }
-                    updatePool(pi, {
-                      ...pool,
-                      channels: pool.channels.map((c, i) =>
-                        i === ci
-                          ? {
-                              ...c,
-                              models: c.models.filter((m) => m.name !== name),
-                            }
-                          : c
-                      ),
-                    })
-                  }}
-                  onPrefer={() => {
-                    const top = Math.max(
-                      ...pool.channels
-                        .filter((c) => c.id !== member.id)
-                        .map((c) => c.priority)
+                    updatePool(
+                      pi,
+                      pool.mode === 'model_priority'
+                        ? withModelOrder(next, [
+                            ...orderedModels(pool),
+                            ...models.map((model) => ({
+                              channel: member,
+                              model,
+                            })),
+                          ])
+                        : next
                     )
-                    updatePool(pi, {
-                      ...pool,
-                      channels: pool.channels.map((c, i) =>
-                        i === ci
-                          ? {
-                              ...c,
-                              enabled: true,
-                              priority: Math.max(c.priority, top + 1),
-                              weight: c.weight || 1,
-                            }
-                          : c
-                      ),
-                    })
                   }}
                   onChange={(value) =>
                     updatePool(pi, {
@@ -378,16 +396,16 @@ function ChannelRow({
   pool,
   channels,
   onChange,
-  onPrefer,
-  onRemoveModel,
+  onAddModels,
+  onRemove,
   disableAcrossLine,
 }: {
   member: RouteChannel
   pool: Pool
   channels: NativeChannel[]
   onChange: (value: RouteChannel) => void
-  onRemoveModel: (name: string) => void
-  onPrefer: () => void
+  onAddModels: (names: string[]) => void
+  onRemove: () => void
   disableAcrossLine?: () => void
 }) {
   const { t } = useTranslation()
@@ -395,12 +413,6 @@ function ChannelRow({
   const [editing, setEditing] = useState(false)
   const [names, setNames] = useState('')
   const id = useId()
-  const preferred =
-    member.enabled &&
-    (pool.mode !== 'weighted' || member.weight > 0) &&
-    pool.channels.every(
-      (c) => c.id === member.id || c.priority < member.priority
-    )
   const additions = [
     ...new Set(
       names
@@ -409,15 +421,6 @@ function ChannelRow({
         .filter(Boolean)
     ),
   ].filter((n) => !member.models.some((m) => m.name === n))
-  function append(items: string[]) {
-    onChange({
-      ...member,
-      models: [
-        ...member.models,
-        ...items.map((name) => ({ name, enabled: true })),
-      ],
-    })
-  }
   return (
     <div className='space-y-2 px-4 py-3'>
       <div className='flex flex-wrap items-center gap-3'>
@@ -457,20 +460,16 @@ function ChannelRow({
             {t('Disable this channel in all pools of this line')}
           </Button>
         )}
-        {pool.channels.length > 1 && (
-          <Button
-            type='button'
-            variant='outline'
-            disabled={
-              native?.status !== 1 ||
-              !member.models.some((m) => m.enabled) ||
-              preferred
-            }
-            onClick={onPrefer}
-          >
-            {preferred ? t('Preferred channel') : t('Prefer this channel')}
-          </Button>
-        )}
+        <Button
+          type='button'
+          variant='ghost'
+          size='icon-sm'
+          aria-label={`${t('Remove channel from pool')} #${member.id}`}
+          title={t('Remove channel from pool')}
+          onClick={onRemove}
+        >
+          <Trash2 />
+        </Button>
         <Button
           type='button'
           className='ms-auto'
@@ -483,31 +482,8 @@ function ChannelRow({
           {t('Models')}
         </Button>
       </div>
-      <CandidateModelChips
-        member={member}
-        onChange={onChange}
-        onRemove={onRemoveModel}
-      />
       {(editing || !member.models.length) && (
         <div id={id} className='space-y-2 border-t pt-3'>
-          <NativeSelect
-            aria-label={t('Model scheduling')}
-            value={member.model_mode}
-            onChange={(event) =>
-              onChange({
-                ...member,
-                model_mode:
-                  event.target.value === 'priority' ? 'priority' : 'rotate',
-              })
-            }
-          >
-            <NativeSelectOption value='priority'>
-              {t('Always start with first model')}
-            </NativeSelectOption>
-            <NativeSelectOption value='rotate'>
-              {t('Rotate model starting point')}
-            </NativeSelectOption>
-          </NativeSelect>
           <div className='flex flex-wrap gap-2'>
             {[
               ...new Set(
@@ -525,7 +501,7 @@ function ChannelRow({
                   variant='outline'
                   key={n}
                   className='max-w-full break-all whitespace-normal'
-                  onClick={() => append([n])}
+                  onClick={() => onAddModels([n])}
                 >
                   <Plus />
                   {n}
@@ -543,7 +519,7 @@ function ChannelRow({
             variant='outline'
             disabled={!additions.length}
             onClick={() => {
-              append(additions)
+              onAddModels(additions)
               setNames('')
               setEditing(false)
             }}

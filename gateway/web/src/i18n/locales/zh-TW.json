@@ -1,5 +1,13 @@
 {
   "translation": {
+    "Model call order": "模型呼叫順序",
+    "Use this order": "使用此順序",
+    "Move together": "拖曳範圍",
+    "Move one model": "拖曳單一模型",
+    "Move entire channel": "拖曳整個通道",
+    "Channel scheduling is active. Reordering switches this alias to model call order.": "目前依通道排程。調整清單順序後，此別名將依模型清單呼叫。",
+    "Remove channel from pool": "從此模型池移除通道",
+    "Position in model list": "模型清單順位",
     "Successful requests in the last minute": "近 1 分鐘成功請求數",
     "Peak concurrency in the last minute": "近 1 分鐘峰值並行數",
     "Current concurrency": "目前並行數",

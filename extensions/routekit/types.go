@@ -12,10 +12,11 @@ type ChannelMode string
 type ModelMode string
 
 const (
-	Sequential ChannelMode = "sequential"
-	Weighted   ChannelMode = "weighted"
-	Rotate     ModelMode   = "rotate"
-	Priority   ModelMode   = "priority"
+	Sequential    ChannelMode = "sequential"
+	Weighted      ChannelMode = "weighted"
+	ModelPriority ChannelMode = "model_priority"
+	Rotate        ModelMode   = "rotate"
+	Priority      ModelMode   = "priority"
 )
 
 var (
@@ -70,6 +71,9 @@ type Channel struct {
 type Model struct {
 	Name    string `json:"name"`
 	Enabled bool   `json:"enabled"`
+	// Position is one-based within the alias across all channels. Zero appends
+	// the model after explicitly positioned candidates in configuration order.
+	Position int `json:"position,omitempty"`
 }
 
 // Budget counts actual dispatch permits, including the first attempt. Candidate,

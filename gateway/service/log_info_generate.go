@@ -180,6 +180,9 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other *model.LogOther)
 		"status":     status,
 		"end_reason": string(ss.EndReason),
 	}
+	if ss.DownstreamTerminal != "" {
+		streamInfo["downstream_terminal"] = ss.DownstreamTerminal
+	}
 	if outcome := ss.ResponseOutcome(); outcome != "" {
 		streamInfo["response_status"] = outcome
 	}

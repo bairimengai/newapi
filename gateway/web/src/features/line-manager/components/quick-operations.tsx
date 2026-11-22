@@ -29,6 +29,7 @@ import { Input } from '@/components/ui/input'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 
 import {
+  poolModeLabels,
   applyLineStrategy,
   copyLine,
   patchCandidates,
@@ -189,8 +190,7 @@ export function QuickOperations(props: {
             <p className='text-muted-foreground text-sm break-all'>
               {line.pools
                 .map(
-                  (pool) =>
-                    `${pool.alias} · ${pool.mode === 'weighted' ? t('Weighted allocation') : t('Sequential rotation')}`
+                  (pool) => `${pool.alias} · ${t(poolModeLabels[pool.mode])}`
                 )
                 .join(' / ')}
             </p>
