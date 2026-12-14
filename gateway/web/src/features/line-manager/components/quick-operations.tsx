@@ -31,24 +31,21 @@ import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import {
   poolModeLabels,
   applyLineStrategy,
-  copyLine,
   patchCandidates,
   type CandidateSelection,
 } from '../quick-config'
-import { configSchema, type Config, type NativeChannel } from '../types'
+import type { Config, NativeChannel } from '../types'
 import { PresetPanel } from './preset-panel'
 import { RuntimeHealth } from './runtime-health'
 
 export function QuickOperations(props: {
+  onApply: () => void
   channels: NativeChannel[]
   revision: number
 }) {
   const { t } = useTranslation()
   const form = useFormContext<Config>()
   const lines = useWatch({ control: form.control, name: 'routing.lines' })
-  const [scope, setScope] = useState('global')
-  const [scopeID, setScopeID] = useState('')
-  const [target, setTarget] = useState('')
   const [error, setError] = useState('')
   const [changed, setChanged] = useState(false)
   const [batchOpen, setBatchOpen] = useState(false)
@@ -57,30 +54,13 @@ export function QuickOperations(props: {
       form.reset(operation(), { keepDefaultValues: true })
       setError('')
       setChanged(true)
+      props.onApply()
     } catch (cause) {
       setError(
         cause instanceof Error ? cause.message : t('Invalid configuration')
       )
     }
   }
-  const bind = () =>
-    apply(() => {
-      const next = structuredClone(form.getValues())
-      if (scope === 'global') next.routing.bindings.global = target
-      else {
-        const id = scopeID.trim()
-        if (!id || (scope === 'tokens' && !/^[1-9]\d*$/.test(id))) {
-          throw new Error('Enter a valid group or token identifier')
-        }
-        const map = {
-          ...next.routing.bindings[scope as 'groups' | 'tokens'],
-        }
-        if (target) map[id] = target
-        else delete map[id]
-        next.routing.bindings[scope as 'groups' | 'tokens'] = map
-      }
-      return configSchema.parse(next)
-    })
   return (
     <section className='space-y-4' aria-label={t('Quick operations')}>
       <div className='rounded-lg border p-4'>
@@ -106,63 +86,6 @@ export function QuickOperations(props: {
             'Quick actions only change this draft. Review the impact and publish above to apply them to new requests.'
           )}
         </p>
-        <div className='grid items-end gap-3 sm:grid-cols-4'>
-          <Field>
-            <FieldLabel htmlFor='quick-binding-scope'>
-              {t('Quick binding scope')}
-            </FieldLabel>
-            <NativeSelect
-              id='quick-binding-scope'
-              value={scope}
-              onChange={(event) => setScope(event.target.value)}
-            >
-              <NativeSelectOption value='global'>
-                {t('Global default')}
-              </NativeSelectOption>
-              <NativeSelectOption value='groups'>
-                {t('Group')}
-              </NativeSelectOption>
-              <NativeSelectOption value='tokens'>
-                {t('Token ID')}
-              </NativeSelectOption>
-            </NativeSelect>
-          </Field>
-          <Field>
-            <FieldLabel htmlFor='quick-binding-id'>
-              {t('Scope identifier')}
-            </FieldLabel>
-            <Input
-              id='quick-binding-id'
-              value={scopeID}
-              disabled={scope === 'global'}
-              onChange={(event) => setScopeID(event.target.value)}
-            />
-          </Field>
-          <Field>
-            <FieldLabel htmlFor='quick-binding-target'>
-              {t('Switch to line')}
-            </FieldLabel>
-            <NativeSelect
-              id='quick-binding-target'
-              value={target}
-              onChange={(event) => setTarget(event.target.value)}
-            >
-              <NativeSelectOption value=''>
-                {scope === 'global'
-                  ? t('Native routing')
-                  : t('Remove override and inherit')}
-              </NativeSelectOption>
-              {lines.map((line) => (
-                <NativeSelectOption key={line.id} value={line.id}>
-                  {line.id}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-          </Field>
-          <Button type='button' onClick={bind}>
-            {t('Apply binding to draft')}
-          </Button>
-        </div>
       </div>
       {error && (
         <p
@@ -195,14 +118,6 @@ export function QuickOperations(props: {
                 .join(' / ')}
             </p>
             <div className='flex flex-wrap gap-2'>
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                onClick={() => apply(() => copyLine(form.getValues(), line.id))}
-              >
-                {t('Copy line')} {line.id}
-              </Button>
               <Button
                 type='button'
                 size='sm'

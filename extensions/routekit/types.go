@@ -53,10 +53,33 @@ type Line struct {
 	SkipFailedModels bool     `json:"skip_failed_models,omitempty"`
 }
 
+type CandidateRef struct {
+	ChannelID int    `json:"channel_id"`
+	Model     string `json:"model"`
+}
+type MixMember struct {
+	CandidateRef
+	Weight int           `json:"weight"`
+	Backup *CandidateRef `json:"backup,omitempty"`
+}
+type MixGroup struct {
+	AfterSingles int         `json:"after_singles,omitempty"`
+	ID           string      `json:"id"`
+	Weight       int         `json:"weight"`
+	Members      []MixMember `json:"members"`
+}
+type MixSingle struct {
+	CandidateRef
+	Weight int `json:"weight"`
+}
+
 type Pool struct {
-	Alias    string      `json:"alias"`
-	Mode     ChannelMode `json:"mode"`
-	Channels []Channel   `json:"channels"`
+	MixOrdered *bool       `json:"mix_ordered,omitempty"`
+	MixGroups  []MixGroup  `json:"mix_groups,omitempty"`
+	MixSingles []MixSingle `json:"mix_singles,omitempty"`
+	Alias      string      `json:"alias"`
+	Mode       ChannelMode `json:"mode"`
+	Channels   []Channel   `json:"channels"`
 }
 
 type Channel struct {
@@ -69,8 +92,10 @@ type Channel struct {
 }
 
 type Model struct {
-	Name    string `json:"name"`
-	Enabled bool   `json:"enabled"`
+	MixPosition int    `json:"mix_position,omitempty"`
+	MaxInflight int    `json:"max_inflight,omitempty"`
+	Name        string `json:"name"`
+	Enabled     bool   `json:"enabled"`
 	// Position is one-based within the alias across all channels. Zero appends
 	// the model after explicitly positioned candidates in configuration order.
 	Position int `json:"position,omitempty"`
@@ -121,6 +146,8 @@ type Request struct {
 }
 
 type Target struct {
+	MixGroup         string      `json:"mix_group,omitempty"`
+	MaxInflight      int         `json:"max_inflight,omitempty"`
 	LineID           string      `json:"line_id"`
 	LineVersion      int64       `json:"line_version"`
 	Alias            string      `json:"alias"`

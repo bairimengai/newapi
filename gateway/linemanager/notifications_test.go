@@ -449,7 +449,11 @@ func TestImpactMailThresholdEscalationAndQuietWindow(t *testing.T) {
 			tr.Error = routekit.ErrExhausted.Error()
 			tr.AttemptsCount = 0
 		} else {
-			require.NoError(t, m.db.Create(&AttemptRecord{ID: id + "a", TraceID: id, Attempt: Attempt{Number: 1, ChannelID: 11, ChannelName: "一号", UpstreamStatus: httpStatus, Quality: quality}}).Error)
+			model := "故障模型"
+			if status == "success" {
+				model = "承接模型"
+			}
+			require.NoError(t, m.db.Create(&AttemptRecord{ID: id + "a", TraceID: id, Attempt: Attempt{Number: 1, LineID: "候选线", Model: model, ChannelID: 11, ChannelName: "一号", UpstreamStatus: httpStatus, Quality: quality}}).Error)
 		}
 		require.NoError(t, m.db.Create(&tr).Error)
 	}
@@ -489,6 +493,12 @@ func TestImpactMailThresholdEscalationAndQuietWindow(t *testing.T) {
 		assert.Contains(t, subject, "【需要处理】")
 		assert.Contains(t, body, "入口")
 		assert.Contains(t, body, "失败 2 个、响应中断 1 个")
+		assert.Contains(t, body, "故障模型")
+		assert.Contains(t, body, "承接模型")
+		assert.Contains(t, body, "窗口内首次记录异常")
+		assert.Contains(t, body, "自动探测")
+		assert.Contains(t, body, "/model-operations/detail?")
+		assert.Contains(t, body, "/usage-logs/common?requestId=5")
 		return nil
 	}))
 }
@@ -500,6 +510,34 @@ func TestDigestProbeResultsLast(t *testing.T) {
 	assert.Contains(t, body, "成功 1 次，失败 1 次")
 	assert.Greater(t, strings.LastIndex(body, "<b>探测"), strings.LastIndex(body, "换线后的尝试"))
 	assert.True(t, notificationSubscribed([]string{"probe_requested"}, "probe_completed"))
+}
+
+func TestImpactMailProbeStartAndSchedule(t *testing.T) {
+	m := testHealthManager(t)
+	cfg := m.Snapshot().Config
+	cfg.Recovery.Enabled = true
+	cfg.Policies = HealthPolicies{}
+	impact := mailImpact{Level: 1, Alias: "entry", FaultLine: "backup", FaultModel: "upstream", ChannelID: 7, FirstFaultAt: 100}
+	key := HealthEntity{Scope: "model", ChannelID: 7, Model: "upstream"}.Key()
+	require.NoError(t, m.db.Create(&StateRecord{Key: key, Scope: "model", ChannelID: 7, Model: "upstream", Status: "disabled", NextProbe: 180}).Error)
+	require.NoError(t, m.db.Create(&ProbeTask{ID: "auto", Mode: "recovery", Key: key}).Error)
+	require.NoError(t, m.db.Create(&ProbeTask{ID: "manual", Manual: true, Key: key}).Error)
+	for _, row := range []ProbeAttempt{
+		{ID: "old", TaskID: "auto", LineID: "backup", CreatedAt: 99},
+		{ID: "manual", TaskID: "manual", LineID: "backup", CreatedAt: 101},
+		{ID: "other", TaskID: "auto", LineID: "other", CreatedAt: 102},
+		{ID: "first", TaskID: "auto", LineID: "backup", CreatedAt: 103},
+	} {
+		row.ChannelID, row.Model, row.Alias = 7, "upstream", "entry"
+		require.NoError(t, m.db.Create(&row).Error)
+	}
+	body := impact.probeSummary(m.db, cfg)
+	assert.Contains(t, body, mailTime(103))
+	assert.Contains(t, body, mailTime(180))
+	cfg.AutomaticProbesPaused = true
+	assert.Contains(t, impact.probeSummary(m.db, cfg), "全局已暂停")
+	impact.Level = 3
+	assert.Contains(t, impact.probeSummary(m.db, cfg), "未选出上游")
 }
 
 func TestLastBackupCountsReachableConfiguredModels(t *testing.T) {

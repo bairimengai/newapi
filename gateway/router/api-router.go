@@ -26,6 +26,7 @@ func SetApiRouter(router *gin.Engine) {
 	lineManagerRoutes := apiRouter.Group("/line-manager")
 	lineManagerRoutes.Use(middleware.AdminAuth(), middleware.SessionCookieOriginGuard(), middleware.DisableCache())
 	linemanager.Register(lineManagerRoutes)
+	lineManagerRoutes.POST("/quick-connect", middleware.RootAuth(), middleware.RequirePermission(authz.ChannelSensitiveWrite), linemanager.QuickConnect)
 	{
 		apiRouter.GET("/setup", controller.GetSetup)
 		apiRouter.POST("/setup", anonymousRequestBodyLimit, controller.PostSetup)

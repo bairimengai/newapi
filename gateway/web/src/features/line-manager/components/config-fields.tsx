@@ -34,6 +34,7 @@ import { Textarea } from '@/components/ui/textarea'
 import type { Config } from '../types'
 
 export function ConfigInput(props: {
+  onValueChange?: (value: string) => void
   name: FieldPath<Config>
   label: string
   help?: string
@@ -61,6 +62,9 @@ export function ConfigInput(props: {
         aria-invalid={!!error}
         aria-describedby={props.help ? `${id}-help` : undefined}
         {...form.register(props.name, {
+          onChange: props.onValueChange
+            ? (e) => props.onValueChange?.(e.target.value)
+            : undefined,
           valueAsNumber: props.numeric && !props.optional,
           setValueAs:
             props.numeric && props.optional
@@ -84,6 +88,7 @@ export function ConfigInput(props: {
 }
 
 export function ConfigSelect(props: {
+  onValueChange?: (value: string) => void
   name: FieldPath<Config>
   label: string
   options: { value: string; label: string; translate?: boolean }[]
@@ -99,7 +104,12 @@ export function ConfigSelect(props: {
       <NativeSelect
         id={id}
         className='w-full'
-        {...form.register(props.name, { valueAsNumber: props.numeric })}
+        {...form.register(props.name, {
+          valueAsNumber: props.numeric,
+          onChange: props.onValueChange
+            ? (e) => props.onValueChange?.(e.target.value)
+            : undefined,
+        })}
       >
         {props.options.map((option) => (
           <NativeSelectOption key={option.value} value={option.value}>

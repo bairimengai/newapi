@@ -604,7 +604,11 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 // It has an independent probe budget and never submits a public billable retry.
 func ProbeManagedChannel(ctx context.Context, channelID int, modelName string) healthkit.Evidence {
 	channel, err := model.GetChannelById(channelID, true)
-	if err != nil || channel.Status == common.ChannelStatusManuallyDisabled || channel.Key == "" {
+	if err != nil || channel.Key == "" {
+		return healthkit.Evidence{Error: "channel unavailable", Attribution: "caller"}
+	}
+	limits, _ := linemanager.ProbeLimitsFromContext(ctx)
+	if channel.Status == common.ChannelStatusManuallyDisabled && (limits.ManualChannelOwner == "" || channel.GetOtherInfo()["status_reason"] != limits.ManualChannelOwner) {
 		return healthkit.Evidence{Error: "channel unavailable", Attribution: "caller"}
 	}
 	if err := linemanager.ValidateProbeCostChannel(ctx, channel); err != nil {

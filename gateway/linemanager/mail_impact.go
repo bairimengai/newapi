@@ -28,6 +28,13 @@ type mailImpact struct {
 	ChannelID                                 int
 	ChannelName, Reason                       string
 	ObservedAt                                int64
+	FaultLine, FaultModel                     string
+	FirstFaultAt, LastSuccessAt               int64
+	LastSuccess                               string
+}
+
+func mailTime(seconds int64) string {
+	return time.Unix(seconds, 0).In(time.FixedZone("UTC+8", 8*3600)).Format("2006-01-02 15:04:05")
 }
 
 func (i mailImpact) mail(request string) (string, string) {
@@ -44,10 +51,21 @@ func (i mailImpact) mail(request string) (string, string) {
 	title := "【需要处理】" + name + " · " + issue
 	body := fmt.Sprintf("<p><b>需要你处理：</b>%s</p><p>影响范围：线路 %s，入口模型 %s，用户组 %s。</p><p>最近 %d 秒共 %d 个有效结束请求，其中失败 %d 个、响应中断 %d 个。</p>", action, html.EscapeString(i.Line), html.EscapeString(i.Alias), html.EscapeString(i.Group), i.Window, i.Total, i.Failed, i.Interrupted)
 	if i.ChannelID > 0 {
-		body += fmt.Sprintf("<p>需检查的渠道：%d %s</p>", i.ChannelID, html.EscapeString(i.ChannelName))
+		candidate := mailCandidate(Attempt{LineID: i.FaultLine, ChannelID: i.ChannelID, ChannelName: i.ChannelName, Model: i.FaultModel})
+		body += "<p>代表性请求的故障上游：" + html.EscapeString(candidate) + "</p>"
+	} else if i.Level == 3 {
+		body += "<p>故障位置：入口选路失败，请求未发往任何上游模型或渠道。</p>"
+	}
+	if i.LastSuccess != "" {
+		body += "<p>窗口内最近成功承接请求的上游：" + html.EscapeString(i.LastSuccess) + "（北京时间 " + mailTime(i.LastSuccessAt) + "）。</p>"
+	} else if i.FirstFaultAt > 0 {
+		body += "<p>本次统计窗口内没有可确认的成功上游。</p>"
+	}
+	if i.FirstFaultAt > 0 {
+		body += "<p>窗口内首次记录异常（北京时间）：" + mailTime(i.FirstFaultAt) + "</p>"
 	}
 	if i.ObservedAt > 0 {
-		body += "<p>检测时间（北京时间）：" + time.Unix(i.ObservedAt, 0).In(time.FixedZone("UTC+8", 28800)).Format("2006-01-02 15:04:05") + "</p>"
+		body += "<p>告警检测时间（北京时间）：" + mailTime(i.ObservedAt) + "</p>"
 	}
 	body += "<p>判定依据：" + html.EscapeString(i.Reason) + "</p><p>代表性请求：" + html.EscapeString(request) + "</p>"
 	return strings.Join(strings.Fields(title), " "), body
@@ -58,6 +76,8 @@ type mailOutcome struct {
 	AttemptsCount, ChannelID, UpstreamStatus, PriorChannel, PriorStatus                int
 	PriorCode, PriorName                                                               string
 	Revision                                                                           int64
+	ClosedNS, CreatedAt                                                                int64
+	Model, AttemptLine, PriorModel, PriorLine                                          string
 }
 
 func providerAccountIssue(status int, code string) bool {
@@ -136,7 +156,7 @@ func (m *Manager) checkMailImpact(ctx context.Context, now time.Time) error {
 	closed := db.Model(&Trace{}).Select("id").Where("closed_ns > ? AND closed_ns <= ?", cutoff.UnixNano(), now.UnixNano())
 	legacy := db.Model(&Trace{}).Select("id").Where("created_at > ? AND created_at <= ? AND (closed_ns IS NULL OR closed_ns = 0)", cutoff.Unix(), now.Unix())
 	// Separate the two indexed time ranges so MySQL does not scan the entire trace table on every tick.
-	err := db.Table("(? UNION ALL ?) AS recent", closed, legacy).Joins("JOIN line_manager_traces AS t ON t.id=recent.id").Select("t.revision,p.channel_id AS prior_channel,p.channel_name AS prior_name,p.upstream_status AS prior_status,p.error_code AS prior_code,t.id,t.alias,t.line_id,t.group_name,t.status,t.attempts_count,CASE WHEN t.attempts_count = 0 THEN t.error ELSE '' END AS termination,a.quality,a.channel_id,a.channel_name,a.error_code,a.upstream_status").
+	err := db.Table("(? UNION ALL ?) AS recent", closed, legacy).Joins("JOIN line_manager_traces AS t ON t.id=recent.id").Select("t.closed_ns,t.created_at,a.model,a.line_id AS attempt_line,p.model AS prior_model,p.line_id AS prior_line,t.revision,p.channel_id AS prior_channel,p.channel_name AS prior_name,p.upstream_status AS prior_status,p.error_code AS prior_code,t.id,t.alias,t.line_id,t.group_name,t.status,t.attempts_count,CASE WHEN t.attempts_count = 0 THEN t.error ELSE '' END AS termination,a.quality,a.channel_id,a.channel_name,a.error_code,a.upstream_status").
 		Joins("LEFT JOIN line_manager_attempts AS p ON p.trace_id=t.id AND t.attempts_count>1 AND p.number=t.attempts_count-1").
 		Joins("LEFT JOIN line_manager_attempts AS a ON a.trace_id=t.id AND a.number=t.attempts_count").
 		Where("t.status IN ?", []string{"success", "failed", "interrupted"}).
@@ -164,11 +184,26 @@ func (m *Manager) checkMailImpact(ctx context.Context, now time.Time) error {
 			samples[id] = v
 		}
 		v.Total++
+		ended := r.CreatedAt
+		if r.ClosedNS > 0 {
+			ended = time.Unix(0, r.ClosedNS).Unix()
+		}
 		if r.Status == "success" {
+			if ended >= v.LastSuccessAt && r.ChannelID > 0 {
+				v.LastSuccessAt = ended
+				v.LastSuccess = mailCandidate(Attempt{LineID: r.AttemptLine, ChannelID: r.ChannelID, ChannelName: r.ChannelName, Model: r.Model})
+			}
 			if v.Level <= 2 && snapshot.Revision == r.Revision && providerAccountIssue(r.PriorStatus, r.PriorCode) && onlyBackup(lines, r.LineID, r.Alias, r.PriorChannel, r.ChannelID) {
 				v.Level, v.Reason, v.ChannelID, v.ChannelName, v.request = 2, "上游账户或凭据异常，本次请求已由该入口配置中仅剩的另一条渠道接管。", r.PriorChannel, r.PriorName, r.ID
+				v.FaultLine, v.FaultModel = r.PriorLine, r.PriorModel
+				if v.FirstFaultAt == 0 || ended < v.FirstFaultAt {
+					v.FirstFaultAt = ended
+				}
 			}
 			continue
+		}
+		if v.FirstFaultAt == 0 || ended < v.FirstFaultAt {
+			v.FirstFaultAt = ended
 		}
 		if r.Status == "interrupted" {
 			v.Interrupted++
@@ -184,6 +219,7 @@ func (m *Manager) checkMailImpact(ctx context.Context, now time.Time) error {
 		}
 		if level >= v.Level {
 			v.Level, v.Reason, v.ChannelID, v.ChannelName, v.request = level, reason, r.ChannelID, r.ChannelName, r.ID
+			v.FaultLine, v.FaultModel = r.AttemptLine, r.Model
 		}
 	}
 	return db.Transaction(func(tx *gorm.DB) error {

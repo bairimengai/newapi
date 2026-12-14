@@ -16,7 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Copy, Plus, Settings2, Trash2 } from 'lucide-react'
+import { useQuery } from '@tanstack/react-query'
+import { Plus, Settings2, Trash2 } from 'lucide-react'
 import { useId, useState } from 'react'
 import { useFormContext, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -32,7 +33,10 @@ import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 
-import { copyLine, orderedModels, withModelOrder } from '../quick-config'
+import { getStates } from '../api'
+import { reconcileMixedPool } from '../mixed-pool'
+import { healthFor } from '../operations-policy'
+import { aliasExists, orderedModels, withModelOrder } from '../quick-config'
 import {
   newChannel,
   newLine,
@@ -43,15 +47,48 @@ import {
   type Pool,
   type RouteChannel,
 } from '../types'
+import { CandidateStatus, type CandidateStatusDraft } from './candidate-status'
 import { AttemptBudget } from './line-editor'
+import { MixedPoolEditor } from './mixed-pool-editor'
 import { ModelPriorityList } from './model-priority-list'
+import { QuickCreateLine } from './quick-create-line'
 
-export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
+export function RoutingDesk({
+  channels,
+  published,
+  initialLine,
+  onLineChange,
+  healthDraft,
+  saveDraft,
+  hasDraft,
+  saving,
+  onHealthEdit,
+}: {
+  channels: NativeChannel[]
+  published: Config
+  initialLine?: string
+  onLineChange?: (id: string) => void
+  hasDraft: boolean
+  saveDraft?: () => void
+  saving?: boolean
+} & CandidateStatusDraft) {
+  const health = useQuery({
+    queryKey: ['line-manager', 'states'],
+    queryFn: getStates,
+    refetchInterval: 15000,
+  })
   const { t } = useTranslation()
   const form = useFormContext<Config>()
   const routing = useWatch({ control: form.control, name: 'routing' })
-  const [selected, setSelected] = useState(routing.bindings.global ?? '')
-  const [adding, setAdding] = useState<'line' | 'alias' | null>(null)
+  const [selected, selectLocal] = useState(
+    initialLine || routing.bindings.global || ''
+  )
+  function setSelected(id: string) {
+    selectLocal(id)
+    onLineChange?.(id)
+  }
+  const [creating, setCreating] = useState(false)
+  const [adding, setAdding] = useState(false)
   const [name, setName] = useState('')
   const [error, setError] = useState('')
   const index = Math.max(
@@ -60,7 +97,7 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
   )
   const line = routing.lines[index]
   const linePath = `routing.lines.${index}` as const
-  const openAdd = (kind: typeof adding) => {
+  const openAdd = (kind: boolean) => {
     setAdding(kind)
     setName('')
     setError('')
@@ -71,7 +108,9 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
   function updatePool(index: number, value: Pool) {
     updateLine({
       ...line,
-      pools: line.pools.map((pool, i) => (i === index ? value : pool)),
+      pools: line.pools.map((pool, i) =>
+        i === index ? reconcileMixedPool(value) : pool
+      ),
     })
   }
   function removeCandidate(pi: number, id: number, name?: string) {
@@ -108,120 +147,133 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
   function add() {
     const id = name.trim()
     if (!id) return
-    if (adding === 'line') {
-      if (routing.lines.some((item) => item.id === id)) {
-        return setError(t('Line IDs must be unique'))
-      }
-      form.setValue('routing.lines', [...routing.lines, { ...newLine(), id }], {
-        shouldDirty: true,
-      })
-      setSelected(id)
-    } else {
-      if (line.pools.some((item) => item.alias === id)) {
-        return setError(t('Model aliases must be unique within a line'))
-      }
-      updateLine({
-        ...line,
-        pools: [...line.pools, { ...newPool(), alias: id }],
-      })
-    }
-    openAdd(null)
-  }
-  function duplicate() {
-    try {
-      const config = copyLine(form.getValues(), line.id)
-      form.reset(config, { keepDefaultValues: true })
-      setSelected(config.routing.lines.at(-1)?.id ?? line.id)
-      openAdd(null)
-    } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : t('Invalid configuration')
+    if (aliasExists(id, routing.lines, channels)) {
+      return setError(
+        t('Model alias conflicts with an existing model or alias')
       )
     }
+    const pool = { ...newPool(), alias: id }
+    if (!line) {
+      form.setValue(
+        'routing.lines',
+        [{ ...newLine(), id: 'default', pools: [pool] }],
+        { shouldDirty: true }
+      )
+      setSelected('default')
+    } else {
+      updateLine({ ...line, pools: [...line.pools, pool] })
+    }
+    openAdd(false)
+  }
+  function renderStatus(
+    alias: string,
+    channel: RouteChannel,
+    model: RouteChannel['models'][number]
+  ) {
+    return (
+      <CandidateStatus
+        published={published}
+        lineID={line.id}
+        alias={alias}
+        channelID={channel.id}
+        model={model.name}
+        enabled={line.enabled && channel.enabled && model.enabled}
+        native={channels.find((c) => c.id === channel.id)}
+        states={
+          !health.isError && Array.isArray(health.data)
+            ? health.data
+            : undefined
+        }
+        healthDraft={healthDraft}
+        onHealthEdit={onHealthEdit}
+      />
+    )
   }
   return (
-    <div className='grid min-w-0 gap-5 md:grid-cols-[minmax(10rem,15rem)_minmax(0,1fr)]'>
-      <nav
-        aria-label={t('Line Manager')}
-        className='space-y-1 md:border-e md:pe-4'
-      >
-        <div className='flex items-center justify-between'>
-          <span className='text-sm font-medium'>{t('Lines and models')}</span>
+    <div className='grid min-w-0 gap-4 md:grid-cols-[11rem_minmax(0,1fr)] md:gap-5'>
+      <aside className='min-w-0 space-y-2 border-b pb-3 md:border-r md:border-b-0 md:pr-4'>
+        <div className='flex flex-wrap items-center justify-between gap-2'>
+          <h3 className='text-sm font-semibold'>{t('Lines')}</h3>
           <Button
             type='button'
-            variant='ghost'
-            aria-label={t('Add line')}
-            title={t('Add line')}
-            onClick={() => openAdd('line')}
+            size='sm'
+            disabled={saving}
+            onClick={() => setCreating(true)}
           >
             <Plus />
+            {t('Quick create')}
           </Button>
         </div>
-        {routing.lines.map((item) => (
-          <Button
-            type='button'
-            key={item.id}
-            variant={item.id === line?.id ? 'secondary' : 'ghost'}
-            aria-pressed={item.id === line?.id}
-            className='flex w-full justify-start'
-            onClick={() => {
-              setSelected(item.id)
-              openAdd(null)
-            }}
-          >
-            <span
-              aria-label={t(item.enabled ? 'Enabled' : 'Disabled')}
-              className={`size-2 shrink-0 rounded-full ${item.enabled ? 'bg-emerald-600' : 'bg-muted-foreground/40'}`}
-            />
-            <span className='truncate'>{item.id}</span>
-            {item.id === routing.bindings.global && (
-              <small className='text-muted-foreground ms-auto'>
-                {t('Default')}
-              </small>
-            )}
-          </Button>
-        ))}
-      </nav>
+        <nav
+          aria-label={t('Lines')}
+          className='flex gap-1 overflow-auto p-1 md:max-h-[65vh] md:flex-col'
+        >
+          {routing.lines.map((item) => (
+            <Button
+              key={item.id}
+              type='button'
+              className='h-9 max-w-full shrink-0 justify-start gap-2 md:w-full'
+              variant={item === line ? 'secondary' : 'ghost'}
+              aria-pressed={item === line}
+              title={item.id}
+              onClick={() => {
+                openAdd(false)
+                setSelected(item.id)
+              }}
+            >
+              <span
+                aria-hidden
+                className={
+                  item.enabled
+                    ? 'size-1.5 shrink-0 rounded-full bg-emerald-500'
+                    : 'bg-muted-foreground size-1.5 shrink-0 rounded-full'
+                }
+              />
+              <span className='truncate'>{item.id}</span>
+              <span
+                aria-hidden
+                className='text-muted-foreground ml-auto text-xs tabular-nums'
+              >
+                {item.pools.length}
+              </span>
+            </Button>
+          ))}
+        </nav>
+      </aside>
+      {creating && (
+        <QuickCreateLine
+          lines={routing.lines}
+          channels={channels}
+          canSave={!hasDraft && !!saveDraft}
+          onClose={() => setCreating(false)}
+          onCreate={(next, save) => {
+            form.setValue('routing.lines', [...routing.lines, next], {
+              shouldDirty: true,
+            })
+            setSelected(next.id)
+            setCreating(false)
+            openAdd(!next.pools.length)
+            if (save) saveDraft?.()
+          }}
+        />
+      )}
       <section className='min-w-0 space-y-4'>
-        {line && (
-          <div className='flex flex-wrap items-center gap-2 border-b pb-3'>
-            <h2 className='me-1 text-lg font-semibold break-all'>{line.id}</h2>
-            <Switch
-              aria-label={t('Line enabled')}
-              checked={line.enabled}
-              onCheckedChange={(enabled) => updateLine({ ...line, enabled })}
-            />
-            <Button
-              type='button'
-              variant='ghost'
-              aria-label={t('Copy line')}
-              title={t('Copy line')}
-              onClick={duplicate}
-            >
-              <Copy />
-            </Button>
-            <Button
-              type='button'
-              variant='outline'
-              disabled={!line.enabled || routing.bindings.global === line.id}
-              onClick={() =>
-                form.setValue('routing.bindings.global', line.id, {
-                  shouldDirty: true,
-                })
-              }
-            >
-              {t('Global default line')}
-            </Button>
-            <Button
-              type='button'
-              variant='outline'
-              onClick={() => openAdd('alias')}
-            >
-              <Plus />
-              {t('Add model alias')}
-            </Button>
-          </div>
-        )}
+        <div className='flex flex-wrap items-center gap-2'>
+          {line && <h3 className='mr-1 font-semibold break-all'>{line.id}</h3>}
+          <Button type='button' variant='outline' onClick={() => openAdd(true)}>
+            <Plus />
+            {t('Add model alias')}
+          </Button>
+          {line && (!line.enabled || routing.lines.length > 1) && (
+            <label className='flex items-center gap-2 text-sm'>
+              <Switch
+                checked={line.enabled}
+                onCheckedChange={(enabled) => updateLine({ ...line, enabled })}
+              />
+              {t('Line enabled')}
+            </label>
+          )}
+        </div>
         {line && (
           <Collapsible key={line.id}>
             <CollapsibleTrigger
@@ -234,27 +286,13 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
             </CollapsibleContent>
           </Collapsible>
         )}
-        {!line && !adding && (
-          <Button
-            type='button'
-            variant='outline'
-            onClick={() => openAdd('line')}
-          >
-            <Plus />
-            {t('Add line')}
-          </Button>
-        )}
         {adding && (
           <div className='flex flex-wrap items-center gap-2'>
             <Input
               autoFocus
               className='max-w-xs'
-              aria-label={t(
-                adding === 'line' ? 'Line ID' : 'Public model alias'
-              )}
-              placeholder={t(
-                adding === 'line' ? 'Line ID' : 'Public model alias'
-              )}
+              aria-label={t('Public model alias')}
+              placeholder={t('Public model alias')}
               value={name}
               onChange={(e) => setName(e.target.value)}
               onKeyDown={(e) => {
@@ -267,7 +305,11 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
             <Button type='button' disabled={!name.trim()} onClick={add}>
               {t('Add')}
             </Button>
-            <Button type='button' variant='ghost' onClick={() => openAdd(null)}>
+            <Button
+              type='button'
+              variant='ghost'
+              onClick={() => openAdd(false)}
+            >
               {t('Cancel')}
             </Button>
           </div>
@@ -285,6 +327,31 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
           >
             <div className='bg-muted/40 flex flex-wrap items-center justify-between gap-2 px-4 py-2'>
               <h3 className='font-semibold break-all'>{pool.alias}</h3>
+              <Button
+                type='button'
+                size='icon-sm'
+                variant='ghost'
+                aria-label={t('Remove model alias')}
+                onClick={() => {
+                  updateLine({
+                    ...line,
+                    pools: line.pools.filter((_, i) => i !== pi),
+                  })
+                  const overrides = form.getValues('policies.overrides')
+                  if (overrides) {
+                    form.setValue(
+                      'policies.overrides',
+                      overrides.filter(
+                        (rule) =>
+                          rule.line_id !== line.id || rule.alias !== pool.alias
+                      ),
+                      { shouldDirty: true }
+                    )
+                  }
+                }}
+              >
+                <Trash2 />
+              </Button>
               <NativeSelect
                 value=''
                 aria-label={t('Add channel to pool')}
@@ -312,12 +379,42 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
                   ))}
               </NativeSelect>
             </div>
-            <ModelPriorityList
+            <MixedPoolEditor
+              renderStatus={(ch, m) => renderStatus(pool.alias, ch, m)}
+              onRemove={(id, name) => removeCandidate(pi, id, name)}
+              saveDraft={saveDraft}
+              saving={saving}
               pool={pool}
+              lineID={line.id}
               channels={channels}
               onChange={(value) => updatePool(pi, value)}
-              onRemove={(id, name) => removeCandidate(pi, id, name)}
+              blocked={(target) => {
+                const ch = pool.channels.find((c) => c.id === target.channel_id)
+                const m = ch?.models.find((v) => v.name === target.model)
+                return (
+                  !ch?.enabled ||
+                  !m?.enabled ||
+                  channels.find((c) => c.id === target.channel_id)?.status !==
+                    1 ||
+                  healthFor(Array.isArray(health.data) ? health.data : [], {
+                    scope: 'candidate',
+                    line_id: line.id,
+                    alias: pool.alias,
+                    ...target,
+                  }).block?.status === 'disabled'
+                )
+              }}
             />
+            {!pool.mix_groups?.length && !pool.mix_singles?.length && (
+              <ModelPriorityList
+                lineID={line.id}
+                pool={pool}
+                channels={channels}
+                onChange={(value) => updatePool(pi, value)}
+                onRemove={(id, name) => removeCandidate(pi, id, name)}
+                renderStatus={(ch, m) => renderStatus(pool.alias, ch, m)}
+              />
+            )}
             <div className='divide-y border-t'>
               <h4 className='bg-muted/40 px-4 py-2 text-sm font-medium'>
                 {t('Channels')}
@@ -374,12 +471,18 @@ export function RoutingDesk({ channels }: { channels: NativeChannel[] }) {
                     )
                   }}
                   onChange={(value) =>
-                    updatePool(pi, {
-                      ...pool,
-                      channels: pool.channels.map((c, i) =>
-                        i === ci ? value : c
-                      ),
-                    })
+                    updatePool(
+                      pi,
+                      reconcileMixedPool(
+                        {
+                          ...pool,
+                          channels: pool.channels.map((c, i) =>
+                            i === ci ? value : c
+                          ),
+                        },
+                        { from: member.id, to: value.id }
+                      )
+                    )
                   }
                 />
               ))}

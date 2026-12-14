@@ -43,7 +43,7 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 func GetGroupEnabledModels(group string) []string {
 	var models []string
 	// Find distinct models
-	DB.Table("abilities").Where(commonGroupCol+" = ? and enabled = ?", group, true).Distinct("model").Pluck("model", &models)
+	DB.Table("abilities").Where(map[string]any{"group": group, "enabled": true}).Distinct("model").Pluck("model", &models)
 	return models
 }
 
@@ -111,8 +111,12 @@ func GetChannel(
 	retry int,
 	filters []dto.ChannelFilter,
 ) (*Channel, error) {
+	return GetOrderedChannel(group, model, retry, filters, nil)
+}
+
+func GetOrderedChannel(group, model string, retry int, filters []dto.ChannelFilter, order []int) (*Channel, error) {
 	var abilities []Ability
-	err := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+	err := DB.Where(map[string]any{"group": group, "model": model, "enabled": true}).Order("priority DESC, weight DESC").Find(&abilities).Error
 	if err != nil {
 		return nil, err
 	}
@@ -120,11 +124,22 @@ func GetChannel(
 	// Like the memory cache, retry with the routing name (for example without
 	// @ modifiers) when no channel serves the exact name.
 	if normalized := ratio_setting.RoutingMatchModelName(model); len(abilities) == 0 && normalized != "" && normalized != model {
-		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+		err = DB.Where(map[string]any{"group": group, "model": normalized, "enabled": true}).Order("priority DESC, weight DESC").Find(&abilities).Error
 		if err != nil {
 			return nil, err
 		}
 		abilities = filterAbilitiesByConstraints(abilities, model, filters)
+	}
+	if len(order) > 0 {
+		// Reorder only eligible channels. Newly added channels follow the saved order.
+		ranks := make(map[int]int64, len(order))
+		for i, id := range order {
+			ranks[id] = int64(len(order) - i)
+		}
+		for i := range abilities {
+			rank := ranks[abilities[i].ChannelId]
+			abilities[i].Priority = &rank
+		}
 	}
 	if len(abilities) > 0 {
 		priorities := make([]int64, 0)

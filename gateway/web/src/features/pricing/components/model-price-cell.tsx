@@ -20,6 +20,7 @@ import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { getCurrencyLabel } from '@/lib/currency'
+import { cn } from '@/lib/utils'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { DEFAULT_TOKEN_UNIT } from '../constants'
@@ -47,6 +48,7 @@ export type ModelPriceCellOptions = {
 export function ModelPriceCell(props: {
   model: PricingModel
   options?: ModelPriceCellOptions
+  compact?: boolean
   showExpression?: boolean
 }) {
   const { t, i18n } = useTranslation()
@@ -232,7 +234,13 @@ export function ModelPriceCell(props: {
     }
   }
   return (
-    <span className='block w-full max-w-full min-w-0 space-y-1.5'>
+    <span
+      className={cn(
+        'block w-full max-w-full min-w-0 space-y-1.5',
+        props.compact &&
+          'sm:flex sm:flex-wrap sm:items-baseline sm:gap-x-3 sm:space-y-0'
+      )}
+    >
       <span
         className={metrics.length > 1 ? 'grid grid-cols-2 gap-x-4' : 'grid'}
       >

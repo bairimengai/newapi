@@ -232,58 +232,120 @@ describe('scoped health policy administration', () => {
     )
   })
 
-  it('enables only filtered automatic disables and reports partial outcomes', async () => {
-    const row = {
-      status: 'disabled',
-      auto_disabled: true,
+  it.each([
+    ['Enable', 'enable-auto', 'enabled', 'Enabled'],
+    ['Probe', 'probe-auto', 'queued', 'Probes queued'],
+  ])(
+    '%s targets only filtered automatic disables and reports partial outcomes',
+    async (action, endpoint, field, verb) => {
+      const row = {
+        status: 'disabled',
+        auto_disabled: true,
+        channel_id: 1,
+        model: 'm',
+        epoch: 3,
+        samples: 0,
+        failures: 0,
+        reason: '',
+        updated_at: 0,
+        next_probe: 0,
+        force_until: 0,
+      }
+      const data = [
+        { ...row, key: 'pick-first' },
+        { ...row, key: 'pick-stale' },
+        { ...row, key: 'pick-error' },
+        { ...row, key: 'other-auto' },
+        { ...row, key: 'pick-manual', auto_disabled: false },
+        { ...row, key: 'pick-available', status: 'available' },
+        { ...row, key: 'pick-legacy', auto_disabled: undefined },
+      ]
+      vi.spyOn(api, 'get').mockResolvedValue({ data: { success: true, data } })
+      const post = vi
+        .spyOn(api, 'post')
+        .mockResolvedValueOnce({
+          data: { success: true, data: { [field]: true } },
+        })
+        .mockResolvedValueOnce({
+          data: { success: true, data: { [field]: false } },
+        })
+        .mockRejectedValueOnce(new Error('offline'))
+      render(
+        <QueryClientProvider client={client()}>
+          <HealthPanel />
+        </QueryClientProvider>
+      )
+      const user = userEvent.setup()
+      await user.type(await screen.findByRole('textbox'), 'pick')
+      await user.click(
+        screen.getByRole('button', {
+          name: `${action} filtered auto-disabled items (3)`,
+        })
+      )
+      expect(
+        await screen.findByText(`${verb} 1, skipped 1, failed 1.`)
+      ).toBeVisible()
+      expect(post.mock.calls).toEqual(
+        ['pick-first', 'pick-stale', 'pick-error'].map((key) => [
+          `/api/line-manager/states/${endpoint}`,
+          { key, epoch: 3 },
+        ])
+      )
+    }
+  )
+
+  it('probes every disabled target across filters and only disables selected rows', async () => {
+    const data = [
+      { key: 'hidden-auto', status: 'disabled', auto_disabled: true },
+      { key: 'visible-manual', status: 'disabled', auto_disabled: false },
+      { key: 'visible-up', status: 'available' },
+      { key: 'visible-lower', status: 'deprioritized' },
+    ].map((row) => ({
+      ...row,
       channel_id: 1,
       model: 'm',
-      epoch: 3,
+      epoch: 7,
       samples: 0,
       failures: 0,
-      reason: '',
-      updated_at: 0,
-      next_probe: 0,
-      force_until: 0,
-    }
-    const data = [
-      { ...row, key: 'pick-first' },
-      { ...row, key: 'pick-stale' },
-      { ...row, key: 'pick-error' },
-      { ...row, key: 'other-auto' },
-      { ...row, key: 'pick-manual', auto_disabled: false },
-      { ...row, key: 'pick-available', status: 'available' },
-      { ...row, key: 'pick-legacy', auto_disabled: undefined },
-    ]
+    }))
     vi.spyOn(api, 'get').mockResolvedValue({ data: { success: true, data } })
     const post = vi
       .spyOn(api, 'post')
-      .mockResolvedValueOnce({
-        data: { success: true, data: { enabled: true } },
+      .mockResolvedValue({
+        data: { success: true, data: { queued: true, disabled: true } },
       })
-      .mockResolvedValueOnce({
-        data: { success: true, data: { enabled: false } },
-      })
-      .mockRejectedValueOnce(new Error('offline'))
     render(
       <QueryClientProvider client={client()}>
         <HealthPanel />
       </QueryClientProvider>
     )
     const user = userEvent.setup()
-    await user.type(await screen.findByRole('textbox'), 'pick')
+    await user.type(await screen.findByRole('textbox'), 'visible')
     await user.click(
-      screen.getByRole('button', {
-        name: 'Enable filtered auto-disabled items (3)',
-      })
+      screen.getByRole('button', { name: 'Probe all disabled targets (2)' })
     )
-    expect(
-      await screen.findByText('Enabled 1, skipped 1, failed 1.')
-    ).toBeVisible()
+    await screen.findByText('Probes queued 2, skipped 0, failed 0.')
     expect(post.mock.calls).toEqual(
-      ['pick-first', 'pick-stale', 'pick-error'].map((key) => [
-        '/api/line-manager/states/enable-auto',
-        { key, epoch: 3 },
+      ['hidden-auto', 'visible-manual'].map((key) => [
+        '/api/line-manager/states/probe-disabled',
+        { key, epoch: 7 },
+      ])
+    )
+    post.mockClear()
+    await user.click(
+      screen.getByRole('checkbox', { name: 'Select visible-up' })
+    )
+    await user.click(
+      screen.getByRole('checkbox', { name: 'Select visible-lower' })
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Disable selected (2)' })
+    )
+    await screen.findByText('Disabled 2, skipped 0, failed 0.')
+    expect(post.mock.calls).toEqual(
+      ['visible-up', 'visible-lower'].map((key) => [
+        '/api/line-manager/states/disable-selected',
+        { key, epoch: 7 },
       ])
     )
   })

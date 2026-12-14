@@ -101,7 +101,7 @@ func (m *Manager) syncClusterNativeHealth(state healthkit.State, allowManualEnab
 		} else if channel.Status != common.ChannelStatusEnabled && !owned {
 			return nil
 		}
-		written := beforeStatus != desired
+		written := beforeStatus != desired || (authoritative.Manual && owned && reason != fmt.Sprintf("%s%s:%d", nativeHealthOwner, state.Key, state.Epoch))
 		if written {
 			info["status_reason"] = fmt.Sprintf("%s%s:%d", nativeHealthOwner, state.Key, state.Epoch)
 			info["status_time"] = time.Now().Unix()

@@ -17,11 +17,13 @@ import (
 )
 
 type recoveryTarget struct {
-	LineID    string
-	Alias     string
-	ChannelID int
-	Model     string
-	Policy    EffectivePolicy
+	LineID      string
+	Alias       string
+	ChannelID   int
+	Model       string
+	Policy      EffectivePolicy
+	manualOwner string
+	recovering  bool
 }
 
 func (t recoveryTarget) key() string {
@@ -30,7 +32,8 @@ func (t recoveryTarget) key() string {
 func (t recoveryTarget) route() routekit.Target {
 	return routekit.Target{LineID: t.LineID, Alias: t.Alias, ChannelID: t.ChannelID, Model: t.Model}
 }
-func recoveryTargets(cfg Config, e HealthEntity) []recoveryTarget {
+func recoveryTargets(cfg Config, e HealthEntity, inspectDisabled ...bool) []recoveryTarget {
+	allowDisabled := len(inspectDisabled) > 0 && inspectDisabled[0] && e.Scope == "route_candidate"
 	unique := map[string]recoveryTarget{}
 	for _, line := range cfg.Routing.Lines {
 		if !line.Enabled || (e.LineID != "" && line.ID != e.LineID) {
@@ -46,7 +49,7 @@ func recoveryTargets(cfg Config, e HealthEntity) []recoveryTarget {
 					continue
 				}
 				for _, model := range ch.Models {
-					if !model.Enabled || (e.Model != "" && model.Name != e.Model) {
+					if (!model.Enabled && !allowDisabled) || (e.Model != "" && model.Name != e.Model) {
 						continue
 					}
 					t := recoveryTarget{LineID: line.ID, Alias: pool.Alias, ChannelID: ch.ID, Model: model.Name}
@@ -82,13 +85,16 @@ func recoveryPlan(targets []recoveryTarget) int {
 	}
 	return count
 }
-func probeNativeAllowed(id int) bool {
+func probeNativeAllowed(id int, manualOwner string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	channel := &model.Channel{}
 	err := model.DB.WithContext(ctx).First(channel, "id = ?", id).Error
-	if err != nil || channel.Status == common.ChannelStatusManuallyDisabled || channel.Key == "" {
+	if err != nil || channel.Key == "" {
 		return false
+	}
+	if channel.Status == common.ChannelStatusManuallyDisabled {
+		return manualOwner != "" && channel.GetOtherInfo()["status_reason"] == manualOwner
 	}
 	if channel.Status == common.ChannelStatusAutoDisabled {
 		reason, _ := channel.GetOtherInfo()["status_reason"].(string)
@@ -96,9 +102,61 @@ func probeNativeAllowed(id int) bool {
 	}
 	return channel.Status == common.ChannelStatusEnabled
 }
+
+// Seed explicitly scheduled candidates even before their first user request.
+func (m *Manager) seedConfiguredProbes(snapshot Snapshot) error {
+	m.mu.RLock()
+	done := m.probeSeedRevision == snapshot.Revision
+	m.mu.RUnlock()
+	if done {
+		return nil
+	}
+	end, err := m.beginHealthChange()
+	if err != nil {
+		return err
+	}
+	defer end()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.snapshot.Revision != snapshot.Revision {
+		return ErrConflict
+	}
+	var keys []string
+	for _, line := range snapshot.Config.Routing.Lines {
+		if !line.Enabled {
+			continue
+		}
+		for _, pool := range line.Pools {
+			for _, ch := range pool.Channels {
+				if !ch.Enabled {
+					continue
+				}
+				for _, mdl := range ch.Models {
+					e := HealthEntity{Scope: "route_candidate", LineID: line.ID, Alias: pool.Alias, ChannelID: ch.ID, Model: mdl.Name}
+					policy := snapshot.Config.PolicyFor(e.Target()).Recovery
+					if !mdl.Enabled || !policy.Enabled || policy.Mode == "" {
+						continue
+					}
+					m.healthEntities[e.Key()] = e
+					keys = append(keys, e.Key())
+				}
+			}
+		}
+	}
+	if len(keys) > 0 {
+		if err := m.ensureHealthLocked(keys, time.Now()); err != nil {
+			return err
+		}
+	}
+	m.probeSeedRevision = snapshot.Revision
+	return nil
+}
 func (m *Manager) runRecovery(ctx context.Context, probe func(context.Context, int, string) healthkit.Evidence) {
 	m.runProbeBatches(ctx, probe)
 	snapshot := m.Snapshot()
+	if !snapshot.Config.AutomaticProbesPaused && m.seedConfiguredProbes(snapshot) != nil {
+		return
+	}
 	// A force/enable/config edit can make an automatic yielded round obsolete
 	// while its entity is no longer visited by the disabled-state loop below.
 	if err := m.expireQueuedRecoveryTasks(snapshot.Revision); err != nil {
@@ -109,7 +167,13 @@ func (m *Manager) runRecovery(ctx context.Context, probe func(context.Context, i
 		if ctx.Err() != nil {
 			return
 		}
-		if record.Status != "disabled" && record.Status != "deprioritized" {
+		availableCheck := record.Status == "available" && record.Scope == "route_candidate"
+		if availableCheck {
+			policy := snapshot.Config.policyForEntity(HealthEntity{Scope: record.Scope, LineID: record.LineID, Alias: record.Alias, ChannelID: record.ChannelID, Model: record.Model})
+			if snapshot.Config.AutomaticProbesPaused || policy.Recovery.Mode == "" || !policy.Recovery.Enabled {
+				continue
+			}
+		} else if record.Status != "disabled" && record.Status != "deprioritized" {
 			continue
 		}
 		// A paused explicit batch must not be bypassed by the automatic worker.
@@ -155,7 +219,7 @@ func (m *Manager) runRecovery(ctx context.Context, probe func(context.Context, i
 		}
 		policy := snapshot.Config.policyForEntity(entity)
 		manual := record.NextProbe == -1 || task.Manual
-		if !manual && (!policy.Recovery.Enabled || !recoveryWindow(policy.Recovery, now)) {
+		if !manual && (snapshot.Config.AutomaticProbesPaused || !policy.Recovery.Enabled || !recoveryWindow(policy.Recovery, now)) {
 			m.mu.Unlock()
 			endHealth()
 			continue
@@ -166,7 +230,7 @@ func (m *Manager) runRecovery(ctx context.Context, probe func(context.Context, i
 			continue
 		}
 		state := m.engine.Snapshot(record.Key)
-		if state.Manual || state.Epoch != record.Epoch || m.snapshot.Revision != snapshot.Revision {
+		if state.Epoch != record.Epoch || m.snapshot.Revision != snapshot.Revision {
 			m.mu.Unlock()
 			endHealth()
 			continue
@@ -207,6 +271,9 @@ func (m *Manager) runRecovery(ctx context.Context, probe func(context.Context, i
 		targets := recoveryTargets(snapshot.Config, entity)
 		if !resuming {
 			task = ProbeTask{ControllerEpoch: m.currentControllerEpoch(), ID: fmt.Sprintf("probe-%d-%x", time.Now().UnixNano(), state.Epoch), Key: record.Key, Epoch: state.Epoch, Revision: snapshot.Revision, CreatedAt: now.Unix(), Status: "running", Mode: "recovery", Manual: manual, Planned: recoveryPlan(targets)}
+			if availableCheck {
+				task.Mode = "check"
+			}
 			if err := m.healthTransaction(func(tx *gorm.DB) error { return tx.Create(&task).Error }); err != nil {
 				common.SysError("line manager probe task: " + err.Error())
 				continue
@@ -221,7 +288,7 @@ func (m *Manager) runRecovery(ctx context.Context, probe func(context.Context, i
 
 func (m *Manager) expireQueuedRecoveryTasks(revision int64) error {
 	return m.healthTransaction(func(tx *gorm.DB) error {
-		valid := tx.Model(&StateRecord{}).Select("1").Where(clause.Eq{Column: clause.Column{Table: (StateRecord{}).TableName(), Name: "key"}, Value: clause.Column{Table: (ProbeTask{}).TableName(), Name: "key"}}).Where(clause.Eq{Column: clause.Column{Table: (StateRecord{}).TableName(), Name: "epoch"}, Value: clause.Column{Table: (ProbeTask{}).TableName(), Name: "epoch"}}).Where("status IN ?", []string{"disabled", "deprioritized"})
+		valid := tx.Model(&StateRecord{}).Select("1").Where(clause.Eq{Column: clause.Column{Table: (StateRecord{}).TableName(), Name: "key"}, Value: clause.Column{Table: (ProbeTask{}).TableName(), Name: "key"}}).Where(clause.Eq{Column: clause.Column{Table: (StateRecord{}).TableName(), Name: "epoch"}, Value: clause.Column{Table: (ProbeTask{}).TableName(), Name: "epoch"}}).Where("status IN ? OR (status = ? AND line_manager_probe_tasks.mode = ?)", []string{"disabled", "deprioritized"}, "available", "check")
 		var ids []string
 		if err := tx.Model(&ProbeTask{}).Where("batch_id = ? AND status = ?", "", "queued").Where("revision <> ? OR NOT EXISTS (?)", revision, valid).Order("id").Limit(500).Pluck("id", &ids).Error; err != nil {
 			return err
@@ -240,7 +307,7 @@ func (m *Manager) probeTargetBlockReason(parent HealthEntity, target recoveryTar
 	if target.ChannelID == 0 {
 		return "entry has no enabled candidate"
 	}
-	if !probeNativeAllowed(target.ChannelID) {
+	if !probeNativeAllowed(target.ChannelID, target.manualOwner) {
 		return "native channel unavailable or manually disabled"
 	}
 	m.mu.RLock()
@@ -257,6 +324,9 @@ func (m *Manager) probeHealthBlockReasonLocked(parent HealthEntity, target recov
 		}
 		state := m.engine.Snapshot(key)
 		if state.Manual {
+			if target.recovering {
+				continue // Each overlapping manual disable still needs its own successful probe.
+			}
 			return "target is manually disabled in another health scope"
 		}
 		if len(inspection) > 0 && inspection[0] {
@@ -336,7 +406,7 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 	for _, id := range recorded {
 		seen[id] = true
 	}
-	inspection := task.Mode == "inspection"
+	inspection := task.Mode == "inspection" || task.Mode == "check"
 	recovering := state.Phase == healthkit.Disabled || state.Phase == healthkit.Deprioritized
 	maxAttempts := 0
 	for _, target := range targets {
@@ -370,7 +440,7 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 			active := m.engine.Snapshot(entity.Key())
 			revision := m.snapshot.Revision
 			m.mu.RUnlock()
-			if active.Epoch != state.Epoch || active.Manual || revision != snapshot.Revision {
+			if active.Epoch != state.Epoch || revision != snapshot.Revision {
 				return "stale", "state epoch or configuration changed"
 			}
 			if !inspection && !recovering {
@@ -378,6 +448,18 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 			}
 			if !inspection && !manual && time.Now().Before(active.Since.Add(time.Duration(active.Rule.CooldownSeconds)*time.Second)) {
 				return "cooldown", "recovery cooldown has not elapsed"
+			}
+			if recovering {
+				target.recovering = true
+				m.mu.RLock()
+				channelKey := HealthEntity{Scope: "channel", ChannelID: target.ChannelID}.Key()
+				if _, exists := m.states[channelKey]; exists {
+					channelState := m.engine.Snapshot(channelKey)
+					if channelState.Manual {
+						target.manualOwner = fmt.Sprintf("%s%s:%d", nativeHealthOwner, channelKey, channelState.Epoch)
+					}
+				}
+				m.mu.RUnlock()
 			}
 			if reason := m.probeTargetBlockReason(entity, target, inspection && !recovering); reason != "" {
 				blockedReason = reason
@@ -398,7 +480,7 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 			}
 			actual++
 			p := snapshot.Config.Probes.normalized()
-			probeCtx, cancel := context.WithTimeout(ContextWithProbeLimits(ctx, ProbeLimits{MaxOutputTokens: p.MaxOutputTokens, InputTokenReserve: p.InputTokenReserve, ChannelFingerprint: reserved.CostChannelFingerprint}), time.Duration(target.Policy.Recovery.TimeoutSeconds)*time.Second)
+			probeCtx, cancel := context.WithTimeout(ContextWithProbeLimits(ctx, ProbeLimits{ManualChannelOwner: target.manualOwner, MaxOutputTokens: p.MaxOutputTokens, InputTokenReserve: p.InputTokenReserve, ChannelFingerprint: reserved.CostChannelFingerprint}), time.Duration(target.Policy.Recovery.TimeoutSeconds)*time.Second)
 			evidence := probe(probeCtx, target.ChannelID, target.Model)
 			cancel()
 			assessment := assessProbe(evidence, target.Policy.Quality.RequireText)
@@ -406,7 +488,7 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 				return "persistence_failed", "probe result unavailable; reservation retained"
 			}
 			task.NextRunAt = time.Now().Add(time.Duration(target.Policy.Recovery.ProbeIntervalMS) * time.Millisecond).UnixMilli()
-			if recovering && assessment.Outcome == healthkit.Success {
+			if recovering && task.Mode != "check" && !snapshot.Config.Maintenance && target.Policy.Recovery.Mode != "inspect" && !(inspection && target.Policy.Recovery.Mode != "") && (assessment.Outcome == healthkit.Success || target.Policy.Recovery.Mode == "restore") {
 				status, err := m.taskControl(ctx, *task)
 				if err != nil {
 					return "persistence_failed", "probe control state unavailable"
@@ -433,14 +515,19 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 					return "stale", reason
 				}
 				checkpoint := m.engine.SnapshotAll()
-				// Each confirmation is a fresh round: a legacy partial round or a
-				// success for another target cannot restore this entity.
+				// Unconfigured legacy targets retain their single-confirmation behavior.
+				roundID := reserved.ID
+				requirement := healthkit.RecoveryRequirement{Attempts: 1, Successes: 1}
+				if target.Policy.Recovery.Mode == "restore" {
+					roundID = task.ID + "/" + target.key()
+					requirement = healthkit.RecoveryRequirement{Attempts: target.Policy.Recovery.Attempts, Successes: target.Policy.Recovery.Successes, Consecutive: target.Policy.Recovery.Consecutive}
+				}
 				targetKey := target.key()
 				result, event, err := m.engine.Recover(entity.Key(), healthkit.Probe{
-					RoundID: reserved.ID, RequestID: reserved.ID, Epoch: state.Epoch,
+					AllowManualRecovery: state.Manual, RoundID: roundID, RequestID: reserved.ID, Epoch: state.Epoch,
 					At: time.Now(), Outcome: assessment.Outcome, BypassCooldown: manual,
 					CoverageTarget: targetKey, CoverageTargets: []string{targetKey},
-					Requirements: map[string]healthkit.RecoveryRequirement{targetKey: {Attempts: 1, Successes: 1}},
+					Requirements: map[string]healthkit.RecoveryRequirement{targetKey: requirement},
 				})
 				if err != nil {
 					m.mu.Unlock()
@@ -464,7 +551,7 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 					return "persistence_failed", "health result could not be committed"
 				}
 				if event != nil {
-					m.syncNativeHealth(result, false)
+					m.syncNativeHealth(result, state.Manual)
 				}
 				if result.Phase == healthkit.Available {
 					return "recovered", "probe confirmed an available candidate"
@@ -478,7 +565,7 @@ func (m *Manager) recoverTask(ctx context.Context, probe func(context.Context, i
 	if blockedReason != "" && actual == 0 {
 		return "blocked", blockedReason
 	}
-	if inspection && !recovering {
+	if inspection || snapshot.Config.Maintenance || snapshot.Config.policyForEntity(entity).Recovery.Mode == "inspect" {
 		return "completed", "inspection finished"
 	}
 	return "failed", "no eligible candidate returned a valid probe reply"

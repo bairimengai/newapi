@@ -314,6 +314,7 @@ func (m *Manager) refreshClusterConfig(ctx context.Context) error {
 		if err := common.UnmarshalJsonStr(string(head.Payload), &cfg); err != nil {
 			return err
 		}
+		cfg.normalizeModelHealth()
 		NormalizeNotificationSubscriptions(&cfg)
 		if err := cfg.Validate(); err != nil {
 			return err
@@ -321,6 +322,7 @@ func (m *Manager) refreshClusterConfig(ctx context.Context) error {
 		if err := m.router.Publish(cfg.Routing); err != nil {
 			return err
 		}
+		m.modelLimits = physicalLimits(cfg)
 		m.snapshot = Snapshot{Revision: head.Revision, Config: cfg}
 	}
 	return nil

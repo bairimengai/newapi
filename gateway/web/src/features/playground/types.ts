@@ -141,6 +141,7 @@ export interface ParameterEnabled {
 
 // Model and group options
 export interface ModelOption {
+  kind?: 'alias' | 'real'
   label: string
   value: string
 }

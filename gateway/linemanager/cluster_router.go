@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -149,6 +150,11 @@ type ClusterAdmission struct {
 	ID        string `gorm:"primaryKey;size:100"`
 	Cluster   string `gorm:"size:100;index"`
 	ChannelID int    `gorm:"index"`
+	Model     string
+	MixLine   string
+	MixAlias  string
+	MixGroup  string
+	QueueKey  string `gorm:"size:64;index"`
 	State     string `gorm:"size:20;index"`
 	ExpiresAt int64  `gorm:"index"`
 	CreatedAt int64
@@ -157,8 +163,46 @@ type ClusterAdmission struct {
 func (ClusterAdmission) TableName() string { return "line_manager_cluster_admissions" }
 
 func (m *Manager) acquireSharedAdmission(ctx context.Context, channel int, cfg ExecutionConfig) (func(), error) {
-	if !m.clustered() {
-		return m.execution.acquire(ctx, channel, cfg, false)
+	_, release, err := m.reserveAdmission(ctx, []routekit.Target{{ChannelID: channel}}, cfg, false)
+	return release, err
+}
+
+// Lock physical channels in a stable order, also serializing waiters that
+// share a logical group even when their eligible physical targets differ.
+func (m *Manager) admissionLocks(ctx context.Context, channels []int, groupKey string) ([]*ClusterLease, error) {
+	names := make([]string, 0, len(channels)+1)
+	for _, id := range channels {
+		names = append(names, fmt.Sprintf("admission/%d", id))
+	}
+	if groupKey != "" {
+		names = append(names, "admission-group/"+groupKey)
+	}
+	slices.Sort(names)
+	leases := make([]*ClusterLease, 0, len(names))
+	for _, name := range names {
+		lease, err := m.acquireClusterLease(ctx, name, 10*time.Second)
+		if err != nil {
+			for _, l := range leases {
+				m.releaseClusterLease(l)
+			}
+			return nil, err
+		}
+		leases = append(leases, lease)
+	}
+	return leases, nil
+}
+
+func (m *Manager) reserveCluster(ctx context.Context, targets []routekit.Target, cfg ExecutionConfig) (chosen routekit.Target, release func(), failure error) {
+	preferred := targets[0]
+	channels := make([]int, 0, len(targets))
+	for _, t := range targets {
+		if !slices.Contains(channels, t.ChannelID) {
+			channels = append(channels, t.ChannelID)
+		}
+	}
+	queueKey := ""
+	if preferred.MixGroup != "" {
+		queueKey = clusterKey(preferred.LineID, preferred.Alias, preferred.MixGroup)
 	}
 	id := common.NewRequestId()
 	queued := false
@@ -174,24 +218,24 @@ func (m *Manager) acquireSharedAdmission(ctx context.Context, channel int, cfg E
 		acquired := false
 		if queued && time.Now().After(queueDeadline) {
 			clean()
-			return nil, errors.New("shared channel admission queue timed out")
+			return chosen, nil, errors.New("shared channel admission queue timed out")
 		}
 		lockDeadline := time.Now().Add(3 * time.Second)
 		if queued {
 			lockDeadline = minTime(lockDeadline, queueDeadline)
 		}
 		lockCtx, cancel := context.WithDeadline(ctx, lockDeadline)
-		lease, err := m.acquireClusterLease(lockCtx, fmt.Sprintf("admission/%d", channel), 10*time.Second)
+		leases, err := m.admissionLocks(lockCtx, channels, queueKey)
 		cancel()
 		if err != nil {
 			clean()
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return chosen, nil, ctx.Err()
 			}
 			if queued && !time.Now().Before(queueDeadline) {
-				return nil, errors.New("shared channel admission queue timed out")
+				return chosen, nil, errors.New("shared channel admission queue timed out")
 			}
-			return nil, err
+			return chosen, nil, err
 		}
 		nextQueued, nextQueueDeadline := queued, queueDeadline
 		transactionCtx := ctx
@@ -207,17 +251,30 @@ func (m *Manager) acquireSharedAdmission(ctx context.Context, channel int, cfg E
 			if queued && time.Now().After(queueDeadline) {
 				return errors.New("shared channel admission queue timed out")
 			}
-			if err := fenceLease(tx, lease); err != nil {
-				return err
+			for _, lease := range leases {
+				if err := fenceLease(tx, lease); err != nil {
+					return err
+				}
 			}
 			now, err := databaseMillis(tx)
 			if err != nil {
 				return err
 			}
-			base := func() *gorm.DB {
-				return tx.Model(&ClusterAdmission{}).Where("cluster = ? AND channel_id = ?", m.cluster.namespace, channel)
+			base := func() *gorm.DB { return tx.Model(&ClusterAdmission{}).Where("cluster = ?", m.cluster.namespace) }
+			queue := func() *gorm.DB {
+				q := base().Where("state = ?", "queued")
+				if queueKey != "" {
+					return q.Where("queue_key = ?", queueKey)
+				}
+				return q.Where("channel_id = ?", preferred.ChannelID)
 			}
-			if err := base().Where("expires_at <= ?", now).Delete(&ClusterAdmission{}).Error; err != nil {
+			expired := base().Where("expires_at <= ?", now)
+			if queueKey != "" {
+				expired = expired.Where("channel_id IN ? OR queue_key = ?", channels, queueKey)
+			} else {
+				expired = expired.Where("channel_id IN ?", channels)
+			}
+			if err := expired.Delete(&ClusterAdmission{}).Error; err != nil {
 				return err
 			}
 			if queued {
@@ -229,51 +286,71 @@ func (m *Manager) acquireSharedAdmission(ctx context.Context, channel int, cfg E
 					return errors.New("shared channel admission queue reservation expired")
 				}
 			}
-			var active, waiting int64
-			if err := base().Where("state = ?", "active").Count(&active).Error; err != nil {
+			var waiting int64
+			if err := queue().Count(&waiting).Error; err != nil {
 				return err
 			}
-			if err := base().Where("state = ?", "queued").Count(&waiting).Error; err != nil {
-				return err
-			}
-			// FIFO admission among queued callers, ordered by database time and ID.
 			first := ""
 			if waiting > 0 {
 				var row ClusterAdmission
-				if err := base().Where("state = ?", "queued").Order("created_at, id").First(&row).Error; err != nil {
+				if err := queue().Order("created_at,id").First(&row).Error; err != nil {
 					return err
 				}
 				first = row.ID
 			}
-			if (cfg.MaxInflightPerChannel == 0 || active < int64(cfg.MaxInflightPerChannel)) && (first == "" || first == id) {
-				deadline, hasDeadline := ctx.Deadline()
-				if !hasDeadline {
-					return errors.New("shared admission requires the line request deadline")
+			if first == "" || first == id {
+				var counts []struct {
+					ChannelID int
+					Model     string
+					N         int64
 				}
-				ttl := time.Until(deadline)
-				if ttl <= 0 {
-					return context.DeadlineExceeded
-				}
-				row := ClusterAdmission{ID: id, Cluster: m.cluster.namespace, ChannelID: channel, State: "active", CreatedAt: now, ExpiresAt: now + ttl.Milliseconds()}
-				if queued {
-					updated := tx.Model(&ClusterAdmission{}).Where("id = ? AND state = ?", id, "queued").Updates(map[string]any{"state": row.State, "created_at": row.CreatedAt, "expires_at": row.ExpiresAt})
-					if updated.Error != nil {
-						return updated.Error
-					}
-					if updated.RowsAffected != 1 {
-						return ErrConflict
-					}
-				} else if err := tx.Create(&row).Error; err != nil {
+				if err := base().Where("channel_id IN ? AND state = ?", channels, "active").Select("channel_id, COALESCE(model,'') AS model, COUNT(*) AS n").Group("channel_id,model").Scan(&counts).Error; err != nil {
 					return err
 				}
-				acquired = true
-				return nil
+				byChannel := map[int]int64{}
+				byModel := map[admissionModel]int64{}
+				for _, c := range counts {
+					byChannel[c.ChannelID] += c.N
+					byModel[admissionModel{c.ChannelID, c.Model}] += c.N
+				}
+				for _, t := range targets {
+					if cfg.MaxInflightPerChannel > 0 && byChannel[t.ChannelID] >= int64(cfg.MaxInflightPerChannel) || t.MaxInflight > 0 && byModel[modelOf(t)] >= int64(t.MaxInflight) {
+						continue
+					}
+					chosen = t
+					deadline, hasDeadline := ctx.Deadline()
+					if !hasDeadline {
+						return errors.New("shared admission requires the line request deadline")
+					}
+					ttl := time.Until(deadline)
+					if ttl <= 0 {
+						return context.DeadlineExceeded
+					}
+					row := ClusterAdmission{ID: id, Cluster: m.cluster.namespace, ChannelID: chosen.ChannelID, Model: chosen.Model, MixLine: preferred.LineID, MixAlias: preferred.Alias, MixGroup: preferred.MixGroup, State: "active", CreatedAt: now, ExpiresAt: now + ttl.Milliseconds()}
+					if queued {
+						updated := tx.Model(&ClusterAdmission{}).Where("id = ? AND state = ?", id, "queued").Updates(map[string]any{"channel_id": row.ChannelID, "model": row.Model, "state": row.State, "created_at": row.CreatedAt, "expires_at": row.ExpiresAt})
+						if updated.Error != nil {
+							return updated.Error
+						}
+						if updated.RowsAffected != 1 {
+							return ErrConflict
+						}
+					} else if err := tx.Create(&row).Error; err != nil {
+						return err
+					}
+					acquired = true
+					return nil
+				}
 			}
 			if !queued {
-				if waiting >= int64(cfg.MaxQueuedPerChannel) {
+				if waiting >= int64(admissionQueueLimit(cfg, queueKey != "")) {
 					return errors.New("shared channel concurrency and queue capacity exhausted")
 				}
-				row := ClusterAdmission{ID: id, Cluster: m.cluster.namespace, ChannelID: channel, State: "queued", CreatedAt: now, ExpiresAt: now + int64(cfg.normalized().QueueTimeoutMS)}
+				queueChannel := preferred.ChannelID
+				if queueKey != "" {
+					queueChannel = 0
+				}
+				row := ClusterAdmission{ID: id, Cluster: m.cluster.namespace, ChannelID: queueChannel, QueueKey: queueKey, MixLine: preferred.LineID, MixAlias: preferred.Alias, MixGroup: preferred.MixGroup, State: "queued", CreatedAt: now, ExpiresAt: now + int64(cfg.normalized().QueueTimeoutMS)}
 				if err := tx.Create(&row).Error; err != nil {
 					return err
 				}
@@ -283,29 +360,31 @@ func (m *Manager) acquireSharedAdmission(ctx context.Context, channel int, cfg E
 			return nil
 		})
 		transactionCancel()
-		m.releaseClusterLease(lease)
+		for _, lease := range leases {
+			m.releaseClusterLease(lease)
+		}
 		if err != nil {
 			clean()
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return chosen, nil, ctx.Err()
 			}
 			if queued && !time.Now().Before(queueDeadline) {
-				return nil, errors.New("shared channel admission queue timed out")
+				return chosen, nil, errors.New("shared channel admission queue timed out")
 			}
-			return nil, err
+			return chosen, nil, err
 		}
 		queued, queueDeadline = nextQueued, nextQueueDeadline
 		if acquired {
-			return clean, nil
+			return chosen, clean, nil
 		}
 		if time.Now().After(queueDeadline) {
 			clean()
-			return nil, errors.New("shared channel admission queue timed out")
+			return chosen, nil, errors.New("shared channel admission queue timed out")
 		}
 		select {
 		case <-ctx.Done():
 			clean()
-			return nil, ctx.Err()
+			return chosen, nil, ctx.Err()
 		case <-time.After(25 * time.Millisecond):
 		}
 	}

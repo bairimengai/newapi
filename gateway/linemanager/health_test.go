@@ -170,7 +170,10 @@ func TestManualProbeWorksWithAutomaticRecoveryOff(t *testing.T) {
 	assert.Equal(t, 1, calls)
 	assert.Equal(t, "available", m.states["model:1:m"].Status)
 	require.NoError(t, m.Action("model:1:m", "disable", 0, "manual"))
-	require.Error(t, m.Action("model:1:m", "probe", 0, "must reject"))
+	require.NoError(t, m.applyHealthAction("model:1:m", "probe_disabled", 0, "probe all", m.states["model:1:m"].Epoch))
+	runRecoveryFixtureUntilIdle(t, m, func(context.Context, int, string) healthkit.Evidence { return oneTokenProbeReply() })
+	require.Equal(t, "available", m.states["model:1:m"].Status)
+	require.False(t, m.engine.Snapshot("model:1:m").Manual)
 }
 
 func TestLayeredPoliciesKeepSharedChannelAndOtherLinesIndependent(t *testing.T) {
@@ -259,19 +262,20 @@ func TestLocalCandidateFailureDoesNotImplicitlyStopAliasOrLine(t *testing.T) {
 	lineKey := HealthEntity{Scope: "route_line", LineID: a.LineID}.Key()
 	assert.Equal(t, "available", m.states[lineKey].Status)
 	assert.Zero(t, m.states[lineKey].Samples)
-	// A deliberate line-level rule does have line-wide consequences, and its
-	// activation starts a new epoch even when its values equal inherited values.
-	before := m.states[lineKey].Epoch
+	// Legacy clients can submit an explicit line or channel penalty. A failed
+	// candidate must still leave the other channel for the same alias eligible.
 	cfg = m.Snapshot().Config
 	h := cfg.Health
+	h.Scope = "both"
 	cfg.Policies.Overrides = []PolicyOverride{{Scope: "line", LineID: a.LineID, Health: &h}}
-	_, err = m.Publish(m.Snapshot().Revision, cfg, 1, "explicit line penalty")
+	saved, err := m.Publish(m.Snapshot().Revision, cfg, 1, "legacy scope")
 	require.NoError(t, err)
-	epochs := m.Epochs(b)
-	assert.Greater(t, epochs[lineKey], before)
-	m.ObserveRequest("explicit-line-fails", []Attempt{{LineID: b.LineID, Alias: b.Alias, ChannelID: 1, Model: "m", Quality: "failure"}}, epochs, m.Snapshot().Config)
-	assert.Equal(t, "disabled", m.states[lineKey].Status)
-	assert.False(t, m.EligibleState(alternate))
+	assert.True(t, saved.Config.Policies.Overrides[0].CandidateHealthOnly)
+	assert.Equal(t, "model", saved.Config.Policies.Overrides[0].Health.Scope)
+	m.ObserveRequest("candidate-fails", []Attempt{{LineID: b.LineID, Alias: b.Alias, ChannelID: 1, Model: "m", Quality: "failure"}}, m.Epochs(b), saved.Config)
+	assert.False(t, m.EligibleState(b))
+	assert.True(t, m.EligibleState(alternate))
+	assert.Equal(t, "available", m.states[lineKey].Status)
 }
 
 func TestProbeReservationsSurviveRestartAndDoNotOversubscribe(t *testing.T) {
@@ -409,6 +413,99 @@ func runProbeBatchFixtureUntilIdle(t *testing.T, m *Manager, probe func(context.
 		}
 	}
 	t.Fatal("small batch fixture did not finish within its bounded probe plan")
+}
+
+func TestPausedAutomaticProbesAllowExplicitDisabledProbe(t *testing.T) {
+	m, line := recoveryFixture(t, "")
+	cfg := m.Snapshot().Config
+	cfg.AutomaticProbesPaused = true
+	cfg.Recovery.Enabled = true
+	zero := 0
+	cfg.Recovery.CooldownSeconds = &zero
+	_, err := m.Publish(m.Snapshot().Revision, cfg, 1, "pause scheduled recovery")
+	require.NoError(t, err)
+	for _, target := range recoveryTargets(cfg, line) {
+		m.Epochs(target.route())
+	}
+	target := HealthEntity{Scope: "route_candidate", LineID: "main", Alias: "b", ChannelID: 3, Model: "m"}
+	penalizeRecoveryEntity(t, m, target)
+	calls := 0
+	probe := func(context.Context, int, string) healthkit.Evidence {
+		calls++
+		return oneTokenProbeReply()
+	}
+	m.runRecovery(context.Background(), probe)
+	require.Zero(t, calls)
+	epoch := m.states[target.Key()].Epoch
+	require.ErrorIs(t, m.applyHealthAction(target.Key(), "probe_auto", 0, "test", epoch+1), errAutoEnableSkipped)
+	require.NoError(t, m.applyHealthAction(target.Key(), "probe_auto", 0, "test", epoch))
+	m.runRecovery(context.Background(), probe)
+	require.Equal(t, 1, calls)
+	require.Equal(t, "available", m.states[target.Key()].Status)
+	cfg.AutomaticProbesPaused = false
+	_, err = m.Publish(m.Snapshot().Revision, cfg, 1, "resume scheduled recovery")
+	require.NoError(t, err)
+	next := HealthEntity{Scope: "route_candidate", LineID: "main", Alias: "a", ChannelID: 1, Model: "m"}
+	m.Epochs(routekit.Target{LineID: next.LineID, Alias: next.Alias, ChannelID: next.ChannelID, Model: next.Model})
+	penalizeRecoveryEntity(t, m, next)
+	m.runRecovery(context.Background(), probe)
+	require.Equal(t, 2, calls)
+	require.Equal(t, "available", m.states[next.Key()].Status)
+}
+
+func TestScheduledRecoveryOfSelectedManualDisables(t *testing.T) {
+	m, line := recoveryFixture(t, "")
+	cfg := m.Snapshot().Config
+	cfg.Recovery.Enabled = true
+	zero := 0
+	cfg.Recovery.CooldownSeconds = &zero
+	_, err := m.Publish(m.Snapshot().Revision, cfg, 1, "schedule")
+	require.NoError(t, err)
+	for _, target := range recoveryTargets(cfg, line) {
+		m.Epochs(target.route())
+	}
+	keys := []string{"channel:1", "model:1:m"}
+	for _, key := range keys {
+		require.NoError(t, m.Action(key, "enable", 0, "initialize observed state"))
+		epoch := m.states[key].Epoch
+		require.ErrorIs(t, m.applyHealthAction(key, "disable_selected", 0, "test", epoch+1), errAutoEnableSkipped)
+		require.NoError(t, m.applyHealthAction(key, "disable_selected", 0, "test", epoch))
+		require.True(t, m.engine.Snapshot(key).Manual)
+	}
+	calls := 0
+	runRecoveryFixtureUntilIdle(t, m, func(context.Context, int, string) healthkit.Evidence {
+		calls++
+		return oneTokenProbeReply()
+	})
+	require.Equal(t, len(keys), calls)
+	for _, key := range keys {
+		require.Equal(t, healthkit.Available, m.engine.Snapshot(key).Phase)
+	}
+	var channel model.Channel
+	require.NoError(t, m.db.First(&channel, 1).Error)
+	require.Equal(t, common.ChannelStatusEnabled, channel.Status)
+}
+
+func TestManualProbeFailureKeepsTargetDisabled(t *testing.T) {
+	m, _ := recoveryFixture(t, "")
+	key := "model:1:m"
+	require.NoError(t, m.Action(key, "disable", 0, "manual"))
+	probe := func(evidence healthkit.Evidence) int {
+		t.Helper()
+		require.NoError(t, m.applyHealthAction(key, "probe_disabled", 0, "explicit", m.states[key].Epoch))
+		calls := 0
+		runRecoveryFixtureUntilIdle(t, m, func(context.Context, int, string) healthkit.Evidence {
+			calls++
+			return evidence
+		})
+		return calls
+	}
+	require.Positive(t, probe(healthkit.Evidence{Completed: true}))
+	require.True(t, m.engine.Snapshot(key).Manual)
+	require.Equal(t, healthkit.Disabled, m.engine.Snapshot(key).Phase)
+	require.NoError(t, m.db.Model(&model.Channel{}).Where("id = ?", 1).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	require.Zero(t, probe(oneTokenProbeReply()))
+	require.True(t, m.engine.Snapshot(key).Manual)
 }
 
 func TestProbeSlicesGiveAutomaticRecoveryATurnAndResumeAfterRestart(t *testing.T) {
@@ -678,7 +775,9 @@ func TestInspectionInFlightCannotUndoManualDisable(t *testing.T) {
 	assert.Equal(t, healthkit.Disabled, state.Phase)
 	input.RequestID = "manually-disabled"
 	_, _, err = m.createProbeBatch(input, 1)
-	require.Error(t, err)
+	require.NoError(t, err)
+	runProbeBatchFixtureUntilIdle(t, m, func(context.Context, int, string) healthkit.Evidence { return oneTokenProbeReply() })
+	require.Equal(t, healthkit.Available, m.engine.Snapshot(target.Key()).Phase)
 }
 
 func TestRecoveryEmptyAliasAndCooldownConfiguration(t *testing.T) {

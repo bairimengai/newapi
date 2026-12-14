@@ -155,18 +155,20 @@ func (Trace) TableName() string       { return "line_manager_traces" }
 func (Incident) TableName() string    { return "line_manager_incidents" }
 
 type Manager struct {
-	cluster        *clusterRuntime
-	execution      executionControl
-	maintenanceMu  sync.Mutex
-	mu             sync.RWMutex
-	db             *gorm.DB
-	snapshot       Snapshot
-	router         *routekit.Router
-	states         map[string]StateRecord
-	engine         *healthkit.Engine
-	healthEntities map[string]HealthEntity
-	workerRunning  bool
-	stop           chan struct{}
+	cluster           *clusterRuntime
+	execution         executionControl
+	modelLimits       map[admissionModel]int
+	maintenanceMu     sync.Mutex
+	mu                sync.RWMutex
+	db                *gorm.DB
+	snapshot          Snapshot
+	router            *routekit.Router
+	states            map[string]StateRecord
+	engine            *healthkit.Engine
+	healthEntities    map[string]HealthEntity
+	probeSeedRevision int64
+	workerRunning     bool
+	stop              chan struct{}
 }
 
 var Default *Manager
@@ -187,7 +189,7 @@ func Migrate(db *gorm.DB) error {
 	// would merge model:1:abc with model:1:ABC and corrupt persisted health state.
 	// PostgreSQL and SQLite already compare these text primary keys exactly.
 	if db.Dialector.Name() == "mysql" {
-		for _, table := range []string{"line_manager_states", "line_manager_traces", "line_manager_attempts"} {
+		for _, table := range []string{"line_manager_states", "line_manager_traces", "line_manager_attempts", "line_manager_cluster_admissions"} {
 			var collation string
 			if err := db.Raw("SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?", table).Scan(&collation).Error; err != nil {
 				return err
@@ -223,6 +225,7 @@ func Open(db *gorm.DB) (*Manager, error) {
 	if err = common.UnmarshalJsonStr(string(head.Payload), &cfg); err != nil {
 		return nil, err
 	}
+	cfg.normalizeModelHealth()
 	NormalizeNotificationSubscriptions(&cfg)
 	if err = cfg.Validate(); err != nil {
 		return nil, err
@@ -231,7 +234,7 @@ func Open(db *gorm.DB) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{db: db, snapshot: Snapshot{Revision: head.Revision, Config: cfg}, router: r, states: map[string]StateRecord{}, stop: make(chan struct{})}
+	m := &Manager{db: db, modelLimits: physicalLimits(cfg), snapshot: Snapshot{Revision: head.Revision, Config: cfg}, router: r, states: map[string]StateRecord{}, stop: make(chan struct{})}
 	if err = m.initCluster(); err != nil {
 		return nil, err
 	}
@@ -268,13 +271,31 @@ func Open(db *gorm.DB) (*Manager, error) {
 	}
 	return m, nil
 }
+func (m *Manager) InMaintenance() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.snapshot.Config.Maintenance
+}
+
 func (m *Manager) Snapshot() Snapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return Snapshot{Revision: m.snapshot.Revision, Config: cloneConfig(m.snapshot.Config)}
 }
 func (m *Manager) Publish(expected int64, cfg Config, actor int, note string) (Snapshot, error) {
-	if m.clustered() {
+	return m.publish(expected, cfg, actor, note, false)
+}
+func (m *Manager) publish(expected int64, cfg Config, actor int, note string, quick bool, edits ...candidateEdit) (Snapshot, error) {
+	if len(edits) > 0 && !quick {
+		return Snapshot{}, errors.New("candidate changes require quick publish")
+	}
+	if quick {
+		end, err := m.beginHealthChange()
+		if err != nil {
+			return Snapshot{}, err
+		}
+		defer end()
+	} else if m.clustered() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err := m.refreshClusterConfig(ctx)
 		cancel()
@@ -282,6 +303,7 @@ func (m *Manager) Publish(expected int64, cfg Config, actor int, note string) (S
 			return Snapshot{}, err
 		}
 	}
+	cfg.normalizeModelHealth()
 	NormalizeNotificationSubscriptions(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return Snapshot{}, err
@@ -300,7 +322,7 @@ func (m *Manager) Publish(expected int64, cfg Config, actor int, note string) (S
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err = m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	save := func(tx *gorm.DB) error {
 		result := tx.Model(&ConfigHead{}).Where("id = ? AND revision = ?", 1, expected).Updates(map[string]any{"revision": expected + 1, "payload": string(payload)})
 		if result.Error != nil {
 			return result.Error
@@ -308,8 +330,22 @@ func (m *Manager) Publish(expected int64, cfg Config, actor int, note string) (S
 		if result.RowsAffected != 1 {
 			return ErrConflict
 		}
+		if m == Default {
+			if err := validateNewAliases(tx, m.snapshot.Config.Routing, cfg.Routing); err != nil {
+				return err
+			}
+		}
 		return tx.Create(&Version{ID: expected + 1, CreatedAt: time.Now().Unix(), ActorID: actor, Note: note, Payload: LargeText(payload)}).Error
-	})
+	}
+	var promoted []HealthEntity
+	if quick {
+		promoted = quickPromotions(m.snapshot.Config, cfg)
+	}
+	if len(promoted) > 0 || len(edits) > 0 {
+		err = m.commitQuickLocked(cfg, promoted, actor, save, edits)
+	} else {
+		err = m.db.WithContext(ctx).Transaction(save)
+	}
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -317,6 +353,7 @@ func (m *Manager) Publish(expected int64, cfg Config, actor int, note string) (S
 	if err = m.router.Publish(cfg.Routing); err != nil {
 		return Snapshot{}, err
 	}
+	m.modelLimits = physicalLimits(cfg)
 	m.snapshot = Snapshot{Revision: expected + 1, Config: cloneConfig(cfg)}
 	return Snapshot{Revision: expected + 1, Config: cloneConfig(cfg)}, nil
 }

@@ -11,9 +11,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"mime/quotedprintable"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"net/textproto"
 	"regexp"
 	"strings"
@@ -696,7 +698,19 @@ func TestSecurityAccountMailsFollowTheOwnersLanguage(t *testing.T) {
 	mails := func(receiver string) string {
 		mailbox.mutex.Lock()
 		defer mailbox.mutex.Unlock()
-		return strings.Join(mailbox.mail[receiver], "\n")
+		var bodies []string
+		for _, raw := range mailbox.mail[receiver] {
+			message, err := mail.ReadMessage(strings.NewReader(raw))
+			require.NoError(t, err)
+			body := message.Body
+			if strings.EqualFold(message.Header.Get("Content-Transfer-Encoding"), "quoted-printable") {
+				body = quotedprintable.NewReader(body)
+			}
+			decoded, err := io.ReadAll(body)
+			require.NoError(t, err)
+			bodies = append(bodies, string(decoded))
+		}
+		return strings.Join(bodies, "\n")
 	}
 	saveLanguage := func(language string) {
 		setting, err := common.Marshal(dto.UserSetting{Language: language})

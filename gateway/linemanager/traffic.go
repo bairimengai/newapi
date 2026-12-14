@@ -52,6 +52,9 @@ func (m *Manager) traffic(ctx context.Context) (trafficSnapshot, error) {
 				result.Channels = append(result.Channels, channelTraffic{ChannelID: id, Inflight: int64(slots.active), Queued: int64(slots.queued)})
 			}
 		}
+		for _, g := range x.groups {
+			result.Queued += int64(len(g.waiting))
+		}
 		x.mu.Unlock()
 		slices.SortFunc(result.Channels, func(a, b channelTraffic) int { return cmp.Compare(a.ChannelID, b.ChannelID) })
 	}
@@ -59,6 +62,7 @@ func (m *Manager) traffic(ctx context.Context) (trafficSnapshot, error) {
 		result.Inflight += ch.Inflight
 		result.Queued += ch.Queued
 	}
+	result.Channels = slices.DeleteFunc(result.Channels, func(ch channelTraffic) bool { return ch.ChannelID == 0 })
 	if err := db.Model(&Trace{}).Where("created_at > ? AND created_at <= ?", now-60, now).Count(&result.RequestsLastMinute).Error; err != nil {
 		return trafficSnapshot{}, err
 	}

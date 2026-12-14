@@ -55,7 +55,9 @@ export async function getUserModels(group: string): Promise<ModelOption[]> {
     return []
   }
 
+  const aliases = new Set<string>(data.aliases ?? [])
   return data.data.map((model: string) => ({
+    kind: aliases.has(model) ? 'alias' : 'real',
     label: model,
     value: model,
   }))

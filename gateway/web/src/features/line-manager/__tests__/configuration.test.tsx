@@ -20,14 +20,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
-import { FormProvider, useForm } from 'react-hook-form'
 import { describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
 import { ConfigEditor } from '../components/config-editor'
 import { StringListInput } from '../components/config-fields'
-import { LineEditor } from '../components/line-editor'
 import { configSchema, type Config } from '../types'
 
 function configFixture(): Config {
@@ -114,7 +112,7 @@ const nativeChannels = [
 ]
 
 describe('line configuration editing', () => {
-  it('keeps a removed line binding visible as a missing reference instead of showing native routing', async () => {
+  it('creates the first alias without a line or bindings and guards against name collisions', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
@@ -122,64 +120,31 @@ describe('line configuration editing', () => {
     render(
       <QueryClientProvider client={client}>
         <ConfigEditor
-          snapshot={{ revision: 7, config: configFixture() }}
+          compact
+          snapshot={{
+            revision: 7,
+            config: {
+              ...configFixture(),
+              routing: { lines: [], bindings: {} },
+            },
+          }}
           channels={nativeChannels}
           onSaved={vi.fn()}
         />
       </QueryClientProvider>
     )
-    await user.click(screen.getByRole('button', { name: 'Remove line' }))
-    await user.click(screen.getByRole('tab', { name: 'Bindings' }))
-    expect(screen.getByLabelText('Global default line')).toHaveValue('daily')
     expect(
-      screen.getByRole('option', { name: 'daily (Missing line)' })
-    ).toBeInTheDocument()
+      screen.queryByRole('tab', { name: 'Bindings' })
+    ).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Add model alias' }))
+    const input = screen.getByLabelText('Public model alias')
+    await user.type(input, 'model-one{Enter}')
+    expect(screen.getByRole('alert')).toHaveTextContent('Model alias conflicts')
+    await user.clear(input)
+    await user.type(input, 'new-entry{Enter}')
+    expect(screen.getByRole('heading', { name: 'new-entry' })).toBeVisible()
+    expect(screen.getByLabelText('Add channel to pool')).toBeVisible()
     client.clear()
-  })
-  it('moves explicitly selected upstream models without changing the alias or retry budget', async () => {
-    const onSubmit = vi.fn()
-    function Harness() {
-      const form = useForm<Config>({ defaultValues: configFixture() })
-      return (
-        <FormProvider {...form}>
-          <form onSubmit={form.handleSubmit(onSubmit)}>
-            <LineEditor channels={nativeChannels} />
-            <button type='submit'>Submit test form</button>
-          </form>
-        </FormProvider>
-      )
-    }
-    const user = userEvent.setup()
-    render(<Harness />)
-    const skipFailed = screen.getByRole('checkbox', {
-      name: 'Skip failed models across channels for this request',
-    })
-    expect(skipFailed).not.toBeChecked()
-    await user.click(skipFailed)
-    expect(
-      screen.getAllByRole('button', { name: 'Move model up' })[0]
-    ).toBeDisabled()
-    await user.click(
-      screen.getAllByRole('button', { name: 'Move model down' })[0]
-    )
-    expect(
-      screen
-        .getAllByLabelText('Upstream model name')
-        .map((element) => (element as HTMLInputElement).value)
-    ).toEqual(['model-two', 'model-one'])
-    await user.click(screen.getByRole('button', { name: 'Submit test form' }))
-    await waitFor(() => expect(onSubmit).toHaveBeenCalled())
-    const submitted = onSubmit.mock.calls[0][0] as Config
-    expect(configSchema.parse(submitted).routing.lines[0].skip_failed_models).toBe(
-      true
-    )
-    expect(submitted.routing.lines[0].pools[0].alias).toBe('a')
-    expect(
-      submitted.routing.lines[0].pools[0].channels[0].models.map(
-        (model) => model.name
-      )
-    ).toEqual(['model-two', 'model-one'])
-    expect(submitted.routing.lines[0].budget.total).toBe(6)
   })
 
   it('keeps the separator while typing several email recipients and normalizes on blur', async () => {
@@ -263,16 +228,14 @@ describe('line configuration editing', () => {
         />
       </QueryClientProvider>
     )
-    await user.clear(screen.getByLabelText('Public model alias'))
-    await user.type(
-      screen.getByLabelText('Public model alias'),
-      'editing-alias'
+    const threshold = screen.getByLabelText('Minimum samples')
+    await user.clear(threshold)
+    await user.type(threshold, '25')
+    await user.click(screen.getByRole('tab', { name: 'Real models' }))
+    await user.click(
+      screen.getByRole('tab', { name: 'Health and recovery policies' })
     )
-    await user.click(screen.getByRole('tab', { name: 'Bindings' }))
-    await user.click(screen.getByRole('tab', { name: 'Lines and models' }))
-    expect(screen.getByLabelText('Public model alias')).toHaveValue(
-      'editing-alias'
-    )
+    expect(screen.getByLabelText('Minimum samples')).toHaveValue(25)
     await user.click(
       screen.getByRole('button', { name: 'Preview and publish' })
     )

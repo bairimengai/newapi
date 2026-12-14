@@ -29,7 +29,6 @@ import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
 import { Field, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
@@ -62,7 +61,6 @@ export function PresetPanel(props: {
   const [visibility, setVisibility] = useState<'private' | 'admins'>('private')
   const [clientID, setClientID] = useState(() => uuidv4())
   const [detail, setDetail] = useState<PresetDetail | null>(null)
-  const [includeBindings, setIncludeBindings] = useState(false)
   const [deleting, setDeleting] = useState<RoutingPreset | null>(null)
   const [error, setError] = useState('')
   const list = useQuery({
@@ -99,7 +97,6 @@ export function PresetPanel(props: {
     mutationFn: getPreset,
     onSuccess: (value) => {
       setDetail(value)
-      setIncludeBindings(false)
       setError('')
     },
   })
@@ -326,11 +323,7 @@ export function PresetPanel(props: {
               if (!detail) return
               try {
                 props.onApply(
-                  restoreRouting(
-                    form.getValues(),
-                    detail.routing,
-                    includeBindings
-                  )
+                  restoreRouting(form.getValues(), detail.routing, false)
                 )
                 setDetail(null)
                 setOpen(false)
@@ -352,18 +345,6 @@ export function PresetPanel(props: {
           <p className='break-all'>
             {detail?.preset.name} ·{' '}
             {detail?.routing.lines.map((line) => line.id).join(', ')}
-          </p>
-          <label className='flex items-center gap-3 text-sm'>
-            <Checkbox
-              checked={includeBindings}
-              onCheckedChange={(checked) => setIncludeBindings(checked)}
-            />
-            {t('Also replace global, group and token bindings')}
-          </label>
-          <p className='text-muted-foreground text-sm'>
-            {t(
-              'By default, existing bindings are preserved. All routing lines in the preset are restored; unrelated lines remain.'
-            )}
           </p>
           {invalidReferences.length > 0 && (
             <div

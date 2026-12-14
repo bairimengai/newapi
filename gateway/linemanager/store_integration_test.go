@@ -33,6 +33,43 @@ type nativeIndexSnapshot struct {
 	Primary bool     `json:"primary"`
 }
 
+func TestQuickConnectCreatesIsolatedRouteAndRetries(t *testing.T) {
+	m := testHealthManager(t)
+	require.NoError(t, m.db.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Token{}, &model.Option{}))
+	before := m.Snapshot()
+	in := connectInput{BaseURL: "https://example.com", Key: "fixture-only", Group: "example-group", Alias: "quick-fixture", Models: []string{"first", "second"}, RequestID: "request-123"}
+	require.NoError(t, in.validate())
+	_, err := m.createConnection(in, 1)
+	require.ErrorContains(t, err, "QUICK_CONNECT_PRICE_REQUIRED")
+	assert.Equal(t, before.Revision, m.Snapshot().Revision)
+	var count int64
+	require.NoError(t, m.db.Model(&model.Option{}).Count(&count).Error)
+	assert.Zero(t, count, "price prompt must roll back group creation")
+	price := 0.01
+	in.Price = &price
+	result, err := m.createConnection(in, 1)
+	require.NoError(t, err)
+	after := m.Snapshot()
+	assert.Equal(t, before.Config.Routing.Bindings.Global, after.Config.Routing.Bindings.Global)
+	assert.Equal(t, in.Group, after.Config.Routing.Bindings.Groups[in.Group])
+	pool := after.Config.Routing.Lines[len(after.Config.Routing.Lines)-1].Pools[0]
+	require.Len(t, pool.Channels, 1)
+	require.Len(t, pool.Channels[0].Models, 2)
+	assert.Equal(t, "second", pool.Channels[0].Models[1].Name)
+	var token model.Token
+	require.NoError(t, m.db.First(&token, result.TokenID).Error)
+	assert.Equal(t, in.Group, token.Group)
+	assert.Equal(t, in.Alias, token.ModelLimits)
+	again, err := m.createConnection(in, 1)
+	require.NoError(t, err)
+	assert.Equal(t, result, again)
+	assert.Equal(t, after.Revision, m.Snapshot().Revision)
+	in.RequestID = "different-request"
+	_, err = m.createConnection(in, 1)
+	require.Error(t, err)
+	assert.Equal(t, after.Revision, m.Snapshot().Revision)
+}
+
 type nativeBaseline struct {
 	Source  string                           `json:"source"`
 	User    model.User                       `json:"user"`

@@ -32,6 +32,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"local/newapi/routekit"
 )
 
 func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
@@ -110,11 +111,34 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if newAPIError != nil {
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
-			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
 			upstreamURLs := common.UpstreamAddresses(c)
+			clientError := *newAPIError
+			message := newAPIError.Error()
+			// Err may include the upstream response body for server diagnostics.
+			// For vendor errors start with the adapter's public message.
+			switch newAPIError.GetErrorType() {
+			case types.ErrorTypeOpenAIError:
+				message = newAPIError.ToOpenAIError(upstreamURLs...).Message
+			case types.ErrorTypeClaudeError:
+				message = newAPIError.ToClaudeError(upstreamURLs...).Message
+			}
+			if request := linemanager.RequestOf(c); request != nil {
+				message = linemanager.ModelFailureMessage(c, request.Alias, newAPIError, linemanager.SanitizeError(message, c))
+			}
+			message = common.MessageWithRequestId(message, requestId)
+			clientError.SetMessage(message)
+			// Same-format adapters read the protocol payload rather than Err.
+			switch payload := clientError.RelayError.(type) {
+			case types.OpenAIError:
+				payload.Message = message
+				clientError.RelayError = payload
+			case types.ClaudeError:
+				payload.Message = message
+				clientError.RelayError = payload
+			}
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
-				writeRelayStreamError(c, relayFormat, newAPIError)
+				writeRelayStreamError(c, relayFormat, &clientError)
 				return
 			}
 			if relayFormat != types.RelayFormatOpenAIRealtime {
@@ -122,15 +146,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
-				helper.WssError(c, ws, newAPIError.ToOpenAIError(upstreamURLs...))
+				helper.WssError(c, ws, clientError.ToOpenAIError(upstreamURLs...))
 			case types.RelayFormatClaude:
 				c.JSON(newAPIError.StatusCode, gin.H{
 					"type":  "error",
-					"error": newAPIError.ToClaudeError(upstreamURLs...),
+					"error": clientError.ToClaudeError(upstreamURLs...),
 				})
 			default:
 				c.JSON(newAPIError.StatusCode, gin.H{
-					"error": newAPIError.ToOpenAIError(upstreamURLs...),
+					"error": clientError.ToOpenAIError(upstreamURLs...),
 				})
 			}
 		}
@@ -217,13 +241,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	for ; retryParam.GetRetry() <= maxRetries; retryParam.IncreaseRetry() {
 		relayInfo.StreamStatus = nil
+		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "")
 		relayInfo.PerformanceBusinessRejection = false
 		relayInfo.PerformanceOutputTokens = 0
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
-			newAPIError = channelErr
+			if lineRequest == nil || newAPIError == nil || !routeAttemptsExhausted(channelErr) {
+				newAPIError = channelErr
+			}
 			break
 		}
 		service.AppendUsedChannel(c, channel.Id)
@@ -319,6 +346,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		retryLogStr := common.LogText("retry: %s", strings.Trim(strings.Join(strings.Fields(fmt.Sprint(useChannel)), "->"), "[]"))
 		logger.LogInfo(c, retryLogStr)
 	}
+}
+
+func routeAttemptsExhausted(err error) bool {
+	return errors.Is(err, routekit.ErrExhausted) || errors.Is(err, routekit.ErrTotalBudget)
 }
 
 func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
@@ -788,7 +819,9 @@ func executeTaskSubmissionWith(
 			channel, channelErr = getChannel(c, relayInfo, retryParam)
 			if channelErr != nil {
 				logger.LogError(c, channelErr.Error())
-				taskErr = service.TaskErrorWrapperLocal(channelErr.Err, "get_channel_failed", channelErr.StatusCode)
+				if lineRequest == nil || taskErr == nil || !routeAttemptsExhausted(channelErr) {
+					taskErr = service.TaskErrorWrapperLocal(channelErr.Err, "get_channel_failed", channelErr.StatusCode)
+				}
 				break
 			}
 		}
@@ -1102,10 +1135,15 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 
 // respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
 func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
+	public := *taskErr
 	if taskErr.StatusCode == http.StatusTooManyRequests {
-		taskErr.Message = i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated)
+		public.Message = i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated)
 	}
-	c.JSON(taskErr.StatusCode, taskErr)
+	if request := linemanager.RequestOf(c); request != nil {
+		public.Message = linemanager.ModelFailureMessage(c, request.Alias, taskErr.Error, linemanager.SanitizeError(public.Message, c))
+		public.Message = common.MessageWithRequestId(public.Message, c.GetString(common.RequestIdKey))
+	}
+	c.JSON(taskErr.StatusCode, &public)
 }
 
 // taskSubmissionAPIError adapts a task error for the shared relay error paths.

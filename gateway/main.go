@@ -388,6 +388,7 @@ func InitResources() error {
 		return err
 	}
 	linemanager.Default, err = linemanager.Open(model.DB)
+	model.CheckChannelNames = linemanager.CheckChannelNames
 	if err != nil {
 		return fmt.Errorf("initialize line manager: %w", err)
 	}

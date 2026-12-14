@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/linemanager"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -62,9 +63,33 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hostty
 	return groupRatioInfo
 }
 
+// A configured public price takes precedence. Otherwise use the first
+// selected model's price for the existing request-wide billing session.
+func selectedBillingName(c *gin.Context, origin string) string {
+	name := resolveBillingModelName(origin)
+	if c == nil || HasPriceOrRatioEntry(name) {
+		return name
+	}
+	if route := linemanager.RequestOf(c); route != nil {
+		if candidate := resolveBillingModelName(route.Target.Model); HasPriceOrRatioEntry(candidate) {
+			return candidate
+		}
+	}
+	target := c.GetString(linemanager.TargetModelKey)
+	if target == "" {
+		target, _ = model.ResolveChannelModel(origin, c.GetString("model_mapping"))
+	}
+	if target != "" && target != origin {
+		if candidate := resolveBillingModelName(target); HasPriceOrRatioEntry(candidate) {
+			return candidate
+		}
+	}
+	return name
+}
+
 func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) (hosttypes.PriceData, error) {
 	if info != nil {
-		if matched := resolveBillingModelName(info.GetOriginModelName()); matched != "" && matched != info.OriginModelName {
+		if matched := selectedBillingName(c, info.GetOriginModelName()); matched != "" && matched != info.OriginModelName {
 			info.BillingModelName = matched
 		}
 	}
@@ -213,19 +238,22 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (hosttypes.PriceData, error) {
 	groupRatioInfo := HandleGroupRatio(c, info)
 
-	modelPrice, success := ratio_setting.GetModelPrice(info.OriginModelName, true)
+	if matched := selectedBillingName(c, info.OriginModelName); matched != "" && matched != info.OriginModelName {
+		info.BillingModelName = matched
+	}
+	modelPrice, success := ratio_setting.GetModelPrice(info.GetBillingModelName(), true)
 	usePrice := success
 	var modelRatio float64
 
 	if !success {
-		defaultPrice, ok := ratio_setting.GetDefaultModelPriceMap()[info.OriginModelName]
+		defaultPrice, ok := ratio_setting.GetDefaultModelPriceMap()[info.GetBillingModelName()]
 		if ok {
 			modelPrice = defaultPrice
 			usePrice = true
 		} else {
 			var ratioSuccess bool
 			var matchName string
-			modelRatio, ratioSuccess, matchName = ratio_setting.GetModelRatio(info.OriginModelName)
+			modelRatio, ratioSuccess, matchName = ratio_setting.GetModelRatio(info.GetBillingModelName())
 			acceptUnsetRatio := false
 			if info.UserSetting.AcceptUnsetRatioModel {
 				acceptUnsetRatio = true

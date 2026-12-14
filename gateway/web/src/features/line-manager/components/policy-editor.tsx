@@ -16,12 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Plus, Trash2 } from 'lucide-react'
-import { useState } from 'react'
 import { Controller, useFormContext, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
-import { Button } from '@/components/ui/button'
 import {
   Card,
   CardContent,
@@ -35,8 +32,6 @@ import {
   FieldGroup,
   FieldLabel,
 } from '@/components/ui/field'
-import { Input } from '@/components/ui/input'
-import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 
 import type { Config } from '../types'
 import {
@@ -46,186 +41,6 @@ import {
   StringListInput,
 } from './config-fields'
 import { NotificationSettings } from './notification-settings'
-
-export function BindingEditor() {
-  const { t } = useTranslation()
-  const form = useFormContext<Config>()
-  const lines = useWatch({ control: form.control, name: 'routing.lines' })
-  const lineIDs = [...new Set(lines.map((line) => line.id).filter(Boolean))]
-  const globalLine = useWatch({
-    control: form.control,
-    name: 'routing.bindings.global',
-  })
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>{t('Bindings and quick switching')}</CardTitle>
-        <CardDescription>
-          {t(
-            'Token binding overrides group binding, then global default. Bindings never grant additional native model permissions. Leave global empty to keep unbound calls on native routing.'
-          )}
-        </CardDescription>
-      </CardHeader>
-      <CardContent className='space-y-5'>
-        <ConfigSelect
-          name='routing.bindings.global'
-          label='Global default line'
-          options={[
-            { value: '', label: 'Native routing' },
-            ...lineIDs.map((id) => ({
-              value: id,
-              label: id,
-              translate: false,
-            })),
-            ...(globalLine && !lineIDs.includes(globalLine)
-              ? [
-                  {
-                    value: globalLine,
-                    label: `${globalLine} (${t('Missing line')})`,
-                    translate: false,
-                  },
-                ]
-              : []),
-          ]}
-        />
-        <BindingMap scope='groups' />
-        <BindingMap scope='tokens' />
-      </CardContent>
-    </Card>
-  )
-}
-
-function BindingMap(props: { scope: 'groups' | 'tokens' }) {
-  const { t } = useTranslation()
-  const form = useFormContext<Config>()
-  const bindings =
-    useWatch({
-      control: form.control,
-      name: `routing.bindings.${props.scope}`,
-    }) ?? {}
-  const lines = useWatch({ control: form.control, name: 'routing.lines' })
-  const lineIDs = [...new Set(lines.map((line) => line.id).filter(Boolean))]
-  const [target, setTarget] = useState('')
-  const [line, setLine] = useState('')
-  const validTarget =
-    props.scope === 'tokens'
-      ? /^[1-9]\d*$/.test(target.trim())
-      : target.trim().length > 0
-  const heading =
-    props.scope === 'tokens' ? t('Token bindings') : t('Group bindings')
-  const add = () => {
-    if (!validTarget || !line || Object.hasOwn(bindings, target.trim())) {
-      return
-    }
-    form.setValue(
-      `routing.bindings.${props.scope}`,
-      { ...bindings, [target.trim()]: line },
-      { shouldDirty: true }
-    )
-    setTarget('')
-  }
-  return (
-    <section className='space-y-3'>
-      <h3 className='text-sm font-medium'>{heading}</h3>
-      <p className='text-muted-foreground text-xs'>
-        {props.scope === 'tokens'
-          ? t(
-              'Use the numeric token ID from API Keys, never paste an API key. Example: token 12 uses testing while other tokens use daily.'
-            )
-          : t(
-              'Example: the vip group uses premium. A token-specific binding still takes precedence.'
-            )}
-      </p>
-      {Object.entries(bindings).map(([key, value]) => (
-        <div key={key} className='flex flex-wrap items-center gap-3'>
-          <span className='min-w-24 font-mono text-sm break-all'>{key}</span>
-          <NativeSelect
-            aria-label={`${heading} ${key}`}
-            value={value}
-            onChange={(event) =>
-              form.setValue(
-                `routing.bindings.${props.scope}`,
-                { ...bindings, [key]: event.target.value },
-                { shouldDirty: true }
-              )
-            }
-          >
-            {!lines.some((item) => item.id === value) && (
-              <NativeSelectOption value={value}>
-                {value} ({t('Missing line')})
-              </NativeSelectOption>
-            )}
-            {lineIDs.map((id) => (
-              <NativeSelectOption key={id} value={id}>
-                {id}
-              </NativeSelectOption>
-            ))}
-          </NativeSelect>
-          <Button
-            type='button'
-            variant='ghost'
-            aria-label={`${t('Remove binding')} ${key}`}
-            onClick={() => {
-              const next = { ...bindings }
-              delete next[key]
-              form.setValue(`routing.bindings.${props.scope}`, next, {
-                shouldDirty: true,
-              })
-            }}
-          >
-            <Trash2 aria-hidden='true' />
-          </Button>
-        </div>
-      ))}
-      <FieldGroup className='grid gap-3 sm:grid-cols-[1fr_1fr_auto]'>
-        <Field>
-          <FieldLabel htmlFor={`${props.scope}-target`}>
-            {props.scope === 'tokens' ? t('Token ID') : t('Group name')}
-          </FieldLabel>
-          <Input
-            id={`${props.scope}-target`}
-            inputMode={props.scope === 'tokens' ? 'numeric' : 'text'}
-            value={target}
-            onChange={(event) => setTarget(event.target.value)}
-            placeholder={props.scope === 'tokens' ? '12' : 'vip'}
-          />
-        </Field>
-        <Field>
-          <FieldLabel htmlFor={`${props.scope}-line`}>
-            {t('Target line')}
-          </FieldLabel>
-          <NativeSelect
-            id={`${props.scope}-line`}
-            value={line}
-            onChange={(event) => setLine(event.target.value)}
-            className='w-full'
-          >
-            <NativeSelectOption value=''>
-              {t('Select a line')}
-            </NativeSelectOption>
-            {lineIDs.map((id) => (
-              <NativeSelectOption key={id} value={id}>
-                {id}
-              </NativeSelectOption>
-            ))}
-          </NativeSelect>
-        </Field>
-        <Button
-          type='button'
-          variant='outline'
-          className='self-end'
-          disabled={
-            !validTarget || !line || Object.hasOwn(bindings, target.trim())
-          }
-          onClick={add}
-        >
-          <Plus aria-hidden='true' />
-          {t('Add binding')}
-        </Button>
-      </FieldGroup>
-    </section>
-  )
-}
 
 export function PolicyEditor() {
   const { t } = useTranslation()
@@ -365,17 +180,9 @@ export function PolicyEditor() {
               name='health.action'
               label='Automatic action'
               options={[
+                { value: 'observe', label: 'observe' },
                 { value: 'disable', label: 'Temporarily disable' },
                 { value: 'deprioritize', label: 'Move to lower priority' },
-              ]}
-            />
-            <ConfigSelect
-              name='health.scope'
-              label='Decision scope'
-              options={[
-                { value: 'model', label: 'Channel and model pair' },
-                { value: 'channel', label: 'Whole channel' },
-                { value: 'both', label: 'Both scopes' },
               ]}
             />
             <ConfigToggle
@@ -391,12 +198,16 @@ export function PolicyEditor() {
           <CardTitle>{t('Scheduled recovery')}</CardTitle>
           <CardDescription>
             {t(
-              'One valid probe reply clears the automatic penalty on the target. Short replies qualify even below the minimum output for user requests. Probes may consume upstream tokens.'
+              'One valid probe reply restores a manually or automatically disabled target. Short replies qualify even below the minimum output for user requests. Probes may consume upstream tokens.'
             )}
           </CardDescription>
         </CardHeader>
         <CardContent>
           <FieldGroup className='grid gap-4 sm:grid-cols-2'>
+            <ConfigToggle
+              name='automatic_probes_paused'
+              label='Pause automatic probes on all lines'
+            />
             <ConfigToggle
               name='recovery.enabled'
               label='Enable scheduled recovery'

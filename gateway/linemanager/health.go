@@ -201,6 +201,10 @@ func (m *Manager) States() []StateRecord {
 // persistHealthLocked commits the state and durable mail outbox together. The
 // caller holds m.mu and restores its Engine checkpoint if this transaction fails.
 func (m *Manager) persistHealthLocked(states []healthkit.State, events []healthkit.Event, requestID, reason string) error {
+	return m.commitHealthLocked(states, events, requestID, reason, nil)
+}
+
+func (m *Manager) commitHealthLocked(states []healthkit.State, events []healthkit.Event, requestID, reason string, save func(*gorm.DB) error) error {
 	records := make([]StateRecord, 0, len(states))
 	now := time.Now()
 	for _, state := range states {
@@ -255,6 +259,11 @@ func (m *Manager) persistHealthLocked(states []healthkit.State, events []healthk
 	err := m.healthTransaction(func(tx *gorm.DB) error {
 		if m.clustered() {
 			if err := fenceLease(tx, m.cluster.healthFence); err != nil {
+				return err
+			}
+		}
+		if save != nil {
+			if err := save(tx); err != nil {
 				return err
 			}
 		}
@@ -457,7 +466,7 @@ func (m *Manager) applyHealthAction(key, action string, duration int, reason str
 		nativeManual = nativeChannel.Status == common.ChannelStatusManuallyDisabled
 	}
 	m.mu.Lock()
-	if action == "enable_auto" {
+	if action == "enable_auto" || action == "probe_auto" || action == "probe_disabled" {
 		if record, ok := m.states[key]; !ok || record.Epoch != expectedEpoch || record.Status != string(healthkit.Disabled) {
 			m.mu.Unlock()
 			return errAutoEnableSkipped
@@ -472,18 +481,33 @@ func (m *Manager) applyHealthAction(key, action string, duration int, reason str
 	var state healthkit.State
 	var event *healthkit.Event
 	switch action {
-	case "probe":
+	case "probe", "probe_auto", "probe_disabled":
 		state = m.engine.Snapshot(key)
-		if state.Manual || nativeManual {
+		if action == "probe_auto" && (nativeManual || state.Manual || state.Phase != healthkit.Disabled || state.Epoch != expectedEpoch) {
+			m.mu.Unlock()
+			return errAutoEnableSkipped
+		}
+		if action == "probe_disabled" && (state.Phase != healthkit.Disabled || state.Epoch != expectedEpoch) {
+			m.mu.Unlock()
+			return errAutoEnableSkipped
+		}
+		if nativeManual && !state.Manual && action != "probe_disabled" {
 			m.mu.Unlock()
 			return errors.New("manually disabled entity cannot be automatically probed for recovery")
 		}
 		if state.Phase != healthkit.Disabled && state.Phase != healthkit.Deprioritized {
 			m.mu.Unlock()
-			return errors.New("recovery probe requires an automatically disabled or deprioritized entity")
+			return errors.New("recovery probe requires a disabled or deprioritized entity")
 		}
 		event = &healthkit.Event{Key: key, Kind: "probe_requested", Before: state.Phase, After: state.Phase, Epoch: state.Epoch, At: now, Reason: "manual probe requested; bypass automatic schedule and cooldown, preserve native restrictions", Rule: state.Rule, Successes: state.Successes, Failures: state.Failures, ValidSamples: state.ValidSamples()}
-	case "disable":
+	case "disable", "disable_selected":
+		if action == "disable_selected" {
+			current := m.engine.Snapshot(key)
+			if expectedEpoch == 0 || current.Epoch != expectedEpoch || current.Manual {
+				m.mu.Unlock()
+				return errAutoEnableSkipped
+			}
+		}
 		state, event = m.engine.Disable(key, true, now)
 	case "enable_auto":
 		current := m.engine.Snapshot(key)
@@ -745,7 +769,7 @@ func (m *Manager) syncNativeHealth(state healthkit.State, allowManualEnable bool
 			if channel.Status != common.ChannelStatusEnabled && !owned {
 				return nil, nil
 			}
-			if channel.Status == desired {
+			if channel.Status == desired && !(state.Manual && owned && reason != fmt.Sprintf("%s%s:%d", nativeHealthOwner, state.Key, state.Epoch)) {
 				alreadyOwned = owned
 				return nil, nil
 			}

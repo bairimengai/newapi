@@ -153,14 +153,15 @@ type Event struct {
 	Rule         Rule      `json:"rule"`
 }
 type Probe struct {
-	CoverageMode    string                         `json:"coverage_mode,omitempty"`
-	Requirements    map[string]RecoveryRequirement `json:"requirements,omitempty"`
-	RoundID         string                         `json:"round_id"`
-	RequestID       string                         `json:"request_id"`
-	Epoch           uint64                         `json:"epoch"`
-	At              time.Time                      `json:"at"`
-	Outcome         Outcome                        `json:"outcome"`
-	CoverageTarget  string                         `json:"coverage_target,omitempty"`
-	CoverageTargets []string                       `json:"coverage_targets,omitempty"`
-	BypassCooldown  bool                           `json:"bypass_cooldown,omitempty"`
+	AllowManualRecovery bool                           `json:"-"`
+	CoverageMode        string                         `json:"coverage_mode,omitempty"`
+	Requirements        map[string]RecoveryRequirement `json:"requirements,omitempty"`
+	RoundID             string                         `json:"round_id"`
+	RequestID           string                         `json:"request_id"`
+	Epoch               uint64                         `json:"epoch"`
+	At                  time.Time                      `json:"at"`
+	Outcome             Outcome                        `json:"outcome"`
+	CoverageTarget      string                         `json:"coverage_target,omitempty"`
+	CoverageTargets     []string                       `json:"coverage_targets,omitempty"`
+	BypassCooldown      bool                           `json:"bypass_cooldown,omitempty"`
 }

@@ -7,6 +7,7 @@ import (
 )
 
 type lineState struct {
+	mix          *mixSelection
 	line         Line
 	pool         Pool
 	visited      map[int]bool
@@ -177,7 +178,11 @@ func (s *Session) Next(ctx context.Context) (Target, error) {
 func (s *Session) advanceLine() { s.current = nil; s.lineIndex++ }
 
 func (s *Session) target(ls *lineState, ch Channel, m Model) Target {
-	return Target{LineID: ls.line.ID, LineVersion: ls.line.Version, Alias: s.metadata.Alias, ChannelID: ch.ID, Model: m.Name, Priority: ch.Priority, Mode: ls.pool.Mode}
+	group := ""
+	if ls.mix != nil {
+		group = ls.mix.group.ID
+	}
+	return Target{MixGroup: group, MaxInflight: m.MaxInflight, LineID: ls.line.ID, LineVersion: ls.line.Version, Alias: s.metadata.Alias, ChannelID: ch.ID, Model: m.Name, Priority: ch.Priority, Mode: ls.pool.Mode}
 }
 
 func (s *Session) modelExhausted(channelID int, model string) bool {
@@ -201,6 +206,9 @@ func (s *Session) availableModels(ls *lineState, ch Channel) []Model {
 }
 
 func (s *Session) selectChannel(ctx context.Context, ls *lineState) (bool, error) {
+	if ls.pool.mixed() {
+		return s.nextMixed(ctx, ls)
+	}
 	if ls.pool.Mode == ModelPriority {
 		return s.selectRankedModel(ls), nil
 	}
@@ -372,6 +380,16 @@ func (s *Session) Record(result Result) error {
 	}
 	if s.failedModels != nil {
 		s.failedModels[s.last.Model] = true
+	}
+	if ls := s.current; ls.mix != nil {
+		ls.mix.failedInBranch = true
+		if result.NextChannel {
+			ls.visited[s.last.ChannelID] = true
+		}
+		if ls.pool.orderedMix() || ls.mix.active.Backup != nil || result.NextModel || result.NextChannel || s.modelExhausted(s.last.ChannelID, s.last.Model) {
+			ls.channel = nil
+		}
+		return nil
 	}
 	if result.NextChannel {
 		s.current.visited[s.last.ChannelID] = true

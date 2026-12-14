@@ -26,6 +26,7 @@ export function ManagerPagination(props: {
   total: number
   onPage: (page: number) => void
   label: string
+  pageSize?: number
   pending?: boolean
 }) {
   const { t } = useTranslation()
@@ -49,7 +50,9 @@ export function ManagerPagination(props: {
       <Button
         type='button'
         variant='outline'
-        disabled={props.page * 20 >= props.total || props.pending}
+        disabled={
+          props.page * (props.pageSize ?? 20) >= props.total || props.pending
+        }
         onClick={() => props.onPage(props.page + 1)}
       >
         {t('Next')}

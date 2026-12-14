@@ -96,8 +96,8 @@ export function useModelsColumns(
       {
         accessorKey: 'model_name',
         header: t('Model'),
-        size: 310,
-        minSize: 250,
+        size: 235,
+        minSize: 175,
         enableHiding: false,
         meta: { mobileTitle: true },
         cell: ({ row }) => {
@@ -105,11 +105,11 @@ export function useModelsColumns(
           const vendor = vendorMap.get(model.vendor_id ?? 0)
           const iconKey = model.icon || vendor?.icon || model.model_name[0]
           return (
-            <div className='flex max-w-[320px] min-w-0 items-start gap-2.5 py-1'>
-              <span className='mt-1 flex size-6 shrink-0 items-center justify-center'>
+            <div className='flex max-w-[320px] min-w-0 items-center gap-2'>
+              <span className='flex size-6 shrink-0 items-center justify-center'>
                 {getLobeIcon(iconKey, 24)}
               </span>
-              <div className='min-w-0 flex-1'>
+              <div className='min-w-0 flex-1 sm:flex sm:items-center sm:gap-2'>
                 <div className='flex min-w-0 items-center gap-1'>
                   <Button
                     variant='link'
@@ -127,8 +127,11 @@ export function useModelsColumns(
                     className='size-6 shrink-0'
                   />
                 </div>
-                <div className='text-muted-foreground mt-1 flex min-w-0 items-center gap-2 text-xs'>
-                  <span className='truncate' title={vendor?.name}>
+                <div className='text-muted-foreground flex min-w-0 items-center gap-1 text-xs'>
+                  <span
+                    className={vendor ? 'truncate' : 'sm:sr-only'}
+                    title={vendor?.name}
+                  >
                     {model.id > 0
                       ? (vendor?.name ?? t('No vendor'))
                       : t('Missing metadata')}
@@ -149,7 +152,7 @@ export function useModelsColumns(
         id: 'pricing',
         header: t('Pricing'),
         meta: { label: t('Pricing') },
-        size: 225,
+        size: 285,
         enableSorting: false,
         cell: ({ row }) => {
           if (!canPrice) {
@@ -196,6 +199,7 @@ export function useModelsColumns(
                   }
                 )}
                 options={{ tokenUnit: 'M' }}
+                compact
                 showExpression={false}
               />
             </Button>

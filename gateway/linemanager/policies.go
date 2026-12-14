@@ -21,19 +21,26 @@ import (
 // retain their meaning until the administrator explicitly enables local rules.
 // Shared is deliberately independent from all route-specific overrides.
 type HealthPolicies struct {
+	Templates []HealthTemplate `json:"templates,omitempty"`
 	Enabled   bool             `json:"enabled"`
 	Shared    *EffectivePolicy `json:"shared,omitempty"`
 	Overrides []PolicyOverride `json:"overrides"`
 }
+type HealthTemplate struct {
+	Name   string          `json:"name"`
+	Policy EffectivePolicy `json:"policy"`
+}
+
 type PolicyOverride struct {
-	Scope     string          `json:"scope"`
-	LineID    string          `json:"line_id"`
-	Alias     string          `json:"alias,omitempty"`
-	ChannelID int             `json:"channel_id,omitempty"`
-	Model     string          `json:"model,omitempty"`
-	Quality   *QualityConfig  `json:"quality,omitempty"`
-	Health    *HealthConfig   `json:"health,omitempty"`
-	Recovery  *RecoveryConfig `json:"recovery,omitempty"`
+	CandidateHealthOnly bool            `json:"candidate_health_only,omitempty"`
+	Scope               string          `json:"scope"`
+	LineID              string          `json:"line_id"`
+	Alias               string          `json:"alias,omitempty"`
+	ChannelID           int             `json:"channel_id,omitempty"`
+	Model               string          `json:"model,omitempty"`
+	Quality             *QualityConfig  `json:"quality,omitempty"`
+	Health              *HealthConfig   `json:"health,omitempty"`
+	Recovery            *RecoveryConfig `json:"recovery,omitempty"`
 }
 type EffectivePolicy struct {
 	Quality  QualityConfig     `json:"quality"`
@@ -105,27 +112,35 @@ func policyRule(p EffectivePolicy) healthkit.Rule {
 	return healthRule(Config{Quality: p.Quality, Health: p.Health, Recovery: p.Recovery}, policyVersion(p))
 }
 
-// Candidate health is local by default. Stopping an entire alias or line is a
-// separate administrator decision, never implied by inheriting a candidate's
-// quality threshold or by merely enabling the layered-policy feature.
+// Line and alias policies supply defaults to their candidates. The runtime
+// never aggregates automatic penalties at a broader scope than one model.
 func (c Config) observesEntity(e HealthEntity) bool {
-	if e.Scope != "route_line" && e.Scope != "route_alias" {
-		return true
-	}
-	if !c.Policies.Enabled {
-		return false
-	}
-	scope := "line"
-	if e.Scope == "route_alias" {
-		scope = "alias"
-	}
-	for _, override := range c.Policies.Overrides {
-		if override.Scope == scope && override.LineID == e.LineID && override.Alias == e.Alias && override.Health != nil {
-			return true
+	return e.Scope == "model" || e.Scope == "route_candidate"
+}
+
+// Older clients, templates and saved revisions can contain broader scopes.
+func (c *Config) normalizeModelHealth() {
+	modelOnly := func(h *HealthConfig) {
+		if h.Scope == "channel" || h.Scope == "both" {
+			h.Scope = "model"
 		}
 	}
-	return false
+	modelOnly(&c.Health)
+	if shared := c.Policies.Shared; shared != nil {
+		modelOnly(&shared.Health)
+	}
+	for i := range c.Policies.Templates {
+		modelOnly(&c.Policies.Templates[i].Policy.Health)
+	}
+	for i := range c.Policies.Overrides {
+		o := &c.Policies.Overrides[i]
+		if o.Health != nil {
+			modelOnly(o.Health)
+			o.CandidateHealthOnly = o.Scope == "line" || o.Scope == "alias"
+		}
+	}
 }
+
 func (c Config) entityPolicyVersion(e HealthEntity) int64 {
 	version := policyVersion(c.policyForEntity(e))
 	if c.observesEntity(e) {
@@ -154,6 +169,19 @@ func (c Config) validatePolicies() error {
 	c.Policies.Enabled = true
 	if len(c.Policies.Overrides) > 10000 {
 		return errors.New("too many health policy overrides")
+	}
+	if len(c.Policies.Templates) > 100 {
+		return errors.New("too many health rule templates")
+	}
+	names := map[string]bool{}
+	for _, template := range c.Policies.Templates {
+		if strings.TrimSpace(template.Name) == "" || template.Name != strings.TrimSpace(template.Name) || len([]rune(template.Name)) > 80 || names[template.Name] {
+			return errors.New("invalid or duplicate health rule template name")
+		}
+		names[template.Name] = true
+		if err := validatePolicy(template.Policy); err != nil {
+			return fmt.Errorf("health rule template %s: %w", template.Name, err)
+		}
 	}
 	if c.Policies.Shared != nil {
 		if err := validatePolicy(*c.Policies.Shared); err != nil {
@@ -304,6 +332,7 @@ func RegisterHealthPolicies(group *gin.RouterGroup) {
 			fail(c, err)
 			return
 		}
+		input.Config.normalizeModelHealth()
 		if err := input.Config.Validate(); err != nil {
 			fail(c, err)
 			return

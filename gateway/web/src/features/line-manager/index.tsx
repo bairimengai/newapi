@@ -27,6 +27,7 @@ import { LoadingState } from '@/components/loading-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { FormNavigationGuard } from '@/features/system-settings/components/form-navigation-guard'
 
 import { getChannels, getConfig, getStatus } from './api'
 import { ClusterProtocolPanel } from './components/cluster-protocol-panel'
@@ -40,6 +41,8 @@ import type { ConfigRevision } from './types'
 
 export function LineManager() {
   const { t } = useTranslation()
+  const [deskLine, setDeskLine] = useState('')
+  const [draftBase, setDraftBase] = useState<ConfigRevision | null>(null)
   const [advanced, setAdvanced] = useState(false)
   const [tab, setTab] = useState('config')
   const client = useQueryClient()
@@ -70,8 +73,14 @@ export function LineManager() {
   }
   return (
     <SectionPageLayout stackActionsOnMobile>
-      <SectionPageLayout.Title>{t('Line Manager')}</SectionPageLayout.Title>
+      <SectionPageLayout.Title>
+        {t(advanced ? 'Line Manager' : 'Quick management')}
+      </SectionPageLayout.Title>
       <SectionPageLayout.Actions>
+        <FormNavigationGuard when={!!draftBase} />
+        <Button render={<Link to='/model-operations' />}>
+          {t('Model operations')}
+        </Button>
         <Button
           variant='outline'
           onClick={() => {
@@ -176,10 +185,16 @@ export function LineManager() {
                 )}
                 <ConfigEditor
                   compact={!advanced}
-                  key={config.data.revision}
-                  snapshot={config.data}
+                  deskLine={deskLine}
+                  onDeskLineChange={setDeskLine}
+                  key={draftBase?.revision ?? config.data.revision}
+                  snapshot={draftBase ?? config.data}
+                  onDraftBase={setDraftBase}
                   channels={channels.data}
-                  onSaved={saved}
+                  onSaved={(s) => {
+                    setDraftBase(null)
+                    saved(s)
+                  }}
                 />
               </TabsContent>
               <TabsContent value='health' className='pt-3'>

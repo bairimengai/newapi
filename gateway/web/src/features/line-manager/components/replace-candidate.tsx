@@ -25,6 +25,7 @@ import { Button } from '@/components/ui/button'
 import { Field, FieldLabel } from '@/components/ui/field'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 
+import { reconcileMixedPool } from '../mixed-pool'
 import type { Config, NativeChannel } from '../types'
 
 export function ReplaceCandidate(props: { channels: NativeChannel[] }) {
@@ -128,8 +129,16 @@ export function ReplaceCandidate(props: { channels: NativeChannel[] }) {
           onClick={() => {
             if (!selected || !destination) return
             form.setValue(
-              `routing.lines.${selected.li}.pools.${selected.pi}.channels.${selected.ci}.id`,
-              destination.id,
+              `routing.lines.${selected.li}.pools.${selected.pi}`,
+              reconcileMixedPool(
+                {
+                  ...selected.pool,
+                  channels: selected.pool.channels.map((c, i) =>
+                    i === selected.ci ? { ...c, id: destination.id } : c
+                  ),
+                },
+                { from: selected.channel.id, to: destination.id }
+              ),
               { shouldDirty: true, shouldValidate: true }
             )
             setChanged(true)

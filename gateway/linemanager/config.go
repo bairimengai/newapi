@@ -33,6 +33,7 @@ type HealthConfig struct {
 	Scope            string  `json:"scope"`
 }
 type RecoveryConfig struct {
+	Mode            string `json:"mode,omitempty"`
 	CoverageMode    string `json:"coverage_mode"`
 	CooldownSeconds *int   `json:"cooldown_seconds,omitempty"`
 	ProbeIntervalMS int    `json:"probe_interval_ms"`
@@ -60,15 +61,18 @@ type NotificationsConfig struct {
 	MaxPerMinute         int                 `json:"max_per_minute"`
 }
 type Config struct {
-	Routing       routekit.Config     `json:"routing"`
-	Quality       QualityConfig       `json:"quality"`
-	Health        HealthConfig        `json:"health"`
-	Recovery      RecoveryConfig      `json:"recovery"`
-	Notifications NotificationsConfig `json:"notifications"`
-	Policies      HealthPolicies      `json:"policies"`
-	Probes        ProbeConfig         `json:"probes"`
-	Diagnostics   DiagnosticsConfig   `json:"diagnostics"`
-	Execution     ExecutionConfig     `json:"execution"`
+	ModelOrder            map[string][]int    `json:"model_order,omitempty"`
+	Maintenance           bool                `json:"maintenance,omitempty"`
+	AutomaticProbesPaused bool                `json:"automatic_probes_paused,omitempty"`
+	Routing               routekit.Config     `json:"routing"`
+	Quality               QualityConfig       `json:"quality"`
+	Health                HealthConfig        `json:"health"`
+	Recovery              RecoveryConfig      `json:"recovery"`
+	Notifications         NotificationsConfig `json:"notifications"`
+	Policies              HealthPolicies      `json:"policies"`
+	Probes                ProbeConfig         `json:"probes"`
+	Diagnostics           DiagnosticsConfig   `json:"diagnostics"`
+	Execution             ExecutionConfig     `json:"execution"`
 }
 type Snapshot struct {
 	Revision int64  `json:"revision"`
@@ -89,6 +93,18 @@ func DefaultConfig() Config {
 }
 
 func (c Config) Validate() error {
+	for name, ids := range c.ModelOrder {
+		seen := map[int]bool{}
+		if strings.TrimSpace(name) == "" {
+			return errors.New("invalid model name")
+		}
+		for _, id := range ids {
+			if id <= 0 || seen[id] {
+				return errors.New("invalid model channel order")
+			}
+			seen[id] = true
+		}
+	}
 	if len(c.Routing.Lines) > 1000 {
 		return errors.New("too many lines")
 	}
@@ -145,6 +161,12 @@ func (c Config) Validate() error {
 
 func validatePolicy(p EffectivePolicy) error {
 	q, h, r := p.Quality, p.Health, p.Recovery
+	if r.Mode != "" && r.Mode != "inspect" && r.Mode != "restore" {
+		return errors.New("unsupported recovery mode")
+	}
+	if r.Mode != "" && (r.Successes < 1 || r.Successes > r.Attempts) {
+		return errors.New("successes must be between one and attempts")
+	}
 	if r.CoverageMode != "" && r.CoverageMode != "per_alias" && r.CoverageMode != "all" {
 		return errors.New("recovery coverage_mode must be per_alias or all")
 	}
@@ -172,10 +194,10 @@ func validatePolicy(p EffectivePolicy) error {
 	if h.SuccessThreshold < 0 || h.SuccessThreshold > 1 || h.FailureThreshold < 0 || h.FailureThreshold > 1 {
 		return errors.New("health thresholds must be between zero and one")
 	}
-	if h.Action != "disable" && h.Action != "deprioritize" {
+	if h.Action != "disable" && h.Action != "deprioritize" && h.Action != "observe" {
 		return errors.New("invalid health action")
 	}
-	if h.Scope != "channel" && h.Scope != "model" && h.Scope != "both" {
+	if h.Scope != "model" {
 		return errors.New("invalid health scope")
 	}
 	if r.IntervalSeconds < 10 || r.IntervalSeconds > 604800 || r.Attempts < 1 || r.Attempts > 100 || r.TimeoutSeconds < 1 || r.TimeoutSeconds > 300 || r.StartHour < 0 || r.StartHour > 23 || r.EndHour < 0 || r.EndHour > 24 {

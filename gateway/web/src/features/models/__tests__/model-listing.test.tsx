@@ -794,9 +794,11 @@ it('keeps all columns while collapsing tags and connection counts', async () => 
     },
   ])
   expect(screen.getByText('Channels 1 · Groups 2')).toBeVisible()
-  expect(
-    screen.getByRole('columnheader', { name: 'Sync policy' })
-  ).toBeVisible()
+  expect(screen.queryByRole('columnheader', { name: 'Sync policy' })).toBeNull()
+  expect(screen.queryByRole('columnheader', { name: 'Tags' })).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: 'View' }))
+  await userEvent.click(screen.getByRole('menuitemcheckbox', { name: 'Tags' }))
+  await userEvent.keyboard('{Escape}')
   expect(screen.getByRole('columnheader', { name: 'Tags' })).toBeVisible()
   expect(screen.getByText('Tools')).toBeVisible()
   expect(screen.queryByText('Files')).not.toBeInTheDocument()

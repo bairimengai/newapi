@@ -34,7 +34,9 @@ const notificationEventSchema = z
 const positive = z.number().int().min(1)
 const ratio = z.number().min(0).max(1)
 export const modelSchema = z.object({
+  max_inflight: z.number().int().min(0).max(10000).optional(),
   position: z.number().int().nonnegative().optional(),
+  mix_position: z.number().int().nonnegative().optional(),
   name: z
     .string()
     .min(1)
@@ -57,10 +59,30 @@ export const routeChannelSchema = z.object({
   model_mode: z.enum(['rotate', 'priority']),
   models: z.array(modelSchema),
 })
+const mixTargetSchema = z.object({
+  channel_id: positive,
+  model: modelSchema.shape.name,
+})
+const weightedTargetSchema = mixTargetSchema.extend({
+  weight: positive.max(1_000_000_000),
+})
+const mixGroupSchema = z.object({
+  after_singles: z.number().int().nonnegative().optional(),
+  id: z.string().trim().min(1),
+  weight: positive.max(1_000_000_000),
+  members: z
+    .array(weightedTargetSchema.extend({ backup: mixTargetSchema.optional() }))
+    .min(1),
+})
+export type MixTarget = z.infer<typeof mixTargetSchema>
+export type MixGroup = z.infer<typeof mixGroupSchema>
 export const poolSchema = z.object({
   alias: z.string().trim().min(1),
   mode: z.enum(['sequential', 'weighted', 'model_priority']),
   channels: z.array(routeChannelSchema),
+  mix_ordered: z.boolean().optional(),
+  mix_groups: z.array(mixGroupSchema).optional(),
+  mix_singles: z.array(weightedTargetSchema).optional(),
 })
 export const lineSchema = z.object({
   id: z.string().trim().min(1),
@@ -95,11 +117,12 @@ export const healthSchema = z.object({
   success_threshold: ratio,
   failure_threshold: ratio,
   instant_failure: z.boolean(),
-  action: z.enum(['disable', 'deprioritize']),
+  action: z.enum(['disable', 'deprioritize', 'observe']),
   scope: z.enum(['model', 'channel', 'both']),
 })
 
 export const recoverySchema = z.object({
+  mode: z.enum(['inspect', 'restore']).optional(),
   coverage_mode: z.enum(['', 'per_alias', 'all']).optional(),
   cooldown_seconds: z.number().int().min(0).max(604800).optional(),
   probe_interval_ms: z.number().int().min(0).max(60000).optional(),
@@ -116,6 +139,7 @@ export const recoverySchema = z.object({
 
 export const configSchema = z
   .object({
+    model_order: z.record(z.string(), z.array(positive)).optional(),
     routing: z.object({
       lines: z.array(lineSchema),
       bindings: z.object({
@@ -127,6 +151,8 @@ export const configSchema = z
     quality: qualitySchema,
     health: healthSchema,
     recovery: recoverySchema,
+    maintenance: z.boolean().optional(),
+    automatic_probes_paused: z.boolean().optional(),
     notifications: z.object({
       enabled: z.boolean(),
       recipients: z.array(z.email()).max(20),
@@ -160,6 +186,19 @@ export const configSchema = z
     policies: z
       .object({
         enabled: z.boolean(),
+        templates: z
+          .array(
+            z.object({
+              name: z.string().trim().min(1).max(80),
+              policy: z.object({
+                quality: qualitySchema,
+                health: healthSchema,
+                recovery: recoverySchema,
+              }),
+            })
+          )
+          .max(100)
+          .optional(),
         shared: z
           .object({
             quality: qualitySchema,
@@ -171,6 +210,7 @@ export const configSchema = z
           .array(
             z.object({
               scope: z.enum(['line', 'alias', 'candidate']),
+              candidate_health_only: z.boolean().optional(),
               line_id: z.string().min(1),
               alias: z.string().optional(),
               channel_id: positive.optional(),
@@ -351,6 +391,7 @@ export type Version = {
   note: string
 }
 export type NativeChannel = {
+  priority?: number
   id: number
   name: string
   status: number
@@ -375,6 +416,15 @@ export type HealthState = {
   reason: string
   force_until: number
   next_probe: number
+}
+export type CandidateEdit = {
+  scope: 'route_candidate'
+  line_id: string
+  alias: string
+  channel_id: number
+  model: string
+  epoch: number
+  status: 'available' | 'deprioritized' | 'disabled'
 }
 export type StateAction = {
   key: string

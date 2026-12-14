@@ -149,6 +149,7 @@ func TestRecoveryRoundsAndManualDisable(t *testing.T) {
 	e := testEngine(t, r)
 	now := time.Now()
 	s, _ := sample(t, e, "k", "fail", now, Failure)
+	now = s.Since // The first snapshot may initialize the state after the sample timestamp.
 	probe := func(round, id string, o Outcome) (State, *Event, error) {
 		return e.Recover("k", Probe{RoundID: round, RequestID: id, Epoch: s.Epoch, At: now, Outcome: o})
 	}
@@ -251,6 +252,7 @@ func TestRecoveryRequiresEveryCoverageTarget(t *testing.T) {
 	e := testEngine(t, r)
 	now := time.Now()
 	s, _ := sample(t, e, "channel:1", "failed", now, Failure)
+	now = s.Since // The first snapshot may initialize the state after the sample timestamp.
 	probe := Probe{RoundID: "round", RequestID: "m1-1", Epoch: s.Epoch, At: now, Outcome: Success, CoverageTarget: "m1", CoverageTargets: []string{"m1", "m2"}}
 	state, event, err := e.Recover("channel:1", probe)
 	if err != nil || event != nil || state.Phase != Disabled {

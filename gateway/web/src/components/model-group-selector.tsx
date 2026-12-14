@@ -69,6 +69,7 @@ import {
 } from './model-group-selector/layout'
 
 interface ModelOption {
+  kind?: 'alias' | 'real'
   label: string
   value: string
   category?: string
@@ -587,13 +588,19 @@ export const ModelGroupSelector: React.FC<ModelGroupSelectorProps> = ({
     () => groups.find((group) => group.value === selectedGroup),
     [groups, selectedGroup]
   )
+  const [kind, setKind] = useState<'alias' | 'real' | null>(null)
+  const categorized = models.some((model) => model.kind)
+  const activeKind = kind ?? currentModel?.kind ?? 'real'
   const filteredModels = useMemo(() => {
+    const visible = categorized
+      ? models.filter((model) => model.kind === activeKind)
+      : models
     const query = searchQuery.trim().toLowerCase()
     if (!query) {
-      return models
+      return visible
     }
 
-    return models.filter((model) => {
+    return visible.filter((model) => {
       const searchableText = [
         model.label,
         model.value,
@@ -605,11 +612,12 @@ export const ModelGroupSelector: React.FC<ModelGroupSelectorProps> = ({
 
       return searchableText.includes(query)
     })
-  }, [models, searchQuery])
+  }, [models, searchQuery, categorized, activeKind])
 
   const handleModelChange = useCallback(
     (value: string) => {
       onModelChange(value)
+      setKind(null)
       setOpen(false)
       setSearchQuery('')
     },
@@ -618,6 +626,7 @@ export const ModelGroupSelector: React.FC<ModelGroupSelectorProps> = ({
 
   const handleGroupChange = useCallback(
     (value: string) => {
+      setKind(null)
       onGroupChange(value)
     },
     [onGroupChange]
@@ -729,6 +738,23 @@ export const ModelGroupSelector: React.FC<ModelGroupSelectorProps> = ({
       filter={() => 1}
       shouldFilter={false}
     >
+      {categorized && (
+        <div className='bg-muted mb-1 flex shrink-0 gap-1 rounded-lg p-1'>
+          {(['alias', 'real'] as const).map((value) => (
+            <Button
+              key={value}
+              type='button'
+              size='sm'
+              className='h-7 flex-1 text-xs'
+              variant={activeKind === value ? 'outline' : 'ghost'}
+              aria-pressed={activeKind === value}
+              onClick={() => setKind(value)}
+            >
+              {t(value === 'alias' ? 'Model aliases' : 'Real models')}
+            </Button>
+          ))}
+        </div>
+      )}
       <CommandInput
         className='h-8 text-[13px]'
         onValueChange={setSearchQuery}

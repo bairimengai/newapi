@@ -26,7 +26,7 @@ func ValidateRule(r Rule) error {
 	if math.IsNaN(r.Threshold) || math.IsInf(r.Threshold, 0) || r.Threshold < 0 || r.Threshold > 1 {
 		return fmt.Errorf("threshold must be in [0,1]")
 	}
-	if r.Action != "disable" && r.Action != "deprioritize" {
+	if r.Action != "disable" && r.Action != "deprioritize" && r.Action != "observe" {
 		return fmt.Errorf("action must be disable or deprioritize")
 	}
 	if r.CooldownSeconds < 0 || r.RecoveryAttempts < 1 || r.RecoveryAttempts > 10000 || r.RecoverySuccesses < 1 || r.RecoverySuccesses > r.RecoveryAttempts {
@@ -284,7 +284,7 @@ func (e *Engine) Observe(key string, sample Sample) (State, *Event, error) {
 	// applying a maximum sample count. Stable ordering preserves equal timestamps.
 	sort.SliceStable(s.Samples, func(i, j int) bool { return s.Samples[i].At.Before(s.Samples[j].At) })
 	prune(s, now)
-	if s.Phase == Forced || !s.Complete {
+	if s.Phase == Forced || !s.Complete || s.Rule.Action == "observe" {
 		return clone(*s), ev, nil
 	}
 	reason := ""
@@ -371,7 +371,7 @@ func (e *Engine) Recover(key string, probe Probe) (State, *Event, error) {
 	if s.Phase != Disabled && s.Phase != Deprioritized {
 		return clone(*s), ev, nil
 	}
-	if s.Manual {
+	if s.Manual && !probe.AllowManualRecovery {
 		return clone(*s), ev, nil
 	}
 	if !probe.BypassCooldown && probe.At.Before(s.Since.Add(time.Duration(s.Rule.CooldownSeconds)*time.Second)) {
@@ -452,6 +452,7 @@ func (e *Engine) Recover(key string, probe Probe) (State, *Event, error) {
 	if ready && s.Complete {
 		before := s.Phase
 		ev = event(s, "recovered", before, "probe_success_threshold", probe.At)
+		s.Manual = false
 		s.Phase = Available
 		s.Since = probe.At
 		fresh(s, probe.At)

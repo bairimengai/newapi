@@ -191,6 +191,8 @@ export function ModelsTable() {
     columns,
     totalCount,
     initialColumnVisibility: {
+      tags: false,
+      sync_official: false,
       description: false,
       id: false,
       vendor_id: false,
@@ -248,6 +250,7 @@ export function ModelsTable() {
           : t('No models available. Create your first model to get started.')
       }
       skeletonKeyPrefix='model-skeleton'
+      tableClassName='sm:[&_tbody_td]:py-1'
       applyHeaderSize
       pinnedColumns={[
         { columnId: 'model_name', side: 'left' },

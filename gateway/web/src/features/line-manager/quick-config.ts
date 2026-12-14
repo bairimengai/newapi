@@ -16,7 +16,28 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { configSchema, type Config, type Line, type Pool } from './types'
+import {
+  configSchema,
+  type Config,
+  type Line,
+  type NativeChannel,
+  type Pool,
+} from './types'
+
+export function aliasExists(
+  alias: string,
+  lines: Line[],
+  channels: NativeChannel[]
+) {
+  return (
+    lines.some((line) =>
+      line.pools.some((pool) => pool.alias.trim() === alias)
+    ) ||
+    channels.some((channel) =>
+      channel.models.split(',').some((model) => model.trim() === alias)
+    )
+  )
+}
 
 export type CandidateSelection = {
   lineID: string

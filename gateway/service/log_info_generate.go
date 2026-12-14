@@ -65,6 +65,17 @@ func appendRequestPath(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other
 	}
 }
 
+const LineTargetModelKey = "line_manager_target_model"
+
+// A retry may use another upstream after billing has been reserved. Keep the
+// requested alias in the usage log and the billing identity in admin_info.
+func usageModelName(ctx *gin.Context, info *relaycommon.RelayInfo, billingName string) string {
+	if ctx != nil && ctx.GetString(LineTargetModelKey) != "" && info.OriginModelName != "" {
+		return info.OriginModelName
+	}
+	return billingName
+}
+
 // AppendRelayLogAdminInfo records relay routing and conversion diagnostics in
 // the admin-only scope shared by successful and failed request logs.
 func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other *model.LogOther) {

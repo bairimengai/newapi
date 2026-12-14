@@ -126,7 +126,7 @@ export function ProbeBatchesPanel() {
       </div>
       <p className='text-muted-foreground text-sm'>
         {t(
-          'One valid probe reply clears the automatic penalty on the target. Short replies qualify even below the minimum output for user requests. Probes may consume upstream tokens.'
+          'One valid probe reply restores a manually or automatically disabled target. Short replies qualify even below the minimum output for user requests. Probes may consume upstream tokens.'
         )}
       </p>
       {query.isError && (

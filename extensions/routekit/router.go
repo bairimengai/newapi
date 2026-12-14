@@ -81,7 +81,20 @@ func (r *Router) Begin(req Request, eligible Eligibility) (*Session, error) {
 		return nil, ErrUnmanaged
 	}
 	id, source := Resolve(snap.config.Bindings, req.TokenID, req.Group)
-	if id == "" {
+	return r.beginLine(snap, req, eligible, id, source)
+}
+
+// BeginAlias uses the host's resolved alias while retaining the same budgets,
+// health checks and scheduler state as a legacy bound request.
+func (r *Router) BeginAlias(req Request, id, source string) (*Session, error) {
+	if !req.Authorized {
+		return nil, ErrUnauthorized
+	}
+	return r.beginLine(r.active.Load(), req, nil, id, source)
+}
+
+func (r *Router) beginLine(snap *snapshot, req Request, eligible Eligibility, id, source string) (*Session, error) {
+	if id == "" || snap == nil {
 		return nil, ErrUnmanaged
 	}
 	l, ok := snap.lines[id]

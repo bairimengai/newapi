@@ -42,6 +42,8 @@ import { Route as AuthenticatedErrorsErrorRouteImport } from './routes/_authenti
 import { Route as AuthenticatedKeysIndexRouteImport } from './routes/_authenticated/keys/index'
 import { Route as AuthenticatedLineManagerIndexRouteImport } from './routes/_authenticated/line-manager/index'
 import { Route as AuthenticatedLineMonitorIndexRouteImport } from './routes/_authenticated/line-monitor/index'
+import { Route as AuthenticatedModelOperationsIndexRouteImport } from './routes/_authenticated/model-operations/index'
+import { Route as AuthenticatedModelOperationsDetailRouteImport } from './routes/_authenticated/model-operations/detail'
 import { Route as AuthenticatedModelsIndexRouteImport } from './routes/_authenticated/models/index'
 import { Route as AuthenticatedModelsSectionRouteImport } from './routes/_authenticated/models/$section'
 import { Route as AuthenticatedPlaygroundIndexRouteImport } from './routes/_authenticated/playground/index'
@@ -245,6 +247,18 @@ const AuthenticatedLineMonitorIndexRoute =
   AuthenticatedLineMonitorIndexRouteImport.update({
     id: '/line-monitor/',
     path: '/line-monitor/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedModelOperationsIndexRoute =
+  AuthenticatedModelOperationsIndexRouteImport.update({
+    id: '/model-operations/',
+    path: '/model-operations/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedModelOperationsDetailRoute =
+  AuthenticatedModelOperationsDetailRouteImport.update({
+    id: '/model-operations/detail',
+    path: '/model-operations/detail',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedModelsIndexRoute =
@@ -477,6 +491,7 @@ export interface FileRoutesByFullPath {
   '/chat/$chatId': typeof AuthenticatedChatChatIdRoute
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
+  '/model-operations/detail': typeof AuthenticatedModelOperationsDetailRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
@@ -485,6 +500,7 @@ export interface FileRoutesByFullPath {
   '/keys/': typeof AuthenticatedKeysIndexRoute
   '/line-manager/': typeof AuthenticatedLineManagerIndexRoute
   '/line-monitor/': typeof AuthenticatedLineMonitorIndexRoute
+  '/model-operations/': typeof AuthenticatedModelOperationsIndexRoute
   '/models/': typeof AuthenticatedModelsIndexRoute
   '/playground/': typeof AuthenticatedPlaygroundIndexRoute
   '/profile/': typeof AuthenticatedProfileIndexRoute
@@ -543,6 +559,7 @@ export interface FileRoutesByTo {
   '/chat/$chatId': typeof AuthenticatedChatChatIdRoute
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
+  '/model-operations/detail': typeof AuthenticatedModelOperationsDetailRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
@@ -551,6 +568,7 @@ export interface FileRoutesByTo {
   '/keys': typeof AuthenticatedKeysIndexRoute
   '/line-manager': typeof AuthenticatedLineManagerIndexRoute
   '/line-monitor': typeof AuthenticatedLineMonitorIndexRoute
+  '/model-operations': typeof AuthenticatedModelOperationsIndexRoute
   '/models': typeof AuthenticatedModelsIndexRoute
   '/playground': typeof AuthenticatedPlaygroundIndexRoute
   '/profile': typeof AuthenticatedProfileIndexRoute
@@ -613,6 +631,7 @@ export interface FileRoutesById {
   '/_authenticated/chat/$chatId': typeof AuthenticatedChatChatIdRoute
   '/_authenticated/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/_authenticated/errors/$error': typeof AuthenticatedErrorsErrorRoute
+  '/_authenticated/model-operations/detail': typeof AuthenticatedModelOperationsDetailRoute
   '/_authenticated/models/$section': typeof AuthenticatedModelsSectionRoute
   '/_authenticated/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/_authenticated/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
@@ -621,6 +640,7 @@ export interface FileRoutesById {
   '/_authenticated/keys/': typeof AuthenticatedKeysIndexRoute
   '/_authenticated/line-manager/': typeof AuthenticatedLineManagerIndexRoute
   '/_authenticated/line-monitor/': typeof AuthenticatedLineMonitorIndexRoute
+  '/_authenticated/model-operations/': typeof AuthenticatedModelOperationsIndexRoute
   '/_authenticated/models/': typeof AuthenticatedModelsIndexRoute
   '/_authenticated/playground/': typeof AuthenticatedPlaygroundIndexRoute
   '/_authenticated/profile/': typeof AuthenticatedProfileIndexRoute
@@ -682,6 +702,7 @@ export interface FileRouteTypes {
     | '/chat/$chatId'
     | '/dashboard/$section'
     | '/errors/$error'
+    | '/model-operations/detail'
     | '/models/$section'
     | '/usage-logs/$section'
     | '/usage-logs/audit'
@@ -690,6 +711,7 @@ export interface FileRouteTypes {
     | '/keys/'
     | '/line-manager/'
     | '/line-monitor/'
+    | '/model-operations/'
     | '/models/'
     | '/playground/'
     | '/profile/'
@@ -748,6 +770,7 @@ export interface FileRouteTypes {
     | '/chat/$chatId'
     | '/dashboard/$section'
     | '/errors/$error'
+    | '/model-operations/detail'
     | '/models/$section'
     | '/usage-logs/$section'
     | '/usage-logs/audit'
@@ -756,6 +779,7 @@ export interface FileRouteTypes {
     | '/keys'
     | '/line-manager'
     | '/line-monitor'
+    | '/model-operations'
     | '/models'
     | '/playground'
     | '/profile'
@@ -817,6 +841,7 @@ export interface FileRouteTypes {
     | '/_authenticated/chat/$chatId'
     | '/_authenticated/dashboard/$section'
     | '/_authenticated/errors/$error'
+    | '/_authenticated/model-operations/detail'
     | '/_authenticated/models/$section'
     | '/_authenticated/usage-logs/$section'
     | '/_authenticated/usage-logs/audit'
@@ -825,6 +850,7 @@ export interface FileRouteTypes {
     | '/_authenticated/keys/'
     | '/_authenticated/line-manager/'
     | '/_authenticated/line-monitor/'
+    | '/_authenticated/model-operations/'
     | '/_authenticated/models/'
     | '/_authenticated/playground/'
     | '/_authenticated/profile/'
@@ -1108,6 +1134,20 @@ declare module '@tanstack/react-router' {
       path: '/line-monitor'
       fullPath: '/line-monitor/'
       preLoaderRoute: typeof AuthenticatedLineMonitorIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/model-operations/': {
+      id: '/_authenticated/model-operations/'
+      path: '/model-operations'
+      fullPath: '/model-operations/'
+      preLoaderRoute: typeof AuthenticatedModelOperationsIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/model-operations/detail': {
+      id: '/_authenticated/model-operations/detail'
+      path: '/model-operations/detail'
+      fullPath: '/model-operations/detail'
+      preLoaderRoute: typeof AuthenticatedModelOperationsDetailRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/models/': {
@@ -1446,6 +1486,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedChatChatIdRoute: typeof AuthenticatedChatChatIdRoute
   AuthenticatedDashboardSectionRoute: typeof AuthenticatedDashboardSectionRoute
   AuthenticatedErrorsErrorRoute: typeof AuthenticatedErrorsErrorRoute
+  AuthenticatedModelOperationsDetailRoute: typeof AuthenticatedModelOperationsDetailRoute
   AuthenticatedModelsSectionRoute: typeof AuthenticatedModelsSectionRoute
   AuthenticatedUsageLogsSectionRoute: typeof AuthenticatedUsageLogsSectionRoute
   AuthenticatedUsageLogsAuditRoute: typeof AuthenticatedUsageLogsAuditRoute
@@ -1454,6 +1495,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedKeysIndexRoute: typeof AuthenticatedKeysIndexRoute
   AuthenticatedLineManagerIndexRoute: typeof AuthenticatedLineManagerIndexRoute
   AuthenticatedLineMonitorIndexRoute: typeof AuthenticatedLineMonitorIndexRoute
+  AuthenticatedModelOperationsIndexRoute: typeof AuthenticatedModelOperationsIndexRoute
   AuthenticatedModelsIndexRoute: typeof AuthenticatedModelsIndexRoute
   AuthenticatedPlaygroundIndexRoute: typeof AuthenticatedPlaygroundIndexRoute
   AuthenticatedProfileIndexRoute: typeof AuthenticatedProfileIndexRoute
@@ -1476,6 +1518,8 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedChatChatIdRoute: AuthenticatedChatChatIdRoute,
   AuthenticatedDashboardSectionRoute: AuthenticatedDashboardSectionRoute,
   AuthenticatedErrorsErrorRoute: AuthenticatedErrorsErrorRoute,
+  AuthenticatedModelOperationsDetailRoute:
+    AuthenticatedModelOperationsDetailRoute,
   AuthenticatedModelsSectionRoute: AuthenticatedModelsSectionRoute,
   AuthenticatedUsageLogsSectionRoute: AuthenticatedUsageLogsSectionRoute,
   AuthenticatedUsageLogsAuditRoute: AuthenticatedUsageLogsAuditRoute,
@@ -1484,6 +1528,8 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedKeysIndexRoute: AuthenticatedKeysIndexRoute,
   AuthenticatedLineManagerIndexRoute: AuthenticatedLineManagerIndexRoute,
   AuthenticatedLineMonitorIndexRoute: AuthenticatedLineMonitorIndexRoute,
+  AuthenticatedModelOperationsIndexRoute:
+    AuthenticatedModelOperationsIndexRoute,
   AuthenticatedModelsIndexRoute: AuthenticatedModelsIndexRoute,
   AuthenticatedPlaygroundIndexRoute: AuthenticatedPlaygroundIndexRoute,
   AuthenticatedProfileIndexRoute: AuthenticatedProfileIndexRoute,

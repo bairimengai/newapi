@@ -35,6 +35,8 @@ func Register(group *gin.RouterGroup) {
 	RegisterAnalytics(group)
 	RegisterExports(group)
 	group.GET("/traffic", trafficHTTP)
+	group.GET("/mix-traffic", mixTrafficHTTP)
+	group.GET("/operations/window", operationsWindowHTTP)
 	RegisterExecutionMetrics(group)
 	RegisterSpoolManagement(group)
 	RegisterCluster(group)
@@ -50,42 +52,49 @@ func Register(group *gin.RouterGroup) {
 	})
 	group.GET("/channels", func(c *gin.Context) {
 		var channels []model.Channel
-		if err := Default.db.Select("id", "name", "status", "models", "group").Order("id").Find(&channels).Error; err != nil {
+		if err := Default.db.Select("id", "name", "status", "models", "group", "priority").Order("id").Find(&channels).Error; err != nil {
 			fail(c, err)
 			return
 		}
 		result := make([]gin.H, 0, len(channels))
 		for _, ch := range channels {
-			result = append(result, gin.H{"id": ch.Id, "name": ch.Name, "status": ch.Status, "models": ch.Models, "group": ch.Group})
+			result = append(result, gin.H{"id": ch.Id, "name": ch.Name, "status": ch.Status, "models": ch.Models, "group": ch.Group, "priority": ch.GetPriority()})
 		}
 		ok(c, result)
 	})
 	group.POST("/preview", func(c *gin.Context) {
 		var input struct {
 			Config Config `json:"config"`
+			Quick  bool   `json:"quick_enable"`
 		}
 		if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 2<<20), &input); err != nil {
 			fail(c, err)
 			return
 		}
+		input.Config.normalizeModelHealth()
 		if err := input.Config.Validate(); err != nil {
 			fail(c, err)
 			return
 		}
 		impacts, warnings := Default.Preview(input.Config)
+		if input.Quick {
+			impacts = append(impacts, Default.quickHealthPreview(input.Config)...)
+		}
 		ok(c, gin.H{"impacts": impacts, "warnings": warnings})
 	})
 	group.PUT("/config", func(c *gin.Context) {
 		var input struct {
-			Expected int64  `json:"expected_revision"`
-			Config   Config `json:"config"`
-			Note     string `json:"note"`
+			Quick    bool            `json:"quick_enable"`
+			Edits    []candidateEdit `json:"candidate_edits"`
+			Expected int64           `json:"expected_revision"`
+			Config   Config          `json:"config"`
+			Note     string          `json:"note"`
 		}
 		if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 2<<20), &input); err != nil {
 			fail(c, err)
 			return
 		}
-		snapshot, err := Default.Publish(input.Expected, input.Config, c.GetInt("id"), input.Note)
+		snapshot, err := Default.publish(input.Expected, input.Config, c.GetInt("id"), input.Note, input.Quick, input.Edits...)
 		if err != nil {
 			fail(c, err)
 			return
@@ -128,22 +137,28 @@ func Register(group *gin.RouterGroup) {
 		ok(c, snapshot)
 	})
 	group.GET("/states", func(c *gin.Context) { ok(c, Default.States()) })
-	group.POST("/states/enable-auto", func(c *gin.Context) {
-		var input struct {
-			Key   string `json:"key"`
-			Epoch uint64 `json:"epoch"`
+	epochAction := func(action, resultKey string) gin.HandlerFunc {
+		return func(c *gin.Context) {
+			var input struct {
+				Key   string `json:"key"`
+				Epoch uint64 `json:"epoch"`
+			}
+			if err := common.DecodeJson(c.Request.Body, &input); err != nil || input.Epoch == 0 || input.Key == "" {
+				fail(c, errors.New("key and positive epoch required"))
+				return
+			}
+			err := Default.applyHealthAction(input.Key, action, 0, fmt.Sprintf("%s by administrator #%d", action, c.GetInt("id")), input.Epoch)
+			if err != nil && !errors.Is(err, errAutoEnableSkipped) {
+				fail(c, err)
+				return
+			}
+			ok(c, gin.H{resultKey: err == nil})
 		}
-		if err := common.DecodeJson(c.Request.Body, &input); err != nil || input.Epoch == 0 || input.Key == "" {
-			fail(c, errors.New("key and positive epoch required"))
-			return
-		}
-		err := Default.applyHealthAction(input.Key, "enable_auto", 0, fmt.Sprintf("Bulk enable by administrator #%d", c.GetInt("id")), input.Epoch)
-		if err != nil && !errors.Is(err, errAutoEnableSkipped) {
-			fail(c, err)
-			return
-		}
-		ok(c, gin.H{"enabled": err == nil})
-	})
+	}
+	group.POST("/states/enable-auto", epochAction("enable_auto", "enabled"))
+	group.POST("/states/disable-selected", epochAction("disable_selected", "disabled"))
+	group.POST("/states/probe-disabled", epochAction("probe_disabled", "queued"))
+	group.POST("/states/probe-auto", epochAction("probe_auto", "queued"))
 	group.POST("/states/action", func(c *gin.Context) {
 		var input struct {
 			Key      string `json:"key"`

@@ -90,6 +90,157 @@ afterEach(() => {
 })
 
 describe('routing quick operations', () => {
+  it('creates and selects a line with ordered models across channels, then switches back', async () => {
+    const config = configFixture()
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: [] },
+    })
+    const put = vi.spyOn(api, 'put').mockImplementation(async (_, body) => ({
+      data: {
+        success: true,
+        data: {
+          config: (body as { config: typeof config }).config,
+          revision: 8,
+        },
+      },
+    }))
+    const user = await renderEditor(config, false, true)
+    await user.click(
+      await screen.findByRole('button', { name: 'Quick create' })
+    )
+    const dialog = within(await screen.findByRole('dialog'))
+    const name = dialog.getByLabelText('Line name')
+    await user.type(name, 'daily')
+    expect(dialog.getByRole('button', { name: 'Add to draft' })).toBeDisabled()
+    await user.clear(name)
+    await user.type(name, 'fast')
+    const alias = dialog.getByLabelText('Public model alias (optional)')
+    await user.type(alias, 'model-one')
+    expect(dialog.getByRole('alert')).toHaveTextContent('Model alias conflicts')
+    await user.clear(alias)
+    await user.click(
+      dialog.getByRole('checkbox', { name: /model-two.*Backup/ })
+    )
+    const search = dialog.getByLabelText('Search models or channels')
+    await user.type(search, 'Primary')
+    expect(dialog.getAllByRole('checkbox')).toHaveLength(2)
+    await user.click(
+      dialog.getByRole('checkbox', { name: /model-one.*Primary/ })
+    )
+    await user.click(
+      dialog.getByRole('checkbox', { name: /model-two.*Primary/ })
+    )
+    await user.click(dialog.getByRole('button', { name: 'Create and save' }))
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1))
+    const saved = (put.mock.calls[0][1] as { config: typeof config }).config
+    expect(saved.routing.bindings).toEqual(config.routing.bindings)
+    expect(saved.routing.lines[1]).toMatchObject({
+      id: 'fast',
+      pools: [
+        {
+          alias: 'fast',
+          channels: [
+            { id: 2, models: [{ name: 'model-two', position: 1 }] },
+            {
+              id: 1,
+              models: [
+                { name: 'model-one', position: 2 },
+                { name: 'model-two', position: 3 },
+              ],
+            },
+          ],
+        },
+      ],
+    })
+    const nav = within(screen.getByRole('navigation', { name: 'Lines' }))
+    expect(nav.getByRole('button', { name: 'fast' })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    )
+    await user.click(nav.getByRole('button', { name: 'daily' }))
+    expect(screen.getByRole('region', { name: 'a' })).toBeInTheDocument()
+  })
+
+  it('keeps an existing draft local when creating a line', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: [] },
+    })
+    const put = vi.spyOn(api, 'put')
+    const user = await renderEditor(configFixture(), false, true)
+    await user.click(
+      await screen.findByRole('button', { name: 'Add model alias' })
+    )
+    await user.type(screen.getByLabelText('Public model alias'), 'pending')
+    await user.click(screen.getByRole('button', { name: 'Add' }))
+    await user.click(screen.getByRole('button', { name: 'Quick create' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    await user.type(dialog.getByLabelText('Line name'), 'local')
+    await user.click(
+      dialog.getByRole('checkbox', { name: /model-one.*Primary/ })
+    )
+    await user.click(dialog.getByRole('button', { name: 'Add to draft' }))
+    expect(screen.getByRole('region', { name: 'local' })).toBeInTheDocument()
+    expect(put).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled()
+  })
+
+  it('shows the actual line penalty and saves a status-only change with its observed epoch', async () => {
+    const config = configFixture()
+    config.policies = { enabled: true, overrides: [] }
+    const state = {
+      key: 'candidate',
+      scope: 'route_candidate',
+      line_id: 'daily',
+      alias: 'a',
+      channel_id: 1,
+      model: 'model-one',
+      status: 'disabled',
+      auto_disabled: true,
+      epoch: 11,
+    }
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: {
+        success: true,
+        data: [
+          { ...state, key: 'other', line_id: 'default', epoch: 77 },
+          state,
+        ],
+      },
+    })
+    const put = vi.spyOn(api, 'put').mockResolvedValue({
+      data: { success: true, data: { config, revision: 8 } },
+    })
+    const user = await renderEditor(config, false, true)
+    expect(
+      await screen.findByText('Automatically disabled')
+    ).toBeInTheDocument()
+    await user.selectOptions(
+      screen.getByLabelText('Model health status #1 / model-one'),
+      'available'
+    )
+    expect(put).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith(
+        '/api/line-manager/config',
+        expect.objectContaining({
+          expected_revision: 7,
+          quick_enable: true,
+          candidate_edits: [
+            {
+              scope: 'route_candidate',
+              line_id: 'daily',
+              alias: 'a',
+              channel_id: 1,
+              model: 'model-one',
+              epoch: 11,
+              status: 'available',
+            },
+          ],
+        })
+      )
+    )
+  })
   it('previews both empty alias pools of a fallback entry line', async () => {
     const config = configFixture()
     const primary = config.routing.lines[0]
@@ -119,6 +270,7 @@ describe('routing quick operations', () => {
     )
     await screen.findByRole('dialog', { name: 'Review configuration impact' })
     expect(preview).toHaveBeenCalledWith('/api/line-manager/preview', {
+      quick_enable: true,
       config: { ...config, health: { ...config.health, min_samples: 30 } },
     })
   })
@@ -238,6 +390,7 @@ describe('routing quick operations', () => {
       await screen.findByRole('button', { name: 'Publish configuration' })
     )
     expect(publish).toHaveBeenCalledWith('/api/line-manager/config', {
+      quick_enable: true,
       expected_revision: 7,
       config: expected,
       note: 'Quick operations',
@@ -286,6 +439,7 @@ describe('routing quick operations', () => {
     }
     other.channels.pop()
     expect(preview).toHaveBeenCalledWith('/api/line-manager/preview', {
+      quick_enable: true,
       config: expected,
     })
   })
@@ -357,6 +511,7 @@ describe('routing quick operations', () => {
       })
     }
     expect(preview).toHaveBeenCalledWith('/api/line-manager/preview', {
+      quick_enable: true,
       config: original,
     })
   })
@@ -397,12 +552,8 @@ describe('routing quick operations', () => {
     await user.click(
       screen.getByRole('tab', { name: 'Scoped health policies' })
     )
-    await user.selectOptions(screen.getByLabelText('Override scope'), 'alias')
-    expect(
-      screen.getByRole('option', { name: 'daily / a' })
-    ).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Add override' }))
-    await user.click(screen.getByText('quality · Explicit override'))
+    await user.click(screen.getByRole('button', { name: 'a' }))
+    await user.click(screen.getByRole('button', { name: 'Customize rule' }))
     fireEvent.change(screen.getByLabelText('Minimum output tokens'), {
       target: { value: '3' },
     })
@@ -413,12 +564,79 @@ describe('routing quick operations', () => {
       await screen.findByRole('button', { name: 'Publish configuration' })
     )
     expect(publish).toHaveBeenCalledWith('/api/line-manager/config', {
+      quick_enable: true,
       expected_revision: 7,
       config: expected,
       note: 'Quick operations',
     })
   })
 
+  it('saves and applies a template to selected aliases and removes empty candidate overrides', async () => {
+    const cfg = configFixture()
+    const pool = cfg.routing.lines[0].pools[0]
+    cfg.routing.lines[0].pools.push({ ...structuredClone(pool), alias: 'b' })
+    const preview = vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: { expected_revision: 7, impacts: [] } },
+    })
+    const user = await renderEditor(cfg, false, true)
+    await user.click(
+      screen.getByRole('tab', { name: 'Scoped health policies' })
+    )
+    await user.click(screen.getByRole('button', { name: 'a' }))
+    await user.selectOptions(
+      screen.getByLabelText('Configuration target'),
+      screen.getByRole('option', { name: '#1 / model-one' })
+    )
+    await user.click(screen.getByRole('button', { name: 'Customize rule' }))
+    fireEvent.change(screen.getByLabelText('Minimum output tokens'), {
+      target: { value: '17' },
+    })
+    await user.type(screen.getByLabelText('Template name'), 'sample')
+    await user.click(
+      screen.getByRole('button', { name: 'Save effective rules as template' })
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Use inherited policy' })
+    )
+    expect(
+      screen.getByRole('button', { name: 'Restore defaults' })
+    ).toBeDisabled()
+    await user.click(screen.getByText(/Apply to multiple entries/))
+    await user.click(screen.getByRole('checkbox', { name: 'a' }))
+    await user.click(screen.getByRole('checkbox', { name: 'b' }))
+    await user.click(
+      screen.getByRole('button', { name: /Apply to selected entries/ })
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Preview and publish' })
+    )
+    await waitFor(() =>
+      expect(preview).toHaveBeenCalledWith(
+        '/api/line-manager/preview',
+        expect.objectContaining({
+          config: expect.objectContaining({
+            policies: expect.objectContaining({
+              templates: [
+                expect.objectContaining({
+                  name: 'sample',
+                  policy: expect.objectContaining({
+                    quality: expect.objectContaining({ min_output_tokens: 17 }),
+                  }),
+                }),
+              ],
+              overrides: ['a', 'b'].map((alias) =>
+                expect.objectContaining({
+                  scope: 'alias',
+                  alias,
+                  quality: expect.objectContaining({ min_output_tokens: 17 }),
+                })
+              ),
+            }),
+          }),
+        })
+      )
+    )
+  })
   it('blocks quick publication when the output token maximum is below the minimum', async () => {
     const post = vi.spyOn(api, 'post')
     const user = await renderEditor(configFixture(), false, true)
@@ -480,6 +698,7 @@ describe('routing quick operations', () => {
       { name: 'third', enabled: true }
     )
     expect(publish).toHaveBeenCalledWith('/api/line-manager/config', {
+      quick_enable: true,
       expected_revision: 7,
       config: changed,
       note: 'Quick operations',
@@ -693,47 +912,31 @@ describe('routing quick operations', () => {
     expect(configSchema.safeParse(config).success).toBe(true)
   })
 
-  it('requires preview before a quick binding and copied line can be published', async () => {
-    const post = vi.spyOn(api, 'post').mockResolvedValue({
-      data: {
-        success: true,
-        data: { impacts: ['daily-copy-1'], warnings: [] },
-      },
+  it('saves real model priority independently of the alias and bindings', async () => {
+    const config = configFixture()
+    const put = vi.spyOn(api, 'put').mockResolvedValue({
+      data: { success: true, data: { config, revision: 8 } },
     })
-    const put = vi.spyOn(api, 'put')
-    const user = await renderEditor()
-    await user.click(screen.getByRole('tab', { name: 'Quick operations' }))
-    await user.click(screen.getByRole('button', { name: /^Copy line daily$/ }))
-    await user.selectOptions(
-      screen.getByLabelText('Switch to line'),
-      'daily-copy-1'
-    )
+    const user = await renderEditor(config, false, true)
+    await user.click(screen.getByRole('tab', { name: 'Real models' }))
     await user.click(
-      screen.getByRole('button', { name: 'Apply binding to draft' })
+      screen.getByRole('button', { name: 'Move up model-one Backup' })
     )
-    expect(put).not.toHaveBeenCalled()
-    expect(post).not.toHaveBeenCalled()
-    await user.click(
-      screen.getByRole('button', { name: 'Preview and publish' })
-    )
-    await screen.findByRole('dialog', { name: 'Review configuration impact' })
-    expect(post).toHaveBeenCalledWith(
-      '/api/line-manager/preview',
-      expect.objectContaining({
-        config: expect.objectContaining({
-          routing: expect.objectContaining({
-            bindings: expect.objectContaining({ global: 'daily-copy-1' }),
-            lines: expect.arrayContaining([
-              expect.objectContaining({ id: 'daily-copy-1' }),
-            ]),
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith(
+        '/api/line-manager/config',
+        expect.objectContaining({
+          config: expect.objectContaining({
+            model_order: { 'model-one': [2, 1] },
+            routing: config.routing,
           }),
-        }),
-      })
+        })
+      )
     )
-    expect(put).not.toHaveBeenCalled()
   })
 
-  it('shows unavailable preset references and keeps binding restoration unchecked', async () => {
+  it('shows unavailable preset references and omits legacy binding controls', async () => {
     const routing = configFixture().routing
     routing.lines[0].pools[0].channels[0].id = 999
     const preset = {
@@ -765,10 +968,10 @@ describe('routing quick operations', () => {
       name: 'Review preset restoration',
     })
     expect(
-      within(dialog).getByRole('checkbox', {
+      within(dialog).queryByRole('checkbox', {
         name: 'Also replace global, group and token bindings',
       })
-    ).not.toBeChecked()
+    ).not.toBeInTheDocument()
     expect(within(dialog).getByText('daily / a / #999')).toBeVisible()
     await user.click(
       within(dialog).getByRole('button', { name: 'Restore to draft' })
@@ -781,27 +984,14 @@ describe('routing quick operations', () => {
     )
   })
 
-  it('searches a public alias across lines and shows exact model order and native configuration links', async () => {
-    const config = copyLine(configFixture(), 'daily')
-    config.routing.lines[1].pools[0].channels[0].id = 999
-    const user = await renderEditor(config)
-    await user.click(screen.getByRole('tab', { name: 'Model directory' }))
-    fireEvent.change(screen.getByLabelText('Search entry model'), {
-      target: { value: 'a' },
-    })
-    expect(screen.getAllByText('model-one → model-two')).toHaveLength(2)
-    expect(screen.getByText(/#999 · Missing channel/)).toBeVisible()
-    expect(
-      screen.getByRole('button', { name: 'Native model pricing' })
-    ).toHaveAttribute('href', '/pricing')
-    expect(
-      screen.getByRole('button', { name: 'Native user permissions' })
-    ).toHaveAttribute('href', '/users')
-    fireEvent.change(screen.getByLabelText('Search entry model'), {
-      target: { value: 'not-configured' },
-    })
-    await waitFor(() =>
-      expect(screen.getByText('No matching entry models')).toBeVisible()
-    )
+  it('filters real models by channel or model name', async () => {
+    const user = await renderEditor()
+    await user.click(screen.getByRole('tab', { name: 'Real models' }))
+    const input = screen.getByLabelText('Search models...')
+    fireEvent.change(input, { target: { value: 'Primary' } })
+    expect(screen.getByText('model-one')).toBeVisible()
+    fireEvent.change(input, { target: { value: 'model-two' } })
+    expect(screen.queryByText('model-one')).not.toBeInTheDocument()
+    expect(screen.getByText('model-two')).toBeVisible()
   })
 })

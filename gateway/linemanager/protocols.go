@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"local/newapi/healthkit"
@@ -286,6 +287,9 @@ func ProtocolQualityForKind(kind string, rule healthkit.QualityRule) healthkit.Q
 }
 
 func (r *Request) ProtocolRetryAllowed(c *gin.Context, o *Observer, apiErr *types.NewAPIError) bool {
+	if o.upstreamStatus == http.StatusUnavailableForLegalReasons || service.IsContentRejection(apiErr) {
+		return false
+	}
 	if o.protocol.kind == "" || o.protocol.kind == "text" {
 		return true
 	}

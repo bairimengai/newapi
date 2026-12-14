@@ -82,6 +82,9 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 	// by the dedicated persistence/spool contracts.
 	connection.SetMaxOpenConns(1)
 	require.NoError(t, db.AutoMigrate(&model.Token{}, &model.Log{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}, &model.SystemInstance{}, &model.SystemTaskLock{}, &model.UserAccessToken{}))
+	previousErrorLog := constant.ErrorLogEnabled
+	constant.ErrorLogEnabled = true
+	t.Cleanup(func() { constant.ErrorLogEnabled = previousErrorLog })
 	previousManager := linemanager.Default
 	previousCount := constant.CountToken
 	previousStreamingTimeout := constant.StreamingTimeout
@@ -126,6 +129,19 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 			firstHeldBalance.Store(int64(held.Quota))
 		}
 		w.Header().Set("Content-Type", "application/json")
+		switch badMode.Load() {
+		case 11:
+			w.WriteHeader(http.StatusUnavailableForLegalReasons)
+			_, _ = io.WriteString(w, `{"error":{"code":400,"type":"upstream_error","message":"response was blocked"}}`)
+			return
+		case 12:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"code":"content_policy_violation","type":"invalid_request_error","message":"filtered by policy"}}`)
+			return
+		case 13:
+			_, _ = io.WriteString(w, `{"model":"lm-real","choices":[{"message":{"role":"assistant","content":""},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":4,"completion_tokens":0}}`)
+			return
+		}
 		if badMode.Load() == 10 {
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprintln(w, `data: {"id":"complete","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hello"}}]}`)
@@ -236,7 +252,7 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 	channels := []model.Channel{{Id: 7201, Type: constant.ChannelTypeOpenAI, Name: "bad", Key: "upstream-test-key", BaseURL: &bad.URL, Models: "lm-real", Group: "default", Status: common.ChannelStatusEnabled}, {Id: 7202, Type: constant.ChannelTypeOpenAI, Name: "good", Key: "upstream-test-key", BaseURL: &good.URL, Models: "lm-real", Group: "default", Status: common.ChannelStatusEnabled}}
 	require.NoError(t, db.Create(&channels).Error)
 	cfg := linemanager.DefaultConfig()
-	cfg.Routing = routekit.Config{Bindings: routekit.Bindings{Global: "daily"}, Lines: []routekit.Line{{ID: "daily", Enabled: true, Budget: routekit.Budget{Candidate: 1, Channel: 1, Line: 2, Total: 2}, Pools: []routekit.Pool{{Alias: "lm-alias", Mode: routekit.Sequential, Channels: []routekit.Channel{{ID: 7201, Enabled: true, Weight: 1, ModelMode: routekit.Rotate, Models: []routekit.Model{{Name: "lm-real", Enabled: true}}}, {ID: 7202, Enabled: true, Weight: 1, ModelMode: routekit.Rotate, Models: []routekit.Model{{Name: "lm-real", Enabled: true}}}}}}}}}
+	cfg.Routing = routekit.Config{Lines: []routekit.Line{{ID: "daily", Enabled: true, Budget: routekit.Budget{Candidate: 1, Channel: 1, Line: 2, Total: 2}, Pools: []routekit.Pool{{Alias: "lm-alias", Mode: routekit.Sequential, Channels: []routekit.Channel{{ID: 7201, Enabled: true, Weight: 1, ModelMode: routekit.Rotate, Models: []routekit.Model{{Name: "lm-real", Enabled: true}}}, {ID: 7202, Enabled: true, Weight: 1, ModelMode: routekit.Rotate, Models: []routekit.Model{{Name: "lm-real", Enabled: true}}}}}}}}}
 	// Each independent request must start with the same failing upstream;
 	// equal-priority sequential channels would intentionally rotate first choice.
 	cfg.Routing.Lines[0].Pools[0].Channels[0].Priority = 1
@@ -278,6 +294,13 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		return len(logs) == 1
 	}, 3*time.Second, 10*time.Millisecond)
 	assert.Equal(t, "lm-alias", logs[0].ModelName)
+	var failed model.Log
+	require.NoError(t, db.Where("request_id = ? AND type = ? AND channel_id = ?", "line-relay-e2e", model.LogTypeError, 7201).First(&failed).Error)
+	other, err := common.StrToMap(failed.Other)
+	require.NoError(t, err)
+	assert.Equal(t, "lm-alias", failed.ModelName)
+	assert.Equal(t, "lm-real", other["upstream_model_name"])
+	assert.Equal(t, true, other["is_model_mapped"])
 	assert.Equal(t, 3, logs[0].PromptTokens)
 	assert.Equal(t, 2, logs[0].CompletionTokens)
 	require.NoError(t, db.First(&user, user.Id).Error)
@@ -505,6 +528,14 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 			engine.ServeHTTP(response, req)
 			var stored linemanager.Trace
 			require.NoError(t, db.First(&stored, "id = ?", scenario.name).Error)
+			if scenario.name == "exhausted-refunds" {
+				var result struct{ Error types.OpenAIError }
+				require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+				assert.Contains(t, result.Error.Message, "lm-alias")
+				assert.Contains(t, result.Error.Message, "503")
+				assert.Contains(t, result.Error.Message, "request id: "+scenario.name)
+				assert.NotContains(t, result.Error.Message, good.URL)
+			}
 			assert.Equal(t, scenario.success, stored.Success, response.Body.String())
 			assert.Equal(t, scenario.attempts, stored.AttemptsCount)
 			if scenario.success {
@@ -665,6 +696,9 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		req.Header.Set("X-Test-Request-Id", id)
 		return req
 	}
+	t.Run("mixed-group-weights-queue-and-designated-backup", func(t *testing.T) {
+		verifyMixedGroupRelay(t, manager, cfg, channels[0], engine, makeRequest)
+	})
 	t.Run("channel-admission-rejection-refunds", func(t *testing.T) {
 		cfg.Execution = linemanager.ExecutionConfig{MaxInflightPerChannel: 1, DisableBackoff: true}
 		_, err := manager.Publish(manager.Snapshot().Revision, cfg, user.Id, "admission fixture")
@@ -890,6 +924,43 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 			if tc.minTokens > 0 {
 				assert.Equal(t, "output_tokens_below_minimum", saved.Attempts[0].QualityReason)
 			}
+		})
+	}
+	for _, tc := range []struct {
+		name          string
+		mode          int32
+		status, calls int
+		message       string
+	}{
+		{"blocked-451", 11, 451, 1, "response was blocked"},
+		{"policy-error-400", 12, 400, 1, "filtered by policy"},
+		{"filtered-completion", 13, 200, 1, "content_filter"},
+		{"retries-exhausted-preserve-last-error", 0, 502, 3, "temporary failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testConfig := cfg
+			line := testConfig.Routing.Lines[0]
+			line.Budget = routekit.Budget{Candidate: 3, Channel: 11, Line: 21, Total: 21}
+			pool := line.Pools[0]
+			if tc.calls > 1 {
+				pool.Channels = pool.Channels[:1]
+			}
+			line.Pools = []routekit.Pool{pool}
+			testConfig.Routing.Lines = []routekit.Line{line}
+			_, err := manager.Publish(manager.Snapshot().Revision, testConfig, user.Id, "test terminal response")
+			require.NoError(t, err)
+			badMode.Store(tc.mode)
+			before, backup := badCalls.Load(), goodCalls.Load()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"lm-alias","messages":[{"role":"user","content":"hello"}]}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+			req.Header.Set("X-Test-Request-Id", tc.name)
+			result := httptest.NewRecorder()
+			engine.ServeHTTP(result, req)
+			assert.Equal(t, tc.status, result.Code)
+			assert.Contains(t, result.Body.String(), tc.message)
+			assert.EqualValues(t, tc.calls, badCalls.Load()-before)
+			assert.Equal(t, backup, goodCalls.Load())
 		})
 	}
 }

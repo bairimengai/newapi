@@ -1,6 +1,8 @@
 package service
 
 import (
+	"net/http"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -15,11 +17,37 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// IsContentRejection identifies a terminal provider decision using protocol
+// fields. A refusal is independent of route availability and retry budgets.
+func IsContentRejection(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	if err.StatusCode == http.StatusUnavailableForLegalReasons || IsViolationFeeCode(err.GetErrorCode()) {
+		return true
+	}
+	blocked := func(code string) bool {
+		switch strings.ToLower(code) {
+		case string(types.ErrorCodePromptBlocked), "content_filter", "content_policy_violation", "moderation_blocked", "safety_blocked":
+			return true
+		}
+		return false
+	}
+	if blocked(string(err.GetErrorCode())) {
+		return true
+	}
+	payload, ok := err.RelayError.(types.OpenAIError)
+	return ok && blocked(payload.Type)
+}
+
 // DecideRelayRetry is the single retry decision for relay attempts. The reason
 // is recorded in the request policy decision events of the log details.
 func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) PolicyDecision {
 	if err == nil {
 		return PolicyDecision{Action: "stop", Reason: "request_completed", Source: "system"}
+	}
+	if IsContentRejection(err) {
+		return PolicyDecision{Action: "stop", Reason: "content_rejection", Source: "upstream"}
 	}
 	if ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		source := RequestPolicy(c).SessionModeSource
@@ -94,6 +122,16 @@ func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, 
 	other.SetPublic("error_type", err.GetErrorType())
 	other.SetPublic("error_code", err.GetErrorCode())
 	other.SetPublic("status_code", err.StatusCode)
+	if channelId > 0 {
+		upstream := relayInfo.GetUpstreamModelName()
+		if target := c.GetString(LineTargetModelKey); target != "" && (upstream == "" || upstream == modelName) {
+			upstream = target
+		}
+		if upstream != "" {
+			other.SetPublic("upstream_model_name", upstream)
+			other.SetPublic("is_model_mapped", upstream != modelName)
+		}
+	}
 	AppendRelayLogAdminInfo(c, relayInfo, other)
 	appendRequestPluginRecord(relayInfo, other)
 	AppendResponseModelLogInfo(relayInfo, other)

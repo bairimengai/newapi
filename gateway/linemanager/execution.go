@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/gin-gonic/gin"
+	"local/newapi/routekit"
 )
 
 // Admission is per process in standalone mode and shared in cluster mode.
@@ -61,13 +62,15 @@ func (e ExecutionConfig) Validate() error {
 
 type channelAdmission struct {
 	active, queued     int
-	changed            chan struct{}
 	redirectable       int
 	redirectGeneration uint64
 }
 type executionControl struct {
 	mu               sync.Mutex
 	channels         map[int]*channelAdmission
+	models           map[admissionModel]int
+	groups           map[admissionGroup]*groupSlots
+	changed          chan struct{}
 	selections       int64
 	selectionNS      int64
 	rejected         int64
@@ -75,79 +78,8 @@ type executionControl struct {
 }
 
 func (x *executionControl) acquire(ctx context.Context, channel int, cfg ExecutionConfig, allowRedirect bool) (func(), error) {
-	x.mu.Lock()
-	if x.channels == nil {
-		x.channels = map[int]*channelAdmission{}
-	}
-	s := x.channels[channel]
-	if s == nil {
-		s = &channelAdmission{changed: make(chan struct{})}
-		x.channels[channel] = s
-	}
-	queued := false
-	generation := s.redirectGeneration
-	defer func() {
-		if queued {
-			s.queued--
-			if allowRedirect && generation == s.redirectGeneration {
-				s.redirectable--
-			}
-		}
-		if s.active == 0 && s.queued == 0 {
-			delete(x.channels, channel)
-		}
-		x.mu.Unlock()
-	}()
-	timer := time.NewTimer(time.Duration(cfg.normalized().QueueTimeoutMS) * time.Millisecond)
-	defer timer.Stop()
-	for cfg.MaxInflightPerChannel > 0 && s.active >= cfg.MaxInflightPerChannel {
-		if !queued {
-			if s.queued >= cfg.MaxQueuedPerChannel {
-				x.rejected++
-				return nil, errors.New("channel concurrency and queue capacity exhausted")
-			}
-			s.queued++
-			queued = true
-			if allowRedirect {
-				s.redirectable++
-			}
-		}
-		changed := s.changed
-		x.mu.Unlock()
-		var err error
-		select {
-		case <-ctx.Done():
-			err = ctx.Err()
-		case <-timer.C:
-			err = errors.New("channel admission queue timed out")
-		case <-changed:
-		}
-		x.mu.Lock()
-		if allowRedirect && generation != s.redirectGeneration {
-			return nil, errQueueRedistributed
-		}
-		if err != nil {
-			x.rejected++
-			return nil, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	s.active++
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			x.mu.Lock()
-			s.active--
-			close(s.changed)
-			s.changed = make(chan struct{})
-			if s.active == 0 && s.queued == 0 {
-				delete(x.channels, channel)
-			}
-			x.mu.Unlock()
-		})
-	}, nil
+	_, release, err := x.reserve(ctx, []routekit.Target{{ChannelID: channel}}, cfg, allowRedirect)
+	return release, err
 }
 
 func parseRetryAfter(value string, now time.Time) time.Duration {
@@ -273,7 +205,7 @@ func (r *Request) beginExecution(c *gin.Context) error {
 	r.releaseAdmission = nil
 	if release == nil {
 		var err error
-		release, err = r.Manager.acquireSharedAdmission(r.context, r.Target.ChannelID, r.Config.Execution)
+		_, release, err = r.Manager.reserveAdmission(r.context, r.admissionChoices(false), r.Config.Execution, false)
 		if err != nil {
 			return err
 		}
@@ -359,6 +291,9 @@ func (m *Manager) ExecutionStatus() gin.H {
 	for _, s := range x.channels {
 		active += s.active
 		queued += s.queued
+	}
+	for _, g := range x.groups {
+		queued += len(g.waiting)
 	}
 	rejected, selections, selectionNS := x.rejected, x.selections, x.selectionNS
 	x.mu.Unlock()

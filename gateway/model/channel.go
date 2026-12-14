@@ -553,6 +553,9 @@ func GetChannelById(id int, selectAll bool) (*Channel, error) {
 	return channel, nil
 }
 
+// CheckChannelNames is installed by the gateway when alias routing is active.
+var CheckChannelNames func(*gorm.DB, []Channel) error
+
 func BatchInsertChannels(channels []Channel) error {
 	if len(channels) == 0 {
 		return nil
@@ -568,6 +571,12 @@ func BatchInsertChannels(channels []Channel) error {
 		}
 	}()
 
+	if CheckChannelNames != nil {
+		if err := CheckChannelNames(tx, channels); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
 	// Keep each chunk backed by channels so generated IDs reach the caller.
 	for chunk := range slices.Chunk(channels, 50) {
 		if err := tx.Create(&chunk).Error; err != nil {
@@ -657,14 +666,12 @@ func (channel *Channel) GetStatusCodeMapping() string {
 }
 
 func (channel *Channel) Insert() error {
-	var err error
-	err = DB.Create(channel).Error
-	if err != nil {
+	channels := []Channel{*channel}
+	if err := BatchInsertChannels(channels); err != nil {
 		return err
 	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = channel.AddAbilities(nil)
-	return err
+	*channel = channels[0]
+	return nil
 }
 
 // Update writes an edited channel, all but its key: a key changes only through
@@ -704,15 +711,25 @@ func (channel *Channel) Update() error {
 			}
 		}
 	}
-	var err error
-	err = DB.Model(channel).Omit("key").Updates(channel).Error
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if CheckChannelNames != nil && channel.Models != "" {
+			if err := CheckChannelNames(tx, []Channel{*channel}); err != nil {
+				return err
+			}
+		}
+		if err := tx.Model(channel).Omit("key").Updates(channel).Error; err != nil {
+			return err
+		}
+		if err := tx.First(channel, "id = ?", channel.Id).Error; err != nil {
+			return err
+		}
+		return channel.UpdateAbilities(tx)
+	})
 	if err != nil {
 		return err
 	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	DB.Model(channel).First(channel, "id = ?", channel.Id)
-	err = channel.UpdateAbilities(nil)
-	return err
+	BumpSyncTopic(SyncTopicChannels)
+	return nil
 }
 
 func (channel *Channel) UpdateResponseTime(responseTime int64) {
@@ -1104,7 +1121,14 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 		updateData.HeaderOverride = headerOverride
 	}
 
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if CheckChannelNames != nil && updateData.Models != "" {
+			if err := CheckChannelNames(tx, []Channel{updateData}); err != nil {
+				return err
+			}
+		}
+		return tx.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error
+	})
 	if err != nil {
 		return err
 	}

@@ -25,6 +25,7 @@ import {
 import type {
   Config,
   ConfigRevision,
+  CandidateEdit,
   HealthState,
   NativeChannel,
   Preview,
@@ -112,13 +113,19 @@ export async function redistributeQueue(channelID: number) {
   )
   return requireServerSuccess(response.data).data
 }
-export async function previewConfig(config: Config): Promise<Preview> {
+export async function previewConfig(
+  config: Config,
+  quick = false
+): Promise<Preview> {
   const response = await api.post<Envelope<Preview>>(`${prefix}/preview`, {
+    ...(quick && { quick_enable: true }),
     config,
   })
   return requireServerSuccess(response.data).data
 }
 export async function publishConfig(body: {
+  quick_enable?: boolean
+  candidate_edits?: CandidateEdit[]
   expected_revision: number
   config: Config
   note: string
@@ -140,14 +147,24 @@ export async function rollbackConfig(body: {
   )
   return requireServerSuccess(response.data).data
 }
-export async function enableAutoDisabled(
-  target: Pick<HealthState, 'key' | 'epoch'>
+const healthActionFields = {
+  'enable-auto': 'enabled',
+  'probe-auto': 'queued',
+  'disable-selected': 'disabled',
+  'probe-disabled': 'queued',
+} as const
+
+export type BulkHealthAction = keyof typeof healthActionFields
+
+export async function changeSelectedHealth(
+  target: Pick<HealthState, 'key' | 'epoch'>,
+  action: BulkHealthAction
 ) {
-  const response = await api.post<Envelope<{ enabled: boolean }>>(
-    `${prefix}/states/enable-auto`,
+  const response = await api.post<Envelope<Record<string, boolean>>>(
+    `${prefix}/states/${action}`,
     { key: target.key, epoch: target.epoch }
   )
-  return requireServerSuccess(response.data).data.enabled
+  return requireServerSuccess(response.data).data[healthActionFields[action]]
 }
 
 export async function changeState(body: StateAction): Promise<void> {

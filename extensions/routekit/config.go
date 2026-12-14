@@ -12,6 +12,7 @@ import (
 type snapshot struct {
 	config      Config
 	lines       map[string]Line
+	mixLayouts  map[[2]string]*mixLayout
 	modelOrders map[[2]string][]rankedModel
 }
 
@@ -72,7 +73,10 @@ func Validate(c Config) error {
 				models := map[string]bool{}
 				active := false
 				for _, m := range ch.Models {
-					if m.Position < 0 {
+					if m.MaxInflight < 0 || m.MaxInflight > 10000 {
+						return fmt.Errorf("channel %d: invalid model concurrency limit", ch.ID)
+					}
+					if m.Position < 0 || m.MixPosition < 0 {
 						return fmt.Errorf("channel %d: negative model position", ch.ID)
 					}
 					if strings.TrimSpace(m.Name) == "" || models[m.Name] {
@@ -85,7 +89,10 @@ func Validate(c Config) error {
 					weights[ch.Priority] += int64(ch.Weight)
 				}
 			}
-			if p.Mode == Weighted {
+			if err := validateMix(p); err != nil {
+				return fmt.Errorf("line %q alias %q: %w", l.ID, p.Alias, err)
+			}
+			if p.Mode == Weighted && !p.mixed() {
 				for tier, sum := range weights {
 					if sum == 0 {
 						return fmt.Errorf("line %q alias %q priority %d: all enabled weights are zero", l.ID, p.Alias, tier)
@@ -152,10 +159,14 @@ func makeSnapshot(c Config) (*snapshot, error) {
 		return nil, err
 	}
 	copy := cloneConfig(c)
-	s := &snapshot{config: copy, lines: make(map[string]Line, len(copy.Lines)), modelOrders: make(map[[2]string][]rankedModel)}
+	s := &snapshot{mixLayouts: make(map[[2]string]*mixLayout), config: copy, lines: make(map[string]Line, len(copy.Lines)), modelOrders: make(map[[2]string][]rankedModel)}
 	for _, l := range copy.Lines {
 		s.lines[l.ID] = l
 		for _, pool := range l.Pools {
+			if pool.mixed() {
+				s.mixLayouts[[2]string{l.ID, pool.Alias}] = compileMix(pool)
+				continue
+			}
 			if pool.Mode != ModelPriority {
 				continue
 			}

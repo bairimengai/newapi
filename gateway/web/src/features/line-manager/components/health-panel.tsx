@@ -39,9 +39,24 @@ import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber, formatTimestamp } from '@/lib/format'
 
-import { changeState, enableAutoDisabled, getStates } from '../api'
+import {
+  changeSelectedHealth,
+  changeState,
+  type BulkHealthAction,
+  getStates,
+} from '../api'
 import { diagnosticLabel } from '../diagnostic-label'
 import type { HealthState, StateAction } from '../types'
+
+const resultMessages: Record<BulkHealthAction, string> = {
+  'probe-disabled':
+    'Probes queued {{enabled}}, skipped {{skipped}}, failed {{failed}}.',
+  'probe-auto':
+    'Probes queued {{enabled}}, skipped {{skipped}}, failed {{failed}}.',
+  'disable-selected':
+    'Disabled {{enabled}}, skipped {{skipped}}, failed {{failed}}.',
+  'enable-auto': 'Enabled {{enabled}}, skipped {{skipped}}, failed {{failed}}.',
+}
 
 export function HealthPanel(props: {
   minSamples?: number
@@ -50,6 +65,7 @@ export function HealthPanel(props: {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
+  const [selected, setSelected] = useState<string[]>([])
   const [search, setSearch] = useState('')
   const [status, setStatus] = useState('')
   const [pending, setPending] = useState<StateAction | null>(null)
@@ -85,22 +101,35 @@ export function HealthPanel(props: {
   const autoDisabled = states.filter(
     (row) => row.status === 'disabled' && row.auto_disabled
   )
-  const bulkEnable = useMutation({
-    mutationFn: async (targets: HealthState[]) => {
-      let enabled = 0
+  const allDisabled = (query.data ?? []).filter(
+    (row) => row.status === 'disabled'
+  )
+  const selectedRows = (query.data ?? []).filter((row) =>
+    selected.includes(row.key)
+  )
+  const bulkAction = useMutation({
+    mutationFn: async ({
+      targets,
+      action,
+    }: {
+      targets: HealthState[]
+      action: BulkHealthAction
+    }) => {
+      let applied = 0
       let skipped = 0
       const failed: string[] = []
       for (const target of targets) {
         try {
-          if (await enableAutoDisabled(target)) enabled++
+          if (await changeSelectedHealth(target, action)) applied++
           else skipped++
         } catch {
           failed.push(target.key)
         }
       }
-      return { enabled, skipped, failed }
+      return { action, applied, skipped, failed }
     },
-    onSuccess: async () => {
+    onSuccess: async (result) => {
+      if (result.action === 'disable-selected') setSelected(result.failed)
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['line-manager', 'states'] }),
         queryClient.invalidateQueries({
@@ -176,24 +205,62 @@ export function HealthPanel(props: {
         </Button>
       </FieldGroup>
       <Button
-        disabled={!autoDisabled.length || bulkEnable.isPending}
-        onClick={() => bulkEnable.mutate(autoDisabled)}
+        disabled={!autoDisabled.length || bulkAction.isPending}
+        onClick={() =>
+          bulkAction.mutate({ targets: autoDisabled, action: 'enable-auto' })
+        }
       >
-        {bulkEnable.isPending
+        {bulkAction.isPending
           ? t('Applying...')
           : t('Enable filtered auto-disabled items ({{total}})', {
               total: formatNumber(autoDisabled.length, locale),
             })}
       </Button>
-      {bulkEnable.data && (
+      <Button
+        variant='outline'
+        disabled={!autoDisabled.length || bulkAction.isPending}
+        onClick={() =>
+          bulkAction.mutate({ targets: autoDisabled, action: 'probe-auto' })
+        }
+      >
+        {t('Probe filtered auto-disabled items ({{total}})', {
+          total: formatNumber(autoDisabled.length, locale),
+        })}
+      </Button>
+      <Button
+        variant='outline'
+        disabled={!selectedRows.length || bulkAction.isPending}
+        onClick={() =>
+          bulkAction.mutate({
+            targets: selectedRows,
+            action: 'disable-selected',
+          })
+        }
+      >
+        {t('Disable selected ({{total}})', {
+          total: formatNumber(selectedRows.length, locale),
+        })}
+      </Button>
+      <Button
+        variant='outline'
+        disabled={!allDisabled.length || bulkAction.isPending}
+        onClick={() =>
+          bulkAction.mutate({ targets: allDisabled, action: 'probe-disabled' })
+        }
+      >
+        {t('Probe all disabled targets ({{total}})', {
+          total: formatNumber(allDisabled.length, locale),
+        })}
+      </Button>
+      {bulkAction.data && (
         <div role='status' className='text-muted-foreground text-sm'>
-          {t('Enabled {{enabled}}, skipped {{skipped}}, failed {{failed}}.', {
-            enabled: formatNumber(bulkEnable.data.enabled, locale),
-            skipped: formatNumber(bulkEnable.data.skipped, locale),
-            failed: formatNumber(bulkEnable.data.failed.length, locale),
+          {t(resultMessages[bulkAction.data.action], {
+            enabled: formatNumber(bulkAction.data.applied, locale),
+            skipped: formatNumber(bulkAction.data.skipped, locale),
+            failed: formatNumber(bulkAction.data.failed.length, locale),
           })}
-          {bulkEnable.data.failed.length > 0 && (
-            <p className='break-all'>{bulkEnable.data.failed.join(', ')}</p>
+          {bulkAction.data.failed.length > 0 && (
+            <p className='break-all'>{bulkAction.data.failed.join(', ')}</p>
           )}
         </div>
       )}
@@ -203,6 +270,31 @@ export function HealthPanel(props: {
         tableClassName='min-w-[980px]'
         emptyContent={t('No matching health states')}
         columns={[
+          {
+            id: 'select',
+            header: t('Select'),
+            cell: (row) => (
+              <input
+                type='checkbox'
+                aria-label={t('Select {{key}}', { key: row.key })}
+                checked={selected.includes(row.key)}
+                disabled={
+                  bulkAction.isPending ||
+                  (row.status === 'disabled' &&
+                    !row.auto_disabled &&
+                    !selected.includes(row.key))
+                }
+                onChange={(e) => {
+                  const checked = e.target.checked
+                  setSelected((old) =>
+                    checked
+                      ? [...old, row.key]
+                      : old.filter((key) => key !== row.key)
+                  )
+                }}
+              />
+            ),
+          },
           {
             id: 'target',
             header: t('Channel / model'),

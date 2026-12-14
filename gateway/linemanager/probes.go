@@ -69,6 +69,7 @@ func (p ProbeConfig) Validate() error {
 
 type probeLimitsKey struct{}
 type ProbeLimits struct {
+	ManualChannelOwner string
 	MaxOutputTokens    int64
 	InputTokenReserve  int64
 	ChannelFingerprint string
@@ -414,7 +415,14 @@ func registerProbeHTTP(group *gin.RouterGroup) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 		defer cancel()
 		q := Default.db.WithContext(ctx).Model(&ProbeAttempt{})
-		for _, field := range []string{"task_id", "status", "cost_status"} {
+		if revision := c.Query("revision"); revision != "" {
+			task := Default.db.Model(&ProbeTask{}).Select("id").Where("revision = ?", revision)
+			if epoch := c.Query("epoch"); epoch != "" {
+				task = task.Where("epoch = ?", epoch)
+			}
+			q = q.Where("task_id IN (?)", task)
+		}
+		for _, field := range []string{"task_id", "status", "cost_status", "line_id", "alias", "channel_id", "model"} {
 			if value := c.Query(field); value != "" {
 				q = q.Where(clause.Eq{Column: field, Value: value})
 			}

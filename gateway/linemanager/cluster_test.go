@@ -322,6 +322,7 @@ func verifyConcurrentAdmissionDatabase(t *testing.T, db *gorm.DB) {
 		{db: db, cluster: &clusterRuntime{namespace: namespace, boot: common.NewRequestId()}},
 		{db: db, cluster: &clusterRuntime{namespace: namespace, boot: common.NewRequestId()}},
 	}
+	t.Run("mixed-capacity", func(t *testing.T) { verifyMixedCapacity(t, managers[0], managers[1]) })
 	t.Cleanup(func() {
 		assert.NoError(t, db.Where("cluster = ?", namespace).Delete(&ClusterAdmission{}).Error)
 		for _, channel := range []int{98711, 98712} {

@@ -18,10 +18,11 @@ import (
 )
 
 type ProbeBatchInput struct {
-	RequestID string   `json:"request_id"`
-	Keys      []string `json:"keys"`
-	Mode      string   `json:"mode"`
-	Reason    string   `json:"reason"`
+	Target    *HealthEntity `json:"target,omitempty"`
+	RequestID string        `json:"request_id"`
+	Keys      []string      `json:"keys"`
+	Mode      string        `json:"mode"`
+	Reason    string        `json:"reason"`
 }
 type ProbeBatchAction struct {
 	ID        uint64 `gorm:"primaryKey" json:"id"`
@@ -35,10 +36,16 @@ type ProbeBatchAction struct {
 func (ProbeBatchAction) TableName() string { return "line_manager_probe_batch_actions" }
 
 func (m *Manager) createProbeBatch(input ProbeBatchInput, actor int) (ProbeBatch, []ProbeTask, error) {
+	if input.Target != nil {
+		if input.Target.LineID == "" || input.Target.Alias == "" || input.Target.Model == "" || input.Target.ChannelID <= 0 || input.Target.Scope != "route_candidate" || len(input.Keys) != 0 || input.Mode != "check" {
+			return ProbeBatch{}, nil, errors.New("expected a single inspection candidate")
+		}
+		input.Keys = []string{input.Target.Key()}
+	}
 	if strings.TrimSpace(input.RequestID) == "" || len(input.RequestID) > 80 || len(input.Keys) < 1 || len(input.Keys) > 100 || strings.TrimSpace(input.Reason) == "" || len(input.Reason) > 1000 {
 		return ProbeBatch{}, nil, errors.New("request_id, 1..100 state keys and a reason are required")
 	}
-	if input.Mode != "recovery" && input.Mode != "inspection" {
+	if input.Mode != "recovery" && input.Mode != "inspection" && input.Mode != "check" {
 		return ProbeBatch{}, nil, errors.New("probe mode must be recovery or inspection")
 	}
 	input.Keys = append([]string(nil), input.Keys...)
@@ -90,7 +97,13 @@ func (m *Manager) createProbeBatch(input ProbeBatchInput, actor int) (ProbeBatch
 		if len(key) > 240 {
 			return ProbeBatch{}, nil, errors.New("invalid health key")
 		}
-		if _, exists := m.states[key]; !exists {
+		if input.Target != nil {
+			if len(recoveryTargets(m.snapshot.Config, *input.Target, true)) != 1 {
+				return ProbeBatch{}, nil, errors.New("candidate unavailable in configuration")
+			}
+			m.healthEntities[key] = *input.Target
+		}
+		if _, exists := m.states[key]; !exists && input.Target == nil {
 			return ProbeBatch{}, nil, errors.New("probe target must be an existing health state")
 		}
 		entity, err := m.entityLocked(key)
@@ -101,13 +114,10 @@ func (m *Manager) createProbeBatch(input ProbeBatchInput, actor int) (ProbeBatch
 			return ProbeBatch{}, nil, err
 		}
 		state := m.engine.Snapshot(key)
-		if state.Manual {
-			return ProbeBatch{}, nil, errors.New("manually disabled targets cannot be probed")
-		}
 		if input.Mode == "recovery" && state.Phase != healthkit.Disabled && state.Phase != healthkit.Deprioritized {
-			return ProbeBatch{}, nil, errors.New("recovery requires an automatically disabled or deprioritized target")
+			return ProbeBatch{}, nil, errors.New("recovery requires a disabled or deprioritized target")
 		}
-		targets := recoveryTargets(m.snapshot.Config, entity)
+		targets := recoveryTargets(m.snapshot.Config, entity, input.Mode == "check")
 		if len(targets) == 0 || recoveryPlan(targets) > 100000 {
 			return ProbeBatch{}, nil, errors.New("target has no configured candidates or exceeds 100000 planned calls")
 		}
@@ -241,8 +251,8 @@ func (m *Manager) runProbeBatches(ctx context.Context, probe func(context.Contex
 	m.mu.Unlock()
 	endHealth()
 	status, reason := "stale", "state epoch or configuration changed"
-	if entityErr == nil && snapshot.Revision == task.Revision && state.Epoch == task.Epoch && !state.Manual {
-		status, reason = m.recoverTask(ctx, probe, snapshot, entity, state, recoveryTargets(snapshot.Config, entity), &task, true)
+	if entityErr == nil && snapshot.Revision == task.Revision && state.Epoch == task.Epoch {
+		status, reason = m.recoverTask(ctx, probe, snapshot, entity, state, recoveryTargets(snapshot.Config, entity, task.Mode == "check"), &task, true)
 	}
 	if err = m.finishProbeSlice(task, status, reason); err != nil {
 		common.SysError("line manager batch task finish: " + err.Error())

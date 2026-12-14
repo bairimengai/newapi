@@ -34,6 +34,10 @@ type ModelRequest struct {
 
 func Distribute() func(c *gin.Context) {
 	return func(c *gin.Context) {
+		if linemanager.Default != nil && linemanager.Default.InMaintenance() {
+			abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "Model service is under maintenance")
+			return
+		}
 		var channel *model.Channel
 		defer func() {
 			if c.Writer.Status() >= 400 {
@@ -112,7 +116,7 @@ func Distribute() func(c *gin.Context) {
 				var lineErr error
 				channel, lineErr = linemanager.Begin(c, modelRequest.Model, groups)
 				if lineErr != nil {
-					abortWithOpenAiMessage(c, http.StatusServiceUnavailable, lineErr.Error())
+					abortWithOpenAiMessage(c, http.StatusServiceUnavailable, linemanager.ModelFailureMessage(c, modelRequest.Model, lineErr, ""), types.ErrorCodeGetChannelFailed)
 					return
 				}
 				if routed := linemanager.RequestOf(c); routed != nil {

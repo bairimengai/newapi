@@ -21,12 +21,34 @@ import type { TFunction } from 'i18next'
 // Health transitions store a system event followed by a reason or an operator note.
 export function diagnosticLabel(t: TFunction, value?: string): string {
   if (!value) return '—'
-  const split = value.indexOf(': ')
-  if (split < 0) return t(value, { keySeparator: false, defaultValue: value })
-  const prefix = value.slice(0, split)
-  const label = t(prefix, { keySeparator: false, defaultValue: prefix })
-  if (label === prefix)
-    {return t(value, { keySeparator: false, defaultValue: value })}
-  const detail = value.slice(split + 2)
-  return `${label}: ${t(detail, { keySeparator: false, defaultValue: detail })}`
+  const label = (key: string) =>
+    t(key, { keySeparator: false, defaultValue: key })
+  return value
+    .split('; ')
+    .map((part) => {
+      const administrator = /^quick publish by administrator #(\d+)$/i.exec(
+        part
+      )
+      if (administrator) {
+        return t('Quick publish by administrator #{{id}}', {
+          id: administrator[1],
+        })
+      }
+      const action =
+        /^(enable_auto|disable_selected|probe_disabled|probe_auto) by administrator #(\d+)$/.exec(
+          part
+        )
+      if (action) {
+        return t('Administrator #{{id}} · {{action}}', {
+          id: action[2],
+          action: label(action[1]),
+        })
+      }
+      const split = part.indexOf(': ')
+      if (split < 0) return label(part)
+      const prefix = part.slice(0, split)
+      if (label(prefix) === prefix) return label(part)
+      return `${label(prefix)}: ${label(part.slice(split + 2))}`
+    })
+    .join('; ')
 }

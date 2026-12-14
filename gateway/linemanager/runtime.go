@@ -21,7 +21,7 @@ import (
 )
 
 const requestKey = "line_manager_request"
-const TargetModelKey = "line_manager_target_model"
+const TargetModelKey = service.LineTargetModelKey
 
 type Request struct {
 	Manager          *Manager
@@ -42,6 +42,7 @@ type Request struct {
 	context          context.Context
 	execution        *attemptExecution
 	releaseAdmission func()
+	modelLimits      map[admissionModel]int
 	retryDelay       time.Duration
 	pendingAttempt   *Attempt
 	streamDelivered  bool
@@ -68,8 +69,8 @@ func Begin(c *gin.Context, alias string, groups []string) (selected *model.Chann
 	m := Default
 	if err := m.refreshClusterConfig(c.Request.Context()); err != nil {
 		snapshot := m.Snapshot()
-		line, _ := routekit.Resolve(snapshot.Config.Routing.Bindings, strconv.Itoa(common.GetContextKeyInt(c, constant.ContextKeyTokenId)), common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
-		if line != "" {
+		line, _ := resolveAlias(snapshot.Config.Routing, alias, strconv.Itoa(common.GetContextKeyInt(c, constant.ContextKeyTokenId)), common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
+		if line != "" || len(snapshot.Config.ModelOrder[alias]) > 0 {
 			return nil, ErrCoordination
 		}
 	}
@@ -77,25 +78,22 @@ func Begin(c *gin.Context, alias string, groups []string) (selected *model.Chann
 	autoGroup := group == "auto"
 	tokenID := strconv.Itoa(common.GetContextKeyInt(c, constant.ContextKeyTokenId))
 	m.mu.RLock()
-	snapshot := Snapshot{Revision: m.snapshot.Revision, Config: cloneConfig(m.snapshot.Config)}
-	if autoGroup && snapshot.Config.Routing.Bindings.Tokens[tokenID] == "" {
-		for _, allowed := range groups {
-			if snapshot.Config.Routing.Bindings.Groups[allowed] != "" {
-				group = allowed
-				break
-			}
+	limits := m.modelLimits
+	line, source := resolveAlias(m.snapshot.Config.Routing, alias, tokenID, group)
+	if line == "" {
+		if order := m.snapshot.Config.ModelOrder[alias]; len(order) > 0 {
+			c.Set(service.ModelChannelOrderKey, order)
 		}
+		m.mu.RUnlock()
+		return nil, nil
 	}
-	session, err := m.router.Begin(routekit.Request{TokenID: tokenID, Group: group, Alias: alias, Authorized: true}, nil)
+	snapshot := Snapshot{Revision: m.snapshot.Revision, Config: cloneConfig(m.snapshot.Config)}
+	session, err := m.router.BeginAlias(routekit.Request{TokenID: tokenID, Group: group, Alias: alias, Authorized: true}, line, source)
 	m.mu.RUnlock()
 	registered := false
 	started := time.Now()
 	defer func() {
 		if failure == nil || registered || errors.Is(failure, routekit.ErrUnmanaged) {
-			return
-		}
-		line, source := routekit.Resolve(snapshot.Config.Routing.Bindings, tokenID, group)
-		if line == "" {
 			return
 		}
 		id := c.GetString(common.RequestIdKey)
@@ -133,7 +131,7 @@ func Begin(c *gin.Context, alias string, groups []string) (selected *model.Chann
 	if err != nil {
 		return nil, errors.New("line state database unavailable")
 	}
-	r := &Request{Manager: m, Session: session, Config: snapshot.Config, Revision: snapshot.Revision, Alias: alias, Group: group, Started: session.Metadata().StartedAt, Epochs: map[string]uint64{}, Cancel: requestCancel, context: requestCtx}
+	r := &Request{Manager: m, modelLimits: limits, Session: session, Config: snapshot.Config, Revision: snapshot.Revision, Alias: alias, Group: group, Started: session.Metadata().StartedAt, Epochs: map[string]uint64{}, Cancel: requestCancel, context: requestCtx}
 	if c.GetString(common.RequestIdKey) == "" {
 		c.Set(common.RequestIdKey, common.NewRequestId())
 	}
@@ -247,10 +245,14 @@ func Begin(c *gin.Context, alias string, groups []string) (selected *model.Chann
 			}
 		}
 	}
+	upstream, err := model.ResolveChannelModel(target.Model, ch.GetModelMapping())
+	if err != nil {
+		return nil, err
+	}
 	r.Target = target
 	r.Pending = true
 	c.Set(requestKey, r)
-	c.Set(TargetModelKey, target.Model)
+	c.Set(TargetModelKey, upstream)
 	bound = true
 	return ch, nil
 }
@@ -283,6 +285,13 @@ func MapPassthrough(c *gin.Context, storage common.BodyStorage) (common.BodyStor
 }
 func (r *Request) Next(c *gin.Context) (*model.Channel, error) {
 	defer r.Manager.recordSelection(time.Now())
+	if err := r.nextPermit(c); err != nil {
+		return nil, err
+	}
+	return r.channelForTarget(c)
+}
+
+func (r *Request) nextPermit(c *gin.Context) error {
 	if !r.Pending {
 		target, err := r.Session.Next(c.Request.Context())
 		if err != nil {
@@ -291,11 +300,15 @@ func (r *Request) Next(c *gin.Context) (*model.Channel, error) {
 				key, epoch, version := r.incidentContext(last)
 				r.Manager.RecordNoBackupWithContext(c.GetString(common.RequestIdKey), key, err.Error(), epoch, version)
 			}
-			return nil, err
+			return err
 		}
 		r.Target = target
 	}
 	r.Pending = false
+	return nil
+}
+
+func (r *Request) channelForTarget(c *gin.Context) (*model.Channel, error) {
 	ch, err := r.selectedChannel(r.Target.ChannelID)
 	if err != nil {
 		return nil, err
@@ -316,7 +329,11 @@ func (r *Request) Next(c *gin.Context) (*model.Channel, error) {
 			r.Epochs[key] = epoch
 		}
 	}
-	c.Set(TargetModelKey, r.Target.Model)
+	upstream, err := model.ResolveChannelModel(r.Target.Model, ch.GetModelMapping())
+	if err != nil {
+		return nil, err
+	}
+	c.Set(TargetModelKey, upstream)
 	return ch, nil
 }
 

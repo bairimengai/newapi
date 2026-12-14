@@ -17,19 +17,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation } from '@tanstack/react-query'
-import { useState } from 'react'
 import { useFormContext, useWatch, type FieldPath } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
-import { Field, FieldLabel } from '@/components/ui/field'
-import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { api } from '@/lib/api'
 import { formatNumber } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type { Config } from '../types'
 import { ConfigInput, ConfigSelect, ConfigToggle } from './config-fields'
+import { PolicyWorkspace } from './policy-workspace'
 
 const labels: Record<string, string> = {
   max_first_text_ms: 'First text latency limit (ms)',
@@ -61,8 +59,7 @@ const labels: Record<string, string> = {
 const options: Record<string, string[]> = {
   unknown_usage: ['observe', 'fail'],
   comparison: ['success_below', 'failure_at_least'],
-  action: ['disable', 'deprioritize'],
-  scope: ['model', 'channel', 'both'],
+  action: ['disable', 'deprioritize', 'observe'],
 }
 const sections = ['quality', 'health', 'recovery'] as const
 type Section = (typeof sections)[number]
@@ -85,10 +82,12 @@ function SectionFields({
             }
           : value
       ).map(([key, v]) => {
-        if (['coverage_mode', 'successes', 'consecutive'].includes(key)) {
+        if (
+          ['mode', 'coverage_mode', 'successes', 'consecutive'].includes(key)
+        ) {
           return null
         }
-        if (key === 'scope' && prefix.startsWith('policies.overrides.')) {
+        if (key === 'scope') {
           return null
         }
         const name = `${prefix}.${key}` as FieldPath<Config>
@@ -128,41 +127,10 @@ function SectionFields({
   )
 }
 
-export function ScopedPolicyEditor({ quick = false }: { quick?: boolean }) {
+export function ScopedPolicyEditor() {
   const { t } = useTranslation()
   const form = useFormContext<Config>()
   const cfg = useWatch({ control: form.control }) as Config
-  const [scope, setScope] = useState<'line' | 'alias' | 'candidate'>(
-    quick ? 'line' : 'candidate'
-  )
-  const [initialSection, setInitialSection] = useState<Section>(
-    quick ? 'quality' : 'health'
-  )
-  const [selectedTarget, setSelectedTarget] = useState('')
-  type Target = {
-    line_id: string
-    alias?: string
-    channel_id?: number
-    model?: string
-  }
-  const targets = cfg.routing.lines.flatMap<Target>((line) => {
-    if (scope === 'line') return [{ line_id: line.id }]
-    return line.pools.flatMap<Target>((pool) => {
-      const alias = { line_id: line.id, alias: pool.alias }
-      if (scope === 'alias') return [alias]
-      return pool.channels.flatMap((channel) =>
-        channel.models.map((model) => ({
-          ...alias,
-          channel_id: channel.id,
-          model: model.name,
-        }))
-      )
-    })
-  })
-  const target =
-    targets.find((entry) => JSON.stringify(entry) === selectedTarget) ??
-    targets[0]
-  const overrides = cfg.policies?.overrides ?? []
   const shared = cfg.policies?.shared
   const preview = useMutation({
     mutationFn: async () => {
@@ -178,61 +146,6 @@ export function ScopedPolicyEditor({ quick = false }: { quick?: boolean }) {
       }
     },
   })
-  const add = () => {
-    if (!target) return
-    if (
-      overrides.some(
-        (rule) =>
-          rule.scope === scope &&
-          rule.line_id === target.line_id &&
-          (scope === 'line' || rule.alias === target.alias) &&
-          (scope !== 'candidate' ||
-            (rule.channel_id === target.channel_id &&
-              rule.model === target.model))
-      )
-    ) {
-      return
-    }
-    const linePolicy =
-      scope !== 'line' &&
-      overrides.find(
-        (rule) => rule.scope === 'line' && rule.line_id === target.line_id
-      )
-    const aliasPolicy =
-      scope === 'candidate' &&
-      overrides.find(
-        (rule) =>
-          rule.scope === 'alias' &&
-          rule.line_id === target.line_id &&
-          rule.alias === target.alias
-      )
-    const inherited =
-      (aliasPolicy && aliasPolicy[initialSection]) ||
-      (linePolicy && linePolicy[initialSection]) ||
-      cfg[initialSection]
-    form.setValue(
-      'policies',
-      {
-        ...cfg.policies,
-        enabled: cfg.policies?.enabled ?? true,
-        overrides: [
-          ...overrides,
-          {
-            scope,
-            line_id: target.line_id,
-            ...(scope !== 'line' ? { alias: target.alias } : {}),
-            ...(scope === 'candidate'
-              ? { channel_id: target.channel_id, model: target.model }
-              : {}),
-            [initialSection]: structuredClone(
-              quick ? inherited : cfg[initialSection]
-            ),
-          },
-        ],
-      },
-      { shouldDirty: true }
-    )
-  }
   return (
     <section
       className='space-y-4 rounded-lg border p-4'
@@ -245,9 +158,7 @@ export function ScopedPolicyEditor({ quick = false }: { quick?: boolean }) {
         )}
       </p>
       <p className='text-muted-foreground text-sm'>
-        {t(
-          'Scoped policies automatically penalize individual candidates by default. Whole-line or alias penalties require an explicit health override at that scope; quality-only and recovery-only overrides do not enable them.'
-        )}
+        {t('Automatic health penalties apply only to individual candidate models.')}
       </p>
       {cfg.policies ? (
         <ConfigToggle name='policies.enabled' label='Enable scoped policies' />
@@ -266,143 +177,11 @@ export function ScopedPolicyEditor({ quick = false }: { quick?: boolean }) {
           {t('Initialize scoped policies')}
         </Button>
       )}
-      <div className='flex flex-wrap items-end gap-3'>
-        <Field className='min-w-40 flex-1'>
-          <FieldLabel htmlFor='override-scope'>
-            {t('Override scope')}
-          </FieldLabel>
-          <NativeSelect
-            id='override-scope'
-            value={scope}
-            onChange={(e) => setScope(e.target.value as typeof scope)}
-          >
-            {['line', 'alias', 'candidate'].map((v) => (
-              <NativeSelectOption key={v} value={v}>
-                {t(v)}
-              </NativeSelectOption>
-            ))}
-          </NativeSelect>
-        </Field>
-        <Field className='min-w-56 flex-[2]'>
-          <FieldLabel htmlFor='override-target'>
-            {t('Configured target')}
-          </FieldLabel>
-          <NativeSelect
-            id='override-target'
-            value={target ? JSON.stringify(target) : ''}
-            onChange={(e) => setSelectedTarget(e.target.value)}
-          >
-            {targets.map((v) => (
-              <NativeSelectOption
-                key={JSON.stringify(v)}
-                value={JSON.stringify(v)}
-              >
-                {[
-                  v.line_id,
-                  v.alias,
-                  v.channel_id && `#${v.channel_id}`,
-                  v.model,
-                ]
-                  .filter(Boolean)
-                  .join(' / ')}
-              </NativeSelectOption>
-            ))}
-          </NativeSelect>
-        </Field>
-        {quick && (
-          <Field className='min-w-36 flex-1'>
-            <FieldLabel htmlFor='quick-policy-section'>
-              {t('Rule type')}
-            </FieldLabel>
-            <NativeSelect
-              id='quick-policy-section'
-              value={initialSection}
-              onChange={(event) =>
-                setInitialSection(event.target.value as Section)
-              }
-            >
-              {sections.map((section) => (
-                <NativeSelectOption key={section} value={section}>
-                  {t(section)}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-          </Field>
+      <PolicyWorkspace
+        fields={(prefix, value) => (
+          <SectionFields prefix={prefix} value={value} />
         )}
-        <Button
-          type='button'
-          variant='outline'
-          disabled={!targets.length}
-          onClick={add}
-        >
-          {t('Add override')}
-        </Button>
-      </div>
-      {overrides.map((o, i) => (
-        <div
-          key={JSON.stringify([
-            o.scope,
-            o.line_id,
-            o.alias,
-            o.channel_id,
-            o.model,
-          ])}
-          className='space-y-3 rounded-lg border p-3'
-        >
-          <div className='flex flex-wrap justify-between gap-2'>
-            <p>
-              {t(o.scope)} · {o.line_id} / {o.alias} / {o.channel_id} /{' '}
-              {o.model}
-            </p>
-            <Button
-              type='button'
-              variant='outline'
-              onClick={() =>
-                form.setValue(
-                  'policies.overrides',
-                  overrides.filter((_, n) => n !== i),
-                  { shouldDirty: true }
-                )
-              }
-            >
-              {t('Remove')}
-            </Button>
-          </div>
-          {sections.map((section) => (
-            <details key={section} className='space-y-3'>
-              <summary className='cursor-pointer text-sm'>
-                {t(section)} ·{' '}
-                {t(o[section] ? 'Explicit override' : 'Inherited')}
-              </summary>
-              <Button
-                type='button'
-                variant='outline'
-                onClick={() => {
-                  const next = [...overrides]
-                  next[i] = { ...o }
-                  if (o[section]) delete next[i][section]
-                  else {
-                    Object.assign(next[i], {
-                      [section]: structuredClone(cfg[section]),
-                    })
-                  }
-                  form.setValue('policies.overrides', next, {
-                    shouldDirty: true,
-                  })
-                }}
-              >
-                {t(o[section] ? 'Use inherited policy' : 'Copy global policy')}
-              </Button>
-              {o[section] && (
-                <SectionFields
-                  prefix={`policies.overrides.${i}.${section}`}
-                  value={o[section]}
-                />
-              )}
-            </details>
-          ))}
-        </div>
-      ))}
+      />
       <details className='space-y-3'>
         <summary className='cursor-pointer'>
           {t('Shared channel policy')}
@@ -419,6 +198,7 @@ export function ScopedPolicyEditor({ quick = false }: { quick?: boolean }) {
             form.setValue(
               'policies',
               {
+                ...cfg.policies,
                 enabled: cfg.policies?.enabled ?? true,
                 overrides: cfg.policies?.overrides ?? [],
                 shared: cfg.policies?.shared

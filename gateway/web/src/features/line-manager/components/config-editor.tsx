@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Code2, Eye, Save } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { FormProvider, useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -32,21 +32,22 @@ import { Field, FieldError, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
+import { getServerErrorMessage } from '@/lib/server-error-message'
 
 import { getConfig, previewConfig, publishConfig } from '../api'
 import {
   configSchema,
   type Config,
   type ConfigRevision,
+  type CandidateEdit,
   type NativeChannel,
   type Preview,
 } from '../types'
 import { ConfigInput } from './config-fields'
 import { DiagnosticSettings } from './diagnostic-settings'
 import { ExecutionSettings } from './execution-settings'
-import { LineEditor } from './line-editor'
 import { ModelDirectory } from './model-directory'
-import { BindingEditor, PolicyEditor } from './policy-editor'
+import { PolicyEditor } from './policy-editor'
 import { ProbeCostEditor } from './probe-cost-editor'
 import { QuickOperations } from './quick-operations'
 import { ReplaceCandidate } from './replace-candidate'
@@ -55,10 +56,13 @@ import { ScopedPolicyEditor } from './scoped-policy-editor'
 
 export function ConfigEditor(props: {
   compact?: boolean
+  deskLine?: string
+  onDeskLineChange?: (id: string) => void
   quickReplace?: boolean
   executionOnly?: boolean
   snapshot: ConfigRevision
   channels: NativeChannel[]
+  onDraftBase?: (value: ConfigRevision | null) => void
   onSaved: (value: ConfigRevision) => void
 }) {
   const { t } = useTranslation()
@@ -73,6 +77,17 @@ export function ConfigEditor(props: {
     result: Preview
     config: Config
   } | null>(null)
+  const [healthDraft, setHealthDraft] = useState<Record<string, CandidateEdit>>(
+    {}
+  )
+  const edits = Object.values(healthDraft)
+  const dirty = form.formState.isDirty || edits.length > 0
+  const { onDraftBase, snapshot: base } = props
+  useEffect(() => {
+    onDraftBase?.(dirty ? base : null)
+  }, [dirty, base, onDraftBase])
+  const [usedQuickAction, setUsedQuickAction] = useState(false)
+  const quick = props.compact || usedQuickAction || edits.length > 0
   const [note, setNote] = useState('')
   const [validation, setValidation] = useState<string[]>([])
   const [jsonOpen, setJsonOpen] = useState(false)
@@ -83,6 +98,8 @@ export function ConfigEditor(props: {
   const reloadMutation = useMutation({
     mutationFn: getConfig,
     onSuccess: (snapshot) => {
+      setHealthDraft({})
+      setUsedQuickAction(false)
       form.reset(snapshot.config)
       props.onSaved(snapshot)
       setReload(false)
@@ -91,10 +108,11 @@ export function ConfigEditor(props: {
   })
   const previewMutation = useMutation({
     mutationFn: async (config: Config) => ({
-      result: await previewConfig(config),
+      result: await previewConfig(config, quick),
       config,
     }),
     onSuccess: (value) => {
+      publishMutation.reset()
       setPreview(value)
       if (props.compact) setNote(t('Quick operations'))
     },
@@ -103,7 +121,13 @@ export function ConfigEditor(props: {
     mutationFn: publishConfig,
     onSuccess: (snapshot) => {
       setPreview(null)
+      setHealthDraft({})
+      setUsedQuickAction(false)
       form.reset(snapshot.config)
+      void queryClient.invalidateQueries({
+        queryKey: ['line-manager', 'states'],
+      })
+      void queryClient.invalidateQueries({ queryKey: ['playground-models'] })
       props.onSaved(snapshot)
       toast.success(
         t(
@@ -115,6 +139,15 @@ export function ConfigEditor(props: {
       })
     },
   })
+  function save(config: Config) {
+    publishMutation.mutate({
+      ...(quick && { quick_enable: true }),
+      ...(edits.length > 0 && { candidate_edits: edits }),
+      expected_revision: props.snapshot.revision,
+      config,
+      note: note.trim() || t('Quick operations'),
+    })
+  }
   const onPreview = form.handleSubmit(
     (config) => {
       setValidation([])
@@ -155,7 +188,7 @@ export function ConfigEditor(props: {
       <form onSubmit={onPreview} className='space-y-4'>
         {props.quickReplace && <ReplaceCandidate channels={props.channels} />}
         {props.executionOnly && <ExecutionSettings />}
-        {(!props.compact || form.formState.isDirty) && (
+        {(!props.compact || dirty) && (
           <div className='flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3'>
             <div className='flex flex-wrap items-center gap-2'>
               {!props.compact && (
@@ -163,7 +196,7 @@ export function ConfigEditor(props: {
                   {t('Revision')} {props.snapshot.revision}
                 </Badge>
               )}
-              {form.formState.isDirty && (
+              {dirty && (
                 <Badge variant='secondary'>{t('Unpublished changes')}</Badge>
               )}
             </div>
@@ -195,12 +228,27 @@ export function ConfigEditor(props: {
               <Button
                 type='button'
                 variant='outline'
-                disabled={!form.formState.isDirty}
+                disabled={!dirty}
                 onClick={() => setDiscard(true)}
               >
                 {t('Discard draft')}
               </Button>
-              <Button type='submit' disabled={previewMutation.isPending}>
+              {props.compact && dirty && (
+                <Button
+                  type='button'
+                  disabled={publishMutation.isPending}
+                  onClick={form.handleSubmit(save, () => void onPreview())}
+                >
+                  <Save />
+                  {t('Save changes')}
+                </Button>
+              )}
+              <Button
+                type='submit'
+                disabled={
+                  previewMutation.isPending || publishMutation.isPending
+                }
+              >
                 <Eye aria-hidden='true' />
                 {previewMutation.isPending
                   ? t('Checking...')
@@ -208,6 +256,11 @@ export function ConfigEditor(props: {
               </Button>
             </div>
           </div>
+        )}
+        {!preview && publishMutation.isError && (
+          <p role='alert' className='text-destructive text-sm'>
+            {getServerErrorMessage(publishMutation.error)}
+          </p>
         )}
         {validation.length > 0 && (
           <div
@@ -227,7 +280,7 @@ export function ConfigEditor(props: {
         {!props.executionOnly && !props.quickReplace && (
           <Tabs
             key={props.compact ? 'compact' : 'advanced'}
-            defaultValue={props.compact ? 'desk' : 'routes'}
+            defaultValue={props.compact ? 'desk' : 'policies'}
           >
             <TabsList className='max-w-full flex-wrap justify-start gap-1 group-data-horizontal/tabs:h-auto [&>[role=tab]]:min-h-9'>
               {props.compact && (
@@ -240,16 +293,12 @@ export function ConfigEditor(props: {
                   </TabsTrigger>
                 </>
               )}
+              <TabsTrigger value='directory'>{t('Real models')}</TabsTrigger>
               <TabsTrigger value='quick'>
                 {props.compact
                   ? t('Batch edit candidates')
                   : t('Quick operations')}
               </TabsTrigger>
-              <TabsTrigger value='directory'>
-                {t('Model directory')}
-              </TabsTrigger>
-              <TabsTrigger value='routes'>{t('Lines and models')}</TabsTrigger>
-              <TabsTrigger value='bindings'>{t('Bindings')}</TabsTrigger>
               <TabsTrigger value='policies'>
                 {t('Health and recovery policies')}
               </TabsTrigger>
@@ -290,35 +339,41 @@ export function ConfigEditor(props: {
                       />
                     </div>
                   </fieldset>
-                  <RoutingDesk channels={props.channels} />
+                  <RoutingDesk
+                    hasDraft={dirty}
+                    saveDraft={() =>
+                      void form.handleSubmit(save, () => void onPreview())()
+                    }
+                    saving={publishMutation.isPending}
+                    channels={props.channels}
+                    published={props.snapshot.config}
+                    initialLine={props.deskLine}
+                    onLineChange={props.onDeskLineChange}
+                    healthDraft={healthDraft}
+                    onHealthEdit={(key, edit) =>
+                      setHealthDraft((previous) => {
+                        const next = { ...previous }
+                        if (edit) next[key] = edit
+                        else delete next[key]
+                        return next
+                      })
+                    }
+                  />
                 </TabsContent>
                 <TabsContent value='scoped' className='pt-3'>
-                  <ScopedPolicyEditor quick />
+                  <ScopedPolicyEditor />
                 </TabsContent>
               </>
             )}
             <TabsContent value='quick' className='pt-3'>
               <QuickOperations
+                onApply={() => setUsedQuickAction(true)}
                 channels={props.channels}
                 revision={props.snapshot.revision}
               />
             </TabsContent>
             <TabsContent value='directory' className='pt-3'>
               <ModelDirectory channels={props.channels} />
-            </TabsContent>
-            <TabsContent
-              value='routes'
-              className='pt-3'
-              keepMounted={!props.compact}
-            >
-              <LineEditor channels={props.channels} />
-            </TabsContent>
-            <TabsContent
-              value='bindings'
-              className='pt-3'
-              keepMounted={!props.compact}
-            >
-              <BindingEditor />
             </TabsContent>
             <TabsContent
               value='policies'
@@ -380,11 +435,7 @@ export function ConfigEditor(props: {
               disabled={!preview || !note.trim() || publishMutation.isPending}
               onClick={() => {
                 if (preview) {
-                  publishMutation.mutate({
-                    expected_revision: props.snapshot.revision,
-                    config: preview.config,
-                    note: note.trim(),
-                  })
+                  save(preview.config)
                 }
               }}
             >
@@ -399,6 +450,20 @@ export function ConfigEditor(props: {
         <div className='space-y-4'>
           <section>
             <h3 className='font-medium'>{t('Affected configuration')}</h3>
+            {edits.map((e) => (
+              <p
+                key={JSON.stringify([
+                  e.line_id,
+                  e.alias,
+                  e.channel_id,
+                  e.model,
+                ])}
+                className='text-sm'
+              >
+                {e.line_id} / {e.alias} / #{e.channel_id} / {e.model} →{' '}
+                {t(e.status)}
+              </p>
+            ))}
             {preview?.result.impacts.length ? (
               <ul className='mt-2 list-inside list-disc space-y-1 text-sm'>
                 {[...new Set(preview.result.impacts)].map((item) => (
@@ -411,7 +476,19 @@ export function ConfigEditor(props: {
               </p>
             )}
           </section>
-          {!!preview?.result.warnings.length && (
+          {quick && (
+            <p className='text-sm'>
+              {t(
+                'Quick publish clears automatic penalties for newly enabled or promoted candidates on their own line. Manual or shared restrictions block publication.'
+              )}
+            </p>
+          )}
+          {publishMutation.isError && (
+            <p role='alert' className='text-destructive text-sm'>
+              {getServerErrorMessage(publishMutation.error)}
+            </p>
+          )}
+          {!!preview?.result.warnings?.length && (
             <section className='rounded-lg border border-amber-500/40 p-3'>
               <h3 className='font-medium'>{t('Review warnings')}</h3>
               <ul className='mt-2 list-inside list-disc text-sm'>
@@ -483,6 +560,8 @@ export function ConfigEditor(props: {
           'The draft will be replaced by the loaded published configuration.'
         )}
         handleConfirm={() => {
+          setUsedQuickAction(false)
+          setHealthDraft({})
           form.reset(props.snapshot.config)
           setValidation([])
           setDiscard(false)

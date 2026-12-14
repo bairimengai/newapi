@@ -10,6 +10,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
@@ -568,6 +570,11 @@ func checkQuality(c *gin.Context, usage *dto.Usage) error {
 	r := RequestOf(c)
 	o := observation(c)
 	if r == nil || o == nil {
+		return nil
+	}
+	// A successful protocol-level refusal is already a complete answer.
+	reason := common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason)
+	if reason == "openai_finish_reason=content_filter" || reason == "claude_stop_reason=refusal" || strings.HasPrefix(reason, "gemini_block_reason=") {
 		return nil
 	}
 	o.mu.Lock()

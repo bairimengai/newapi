@@ -406,7 +406,7 @@ var mailDescriptions = map[string]string{
 	"probe_completed": "探测结果", "service_impact": "需要人工处理",
 	"automatic_penalty": "触发自动处置", "no_backup": "请求无法继续重试", "recovered": "恢复探测通过",
 	"force_enabled": "已强制启用", "force_cancelled": "已取消强制启用", "force_expired": "强制启用已到期",
-	"manual_disable": "管理员停用", "manual_enable": "管理员启用", "statistics_restarted": "已重建统计窗口",
+	"manual_deprioritize": "管理员降权", "manual_disable": "管理员停用", "manual_enable": "管理员启用", "statistics_restarted": "已重建统计窗口",
 	"probe_requested": "已发起探测", "request_switch": "请求换线",
 	"available": "可用", "deprioritized": "已降低优先级", "disabled": "已停用", "forced": "强制启用",
 	"instant_failure": "命中即时失败规则", "success_below_threshold": "成功率低于阈值", "failure_at_least_threshold": "失败率达到阈值",
@@ -954,7 +954,8 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	db := m.db.WithContext(ctx)
-	cfg := m.Snapshot().Config.Notifications
+	config := m.Snapshot().Config
+	cfg := config.Notifications
 	if !cfg.Enabled {
 		return nil
 	}
@@ -1070,6 +1071,11 @@ func (m *Manager) deliverNotification(now time.Time, send func(string, string, s
 		}
 		body += "<p>上述请求在网关的最终记录：" + final + "。</p>"
 	}
+	var impact mailImpact
+	if latest.Kind == "service_impact" && item.MailClass == "urgent" && common.UnmarshalJsonStr(string(latest.Detail), &impact) == nil {
+		body += "<p>自动探测（发信时核对）：" + html.EscapeString(impact.probeSummary(db, config)) + "</p>"
+	}
+	body += mailConsoleLinks(latest, impact)
 	cancel()
 	sendErr := send(subject, strings.Join(recipients, ";"), body)
 	status, lastError, deliveryStatus := "smtp_accepted", "", "smtp_accepted"
