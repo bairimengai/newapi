@@ -2,7 +2,37 @@
 
 此目录从仓库根目录构建 `gateway/`，保留 New API 原生页面、API、计费和许可证；`extensions/` 在镜像内保持相对路径。生产默认使用 MySQL 8.4、Redis 7.4，镜像使用固定摘要。
 
-当前源码目标是 `v1.0.0-rc.51-lines.4`。本文说明部署与升级方法，源码版本不代表已部署；实际结果见 [构筑记录](../docs/build-v1.5.md) 中分别标注的当前与历史验收。
+源码版本见 [gateway/VERSION](../gateway/VERSION)。本文说明部署与升级方法，源码版本不代表已部署。历史验收见 [构筑记录](../docs/build-v1.5.md)。
+
+## 发布到 GitHub Container Registry
+
+[Publish New API to GHCR](../.github/workflows/publish-image.yml) 在 GitHub Actions 中从仓库根目录构建 `deploy/Dockerfile`。合并 PR 或推送普通分支不会发版。发布使用工作流自带的 `GITHUB_TOKEN` 和 `packages: write` 权限，不需要配置 Docker Hub 账号。
+
+| 触发方式 | 镜像标签 |
+| --- | --- |
+| 在包含工作流的提交上推送版本标签，例如 `v1.2.3` 或 `v1.0.0-rc.51-lines.27.2` | 与 Git 标签相同，前后端版本一起更新 |
+| 在 **Actions → Publish New API to GHCR → Run workflow** 选择分支并运行 | `sha-<提交前12位>`，前后端版本在 `gateway/VERSION` 后附加该标识 |
+
+例如，先检查刚合并的目标提交，再选择一个尚未使用的版本号。以下命令在仓库根目录执行。
+
+```sh
+git fetch origin codex/newapi-line-manager
+git log -1 --oneline origin/codex/newapi-line-manager
+git tag v1.0.0-rc.51-lines.27.2 origin/codex/newapi-line-manager
+git push origin refs/tags/v1.0.0-rc.51-lines.27.2
+```
+
+工作流在原生 Linux AMD64 和 ARM64 上分别构建，运行 `--version` 验证两个镜像。两项都通过后才发布统一标签。在运行摘要中可复制镜像地址和摘要。工作流不会更新 `latest`，也不会自动部署服务器。
+
+首次发布后请在仓库的 **Packages** 检查可见性。私有包需要在拉取端用具有该包读取权限的账号和带 `read:packages` 的经典个人访问令牌登录 `ghcr.io`。若仓库已有同名包，请在包设置中为本仓库授予 Actions 写权限。
+
+单实例升级时，备份数据并将 `deploy/.env` 中的 `NEWAPI_IMAGE` 改为运行摘要中的值，例如 `ghcr.io/bairimengai/newapi:v1.0.0-rc.51-lines.27.2`。确认数据库和 Redis 已运行后只更新网关。回退时换回上一个可用镜像并重复这些命令。
+
+```sh
+docker compose --env-file deploy/.env -f deploy/compose.yaml pull new-api
+docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --no-build --no-deps new-api
+docker compose --env-file deploy/.env -f deploy/compose.yaml ps new-api
+```
 
 ## 初始化与启动
 
