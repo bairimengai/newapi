@@ -7,6 +7,11 @@ func Assess(rule QualityRule, e Evidence) Assessment {
 	if e.Cancelled {
 		return Assessment{Outcome: Cancelled, Primary: "cancelled"}
 	}
+	// A shared deadline may leave an incomplete reply and missing usage.
+	// Neither is a model-quality sample, including under a strict usage rule.
+	if e.Attribution == "line_deadline" {
+		return Assessment{Outcome: Unknown, Primary: "line_deadline"}
+	}
 	if e.Error != "" && e.Attribution == "caller" {
 		return Assessment{Outcome: CallerError, Primary: "caller_error"}
 	}

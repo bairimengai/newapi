@@ -1,17 +1,17 @@
 package healthkit
 
 import (
-	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
-	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"time"
 )
 
 type Engine struct {
-	mu          sync.Mutex
+	mu          sync.RWMutex
 	defaultRule Rule
 	states      map[string]*State
 }
@@ -41,11 +41,68 @@ func New(rule Rule) (*Engine, error) {
 	return &Engine{defaultRule: rule, states: map[string]*State{}}, nil
 }
 func clone(s State) State {
-	b, _ := json.Marshal(s)
-	var out State
-	_ = json.Unmarshal(b, &out)
-	return out
+	s.Samples = slices.Clone(s.Samples)
+	s.Seen = maps.Clone(s.Seen)
+	s.ExcludedByOutcome = maps.Clone(s.ExcludedByOutcome)
+	s.Recovery = cloneRecovery(s.Recovery)
+	return s
 }
+
+func cloneRecovery(r RecoveryState) RecoveryState {
+	r.Seen = maps.Clone(r.Seen)
+	r.Requirements = maps.Clone(r.Requirements)
+	r.Targets = maps.Clone(r.Targets)
+	for key, target := range r.Targets {
+		if target != nil {
+			copy := cloneRecovery(*target)
+			r.Targets[key] = &copy
+		}
+	}
+	return r
+}
+
+// CurrentEpoch is a read-only check. Missing, incomplete and reconfigured
+// windows must be initialized durably before their epoch can be used.
+func (e *Engine) CurrentEpoch(key string, rule Rule) (uint64, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	s := e.states[key]
+	if s == nil || !s.Complete || s.Rule != rule {
+		return 0, false
+	}
+	return s.Epoch, true
+}
+
+// Stage isolates only the affected windows until the host commits their
+// transaction. The host serializes changes to these keys until publish or
+// discard. Unrelated keys are never replaced, even on rollback.
+func (e *Engine) Stage(keys []string) (*Engine, func()) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	keys = slices.Clone(keys)
+	staged := &Engine{defaultRule: e.defaultRule, states: make(map[string]*State, len(keys))}
+	for _, key := range keys {
+		if state := e.states[key]; state != nil {
+			copy := clone(*state)
+			staged.states[key] = &copy
+		}
+	}
+	return staged, sync.OnceFunc(func() {
+		staged.mu.Lock()
+		defer staged.mu.Unlock()
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		// Transfer ownership only for requested windows, even if a read on
+		// the staged engine initialized an unrelated default state.
+		for _, key := range keys {
+			if state := staged.states[key]; state != nil {
+				e.states[key] = state
+				delete(staged.states, key)
+			}
+		}
+	})
+}
+
 func nowOr(t time.Time) time.Time {
 	if t.IsZero() {
 		return time.Now()
@@ -69,8 +126,8 @@ func (e *Engine) Snapshot(key string) State {
 	return clone(*e.get(key, time.Now()))
 }
 func (e *Engine) SnapshotAll() []State {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	out := make([]State, 0, len(e.states))
 	for _, s := range e.states {
 		out = append(out, clone(*s))
@@ -143,7 +200,7 @@ func (e *Engine) Configure(key string, rule Rule, now time.Time) error {
 	defer e.mu.Unlock()
 	now = nowOr(now)
 	s := e.get(key, now)
-	if !reflect.DeepEqual(s.Rule, rule) {
+	if s.Rule != rule {
 		s.Rule = rule
 		fresh(s, now)
 	}

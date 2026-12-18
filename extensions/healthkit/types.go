@@ -75,7 +75,7 @@ type Evidence struct {
 	InputTokens           *int64 `json:"input_tokens"`
 	UsageSource           string `json:"usage_source"` // upstream, estimated, unknown
 	Error                 string `json:"error"`
-	Attribution           string `json:"attribution"` // upstream, caller, unknown
+	Attribution           string `json:"attribution"` // upstream, caller, line_deadline, unknown
 	Cancelled             bool   `json:"cancelled"`
 }
 type Assessment struct {

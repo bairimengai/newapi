@@ -110,9 +110,11 @@ func QuickConnect(c *gin.Context) {
 			return
 		}
 	}
+	m.healthChanges.Lock()
 	m.mu.Lock()
 	result, e := m.createConnection(in, actor)
 	m.mu.Unlock()
+	m.healthChanges.Unlock()
 	if e != nil {
 		fail(c, e)
 		return

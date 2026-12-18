@@ -2,6 +2,8 @@ package linemanager
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -148,26 +150,24 @@ func (m *Manager) tickHealth(now time.Time) error {
 		return err
 	}
 	defer end()
-	m.mu.Lock()
-	before := m.engine.SnapshotAll()
-	events := m.engine.Tick(now)
+	m.mu.RLock()
+	keys := slices.Collect(maps.Keys(m.states))
+	m.mu.RUnlock()
+	staged, publish := m.engine.Stage(keys)
+	events := staged.Tick(now)
 	changed := []healthkit.State{}
-	for _, state := range m.engine.SnapshotAll() {
+	m.mu.RLock()
+	for _, state := range staged.SnapshotAll() {
 		payload, _ := common.Marshal(state)
 		if m.states[state.Key].Payload != LargeText(payload) {
 			changed = append(changed, state)
 		}
 	}
+	m.mu.RUnlock()
 	if len(changed) == 0 && len(events) == 0 {
-		m.mu.Unlock()
 		return nil
 	}
-	err = m.persistHealthLocked(changed, events, "", "")
-	if err != nil {
-		_ = m.engine.Restore(before)
-	}
-	m.mu.Unlock()
-	if err != nil {
+	if err := m.persistStagedHealth(changed, events, "", publish); err != nil {
 		common.SysError("line manager health timer: " + err.Error())
 		return err
 	}

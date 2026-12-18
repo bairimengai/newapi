@@ -358,7 +358,8 @@ func (m *Manager) loadClusterHealthLocked(ctx context.Context) error {
 // I/O is never performed with this lease held. The commit checks its generation.
 func (m *Manager) beginHealthChange() (func(), error) {
 	if !m.clustered() {
-		return func() {}, nil
+		m.healthChanges.Lock()
+		return m.healthChanges.Unlock, nil
 	}
 	m.cluster.healthMu.Lock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

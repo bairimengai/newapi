@@ -90,6 +90,76 @@ func TestHealthOutboxFailureRollsBackPenalty(t *testing.T) {
 	assert.True(t, m.engine.Snapshot("model:1:m").Complete)
 }
 
+func TestRoutingReadsCommittedHealthDuringOtherChannelWrite(t *testing.T) {
+	m := testHealthManager(t)
+	first := routekit.Target{ChannelID: 1, Model: "one"}
+	other := routekit.Target{ChannelID: 12, Model: "two"}
+	epochs := m.Epochs(first)
+	expected := m.Epochs(other)
+	require.NotEmpty(t, expected)
+	cfg := m.Snapshot().Config
+
+	// Pause an actual penalty transaction. Routing should see the last
+	// committed state until both the new window and its outbox entry commit.
+	writing, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	require.NoError(t, m.db.Callback().Update().Before("gorm:update").Register("pause_health_write", func(tx *gorm.DB) {
+		if tx.Statement.Table == (StateRecord{}).TableName() {
+			close(writing)
+			<-release
+		}
+	}))
+	go func() {
+		defer close(done)
+		m.ObserveRequest("failed", []Attempt{{ChannelID: 1, Model: "one", Quality: "failure"}}, epochs, cfg)
+	}()
+	defer func() { unblock(); <-done }()
+	select {
+	case <-writing:
+	case <-done:
+		t.Fatal("missing health update")
+	}
+	read := make(chan map[string]uint64, 1)
+	go func() {
+		if !m.EligibleState(first) || !m.EligibleState(other) {
+			read <- nil
+			return
+		}
+		read <- m.Epochs(other)
+	}()
+	select {
+	case got := <-read:
+		require.Equal(t, expected, got)
+	case <-time.After(3 * time.Second):
+		t.Fatal("unrelated routing blocked on the health transaction")
+	}
+	unblock()
+	<-done
+	assert.False(t, m.EligibleState(first))
+	assert.True(t, m.EligibleState(other))
+}
+
+func TestConcurrentRetryChainsPreserveEachRequestOnce(t *testing.T) {
+	m := testHealthManager(t)
+	epochs := m.Epochs(routekit.Target{ChannelID: 1, Model: "one"})
+	other := m.Epochs(routekit.Target{ChannelID: 12, Model: "two"})
+	epochs["model:12:two"] = other["model:12:two"]
+	cfg := m.Snapshot().Config
+	a := Attempt{ChannelID: 1, Model: "one", Success: true}
+	b := Attempt{ChannelID: 12, Model: "two", Success: true}
+	var wg sync.WaitGroup
+	wg.Go(func() { m.ObserveRequest("first", []Attempt{a, b}, epochs, cfg) })
+	wg.Go(func() { m.ObserveRequest("second", []Attempt{b, a}, epochs, cfg) })
+	wg.Go(func() { m.ObserveRequest("first", []Attempt{a, b}, epochs, cfg) })
+	wg.Wait()
+	restarted, err := Open(m.db)
+	require.NoError(t, err)
+	for _, key := range []string{"model:1:one", "model:12:two"} {
+		assert.Equal(t, 2, m.states[key].Samples)
+		assert.Equal(t, 2, restarted.engine.Snapshot(key).Successes)
+	}
+}
+
 func TestRecoveryWindowAndCoverage(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Recovery.Timezone = "UTC"
@@ -237,7 +307,7 @@ func TestPolicyEpochChangesOnlyWhenEffectiveRuleChanges(t *testing.T) {
 	m.ObserveRequest("old-result", []Attempt{{ChannelID: 1, Model: "m", Quality: "failure"}}, epochs, previous)
 	assert.Zero(t, m.states["model:1:m"].Samples)
 	var windows []HealthWindow
-	require.NoError(t, m.db.Where("key = ?", "model:1:m").Find(&windows).Error)
+	require.NoError(t, m.db.Where(clause.Eq{Column: "key", Value: "model:1:m"}).Find(&windows).Error)
 	require.NotEmpty(t, windows)
 	assert.Equal(t, epochs["model:1:m"], windows[len(windows)-1].Epoch)
 }

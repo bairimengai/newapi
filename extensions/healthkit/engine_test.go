@@ -26,6 +26,57 @@ func sample(t *testing.T, e *Engine, key, id string, at time.Time, o Outcome) (S
 	return result, ev
 }
 
+func TestStagedWindowsPublishOnlyCommittedKeys(t *testing.T) {
+	e := testEngine(t, DefaultRule())
+	now := time.Now()
+	sample(t, e, "a", "one", now, Success)
+	staged, publish := e.Stage([]string{"a"})
+	sample(t, staged, "a", "two", now, Failure)
+	_ = staged.Snapshot("b")
+	sample(t, e, "b", "other", now, Success)
+	if s := e.Snapshot("a"); s.ValidSamples() != 1 || !s.Seen["two"].IsZero() {
+		t.Fatal("uncommitted sample visible", s)
+	}
+	publish()
+	staged.SetComplete("a", false)
+	publish()
+	if s := e.Snapshot("a"); s.Failures != 1 || s.Successes != 1 || !s.Complete {
+		t.Fatal("published state lost or still shared", s)
+	}
+	if s := e.Snapshot("b"); s.Successes != 1 {
+		t.Fatal("unrelated window overwritten", s)
+	}
+}
+
+func TestSnapshotIsolatesEvidenceAndRecovery(t *testing.T) {
+	e := testEngine(t, DefaultRule())
+	s, _ := sample(t, e, "model", "request", time.Now(), Unknown)
+	s.Recovery = RecoveryState{
+		Seen:         map[string]bool{"probe": true},
+		Requirements: map[string]RecoveryRequirement{"m": {Attempts: 2, Successes: 1}},
+		Targets:      map[string]*RecoveryState{"m": {Seen: map[string]bool{"probe": true}}},
+	}
+	if err := e.Restore([]State{s}); err != nil {
+		t.Fatal(err)
+	}
+	view := e.Snapshot("model")
+	view.Samples[0].Outcome = Failure
+	delete(view.Seen, "request")
+	delete(view.ExcludedByOutcome, Unknown)
+	delete(view.Recovery.Seen, "probe")
+	delete(view.Recovery.Requirements, "m")
+	delete(view.Recovery.Targets["m"].Seen, "probe")
+	delete(view.Recovery.Targets, "m")
+	got := e.Snapshot("model")
+	if got.Samples[0].Outcome != Unknown || got.Seen["request"].IsZero() || got.ExcludedByOutcome[Unknown] != 1 {
+		t.Fatal("snapshot changed observation history", got)
+	}
+	r := got.Recovery
+	if !r.Seen["probe"] || r.Requirements["m"].Attempts != 2 || r.Targets["m"] == nil || !r.Targets["m"].Seen["probe"] {
+		t.Fatal("snapshot changed recovery progress", r)
+	}
+}
+
 func TestSuccessBoundaryAndDedup(t *testing.T) {
 	r := DefaultRule()
 	e := testEngine(t, r)

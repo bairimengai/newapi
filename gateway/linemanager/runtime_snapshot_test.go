@@ -20,7 +20,7 @@ func runtimeSnapshotManager(t *testing.T) *Manager {
 	m := testHealthManager(t)
 	require.NoError(t, m.db.AutoMigrate(&model.Channel{}))
 	priorDB, priorManager := model.DB, Default
-	model.DB, Default = m.db, m
+	model.DB = m.db
 	t.Cleanup(func() { model.DB, Default = priorDB, priorManager })
 	groups := []string{"vip,standard", "vip", "standard", "forbidden"}
 	lines := []routekit.Line{}
@@ -33,8 +33,11 @@ func runtimeSnapshotManager(t *testing.T) *Manager {
 	}
 	cfg := m.Snapshot().Config
 	cfg.Routing = routekit.Config{Lines: lines, Bindings: routekit.Bindings{Global: "global", Groups: map[string]string{"vip": "vip", "standard": "standard", "forbidden": "unrelated"}, Tokens: map[string]string{}}}
+	// Seed a legacy snapshot before attaching the live manager. Existing
+	// aliases may share a name across bindings, but new aliases may not.
 	_, err := m.Publish(m.Snapshot().Revision, cfg, 1, "runtime fixture")
 	require.NoError(t, err)
+	Default = m
 	return m
 }
 
