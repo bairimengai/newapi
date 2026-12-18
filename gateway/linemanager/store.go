@@ -155,10 +155,15 @@ func (Trace) TableName() string       { return "line_manager_traces" }
 func (Incident) TableName() string    { return "line_manager_incidents" }
 
 type Manager struct {
-	cluster           *clusterRuntime
-	execution         executionControl
-	modelLimits       map[admissionModel]int
-	maintenanceMu     sync.Mutex
+	cluster       *clusterRuntime
+	execution     executionControl
+	modelLimits   map[admissionModel]int
+	maintenanceMu sync.Mutex
+	// Standalone observations share the gate and serialize by channel.
+	// Policy changes, probes and maintenance take the exclusive side.
+	// Acquire before mu. Warm routing readers need neither writer lock.
+	healthChanges     sync.RWMutex
+	channelWrites     [64]sync.Mutex
 	mu                sync.RWMutex
 	db                *gorm.DB
 	snapshot          Snapshot
@@ -289,13 +294,13 @@ func (m *Manager) publish(expected int64, cfg Config, actor int, note string, qu
 	if len(edits) > 0 && !quick {
 		return Snapshot{}, errors.New("candidate changes require quick publish")
 	}
-	if quick {
+	if quick || !m.clustered() {
 		end, err := m.beginHealthChange()
 		if err != nil {
 			return Snapshot{}, err
 		}
 		defer end()
-	} else if m.clustered() {
+	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err := m.refreshClusterConfig(ctx)
 		cancel()

@@ -362,7 +362,11 @@ func (r *Request) selectedChannel(id int) (*model.Channel, error) {
 
 func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError, stream *relaycommon.StreamStatus) bool {
 	attemptCause := context.Cause(c.Request.Context())
-	attemptTimedOut := r.execution != nil && r.context.Err() == nil && attemptCause != nil && !errors.Is(attemptCause, context.Canceled) && !errors.Is(attemptCause, context.DeadlineExceeded)
+	// The attempt context keeps the first cancellation cause even if the
+	// parent deadline also expires before Record runs.
+	lineDeadline := errors.Is(r.context.Err(), context.DeadlineExceeded)
+	attemptTimedOut := r.execution != nil && (r.context.Err() == nil || lineDeadline) &&
+		attemptCause != nil && !errors.Is(attemptCause, context.Canceled) && !errors.Is(attemptCause, context.DeadlineExceeded)
 	var qualityError *QualityError
 	qualityRejected := apiErr != nil && errors.As(apiErr, &qualityError)
 	evidence := o.Evidence(apiErr == nil || qualityRejected)
@@ -379,10 +383,9 @@ func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError,
 	if !r.streamDelivered && errors.Is(r.context.Err(), context.Canceled) {
 		evidence.Cancelled = true
 	}
-	if errors.Is(r.context.Err(), context.DeadlineExceeded) {
-		evidence.Error = "upstream request exceeded the line deadline"
-		evidence.Attribution = "upstream"
-	}
+	// The line clock starts before registration, routing and admission. Its
+	// expiry alone cannot establish that the selected provider failed.
+	lineExpired := lineDeadline && o.upstreamStatus < 400 && evidence.Error == "" && !qualityRejected
 	if ProtocolForRequest(c).Kind == "text" && o.stream && !evidence.Completed && !evidence.Cancelled && evidence.Error == "" && !evidence.ObservationIncomplete {
 		evidence.Error = "upstream stream ended without a completion event"
 		evidence.Attribution = "upstream"
@@ -400,6 +403,9 @@ func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError,
 		evidence.Cancelled = false
 		evidence.Error = attemptCause.Error()
 		evidence.Attribution = "upstream"
+	} else if lineExpired && evidence.Attribution != "caller" {
+		evidence.Error = "request exceeded the line deadline"
+		evidence.Attribution = "line_deadline"
 	}
 	assessment := healthkit.Assess(ProtocolQualityRule(o, qualityRule(r.Config.PolicyFor(r.Target).Quality)), evidence)
 	if o.assessment.Outcome != "" && (apiErr == nil || qualityRejected) && evidence.Error == "" && !evidence.Cancelled {

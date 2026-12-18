@@ -415,6 +415,7 @@ var mailDescriptions = map[string]string{
 	"output_tokens_below_minimum": "输出 token 数低于下限", "output_tokens_above_maximum": "输出 token 数超过上限",
 	"usage_unknown": "无法确认用量", "first_text_too_slow": "首段正文返回过慢", "empty_response": "回复为空",
 	"upstream_error": "上游返回错误", "caller_error": "调用方错误", "cancelled": "请求已取消", "insufficient_evidence": "缺少质量判定数据",
+	"line_deadline":                       "线路总时限已耗尽",
 	"all configured routes are exhausted": "可用候选已耗尽", "total attempt budget exhausted": "已用完本次请求的尝试次数",
 }
 

@@ -6,7 +6,9 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"local/newapi/routekit"
 	"net/http/httptest"
@@ -97,7 +99,8 @@ func TestAttemptProgressSurvivesRestartWithoutInventingOutcome(t *testing.T) {
 	require.EqualValues(t, 4, detail.Attempts[1].OutputTokens)
 }
 
-func TestStartedAttemptWithoutResultFinishesUnknownAndNeverPenalizesChannel(t *testing.T) {
+func startedTextAttempt(t *testing.T) (*gin.Context, *Request) {
+	t.Helper()
 	m := testHealthManager(t)
 	previousDB := model.DB
 	model.DB = m.db
@@ -120,6 +123,12 @@ func TestStartedAttemptWithoutResultFinishesUnknownAndNeverPenalizesChannel(t *t
 	r := &Request{Manager: m, Session: session, Config: cfg, Target: target, Started: time.Now(), Alias: "a", Group: "default", Channels: map[int]*model.Channel{1: channel}, context: c.Request.Context(), Epochs: m.Epochs(target)}
 	require.NoError(t, m.StartTrace(r.traceBase(c)))
 	require.NoError(t, r.StartAttempt(c))
+	return c, r
+}
+
+func TestStartedAttemptWithoutResultFinishesUnknownAndNeverPenalizesChannel(t *testing.T) {
+	c, r := startedTextAttempt(t)
+	m := r.Manager
 	r.Finish(c)
 	detail, err := m.TraceDetail("unfinished-attempt")
 	require.NoError(t, err)
@@ -132,6 +141,63 @@ func TestStartedAttemptWithoutResultFinishesUnknownAndNeverPenalizesChannel(t *t
 		require.NotEqual(t, "disabled", state.Status)
 	}
 	require.Empty(t, m.execution.channels)
+}
+
+func TestDeadlineAttributionAndChannelHealth(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		upstreamStatus int
+		attemptTimeout bool
+		lineTimeout    bool
+		wantPenalty    bool
+	}{
+		{name: "line deadline before headers", lineTimeout: true},
+		{name: "line deadline during stream", upstreamStatus: 200, lineTimeout: true},
+		{name: "confirmed upstream error at line deadline", upstreamStatus: 503, lineTimeout: true, wantPenalty: true},
+		{name: "independent upstream timer", attemptTimeout: true, wantPenalty: true},
+		{name: "upstream timeout before line deadline", attemptTimeout: true, lineTimeout: true, wantPenalty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, r := startedTextAttempt(t)
+			o := StartObservation(c, true)
+			o.upstreamStatus = tc.upstreamStatus
+			if tc.upstreamStatus == 200 {
+				_, err := c.Writer.WriteString("data: partial\n\n")
+				require.NoError(t, err)
+			}
+			if tc.attemptTimeout {
+				r.execution.timeout("upstream first response timeout")
+			}
+			if tc.lineTimeout {
+				expired, cancel := context.WithDeadline(r.context, time.Now().Add(-time.Second))
+				defer cancel()
+				r.context = expired
+				if !tc.attemptTimeout {
+					c.Request = c.Request.WithContext(expired)
+				}
+			}
+			apiErr := types.NewErrorWithStatusCode(context.DeadlineExceeded, types.ErrorCodeDoRequestFailed, 504, types.ErrOptionWithSkipRetry())
+			retry := r.Record(c, o, apiErr, nil)
+			o.Restore(c)
+			r.Finish(c)
+			if tc.lineTimeout {
+				assert.False(t, retry)
+			}
+			assert.Empty(t, r.Manager.execution.channels)
+			require.Len(t, r.Attempts, 1)
+			assert.False(t, r.Attempts[0].Success)
+			assert.Equal(t, !tc.wantPenalty, r.Manager.EligibleState(r.Target))
+			state := r.Manager.engine.Snapshot("model:1:m")
+			if tc.wantPenalty {
+				assert.Equal(t, 1, state.Failures)
+				assert.Equal(t, "upstream_error", r.Attempts[0].QualityReason)
+			} else {
+				assert.Zero(t, state.ValidSamples())
+				assert.Equal(t, 1, state.Excluded)
+				assert.Equal(t, "line_deadline", r.Attempts[0].QualityReason)
+			}
+		})
+	}
 }
 
 func TestMonitorAnomaliesIncludeRecoveredAttempts(t *testing.T) {
