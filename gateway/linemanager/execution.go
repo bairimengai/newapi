@@ -221,7 +221,7 @@ func (r *Request) beginExecution(c *gin.Context) error {
 		release()
 		return err
 	}
-	if channel.Status != common.ChannelStatusEnabled || !r.Manager.EligibleState(r.Target) {
+	if channel.Status != common.ChannelStatusEnabled || !r.Manager.eligibleForRelay(r.Target) {
 		release()
 		return errors.New("selected channel became unavailable while queued")
 	}
@@ -312,6 +312,11 @@ func (m *Manager) ExecutionStatus() gin.H {
 		} else {
 			status["limited_channel_inflight"], status["channel_queued"] = sharedActive, sharedQueued
 		}
+	}
+	if w := m.writers; w != nil {
+		status["observation_queues"] = gin.H{"health": w.health.stats(), "diagnostic": w.diagnostics.stats()}
+		status["active_requests"] = w.active.Load()
+		status["unclosed_diagnostics"] = w.unclosedCount()
 	}
 	if db, err := m.db.DB(); err == nil {
 		status["database_pool"] = db.Stats()

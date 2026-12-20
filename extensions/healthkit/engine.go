@@ -245,6 +245,15 @@ func recount(s *State) {
 }
 func prune(s *State, now time.Time) {
 	cutoff := now.Add(-time.Duration(s.Rule.WindowSeconds) * time.Second)
+	for id, at := range s.Seen {
+		if at.Before(cutoff) {
+			delete(s.Seen, id)
+		}
+	}
+	pruneSamples(s, cutoff)
+}
+
+func pruneSamples(s *State, cutoff time.Time) {
 	kept := s.Samples[:0]
 	for _, v := range s.Samples {
 		if !v.At.Before(cutoff) {
@@ -271,11 +280,6 @@ func prune(s *State, now time.Time) {
 			kept = append(kept, v)
 		}
 		s.Samples = kept
-	}
-	for id, at := range s.Seen {
-		if at.Before(cutoff) {
-			delete(s.Seen, id)
-		}
 	}
 	recount(s)
 }
@@ -312,11 +316,28 @@ func (e *Engine) Tick(now time.Time) []Event {
 }
 
 func (e *Engine) Observe(key string, sample Sample) (State, *Event, error) {
-	if key == "" || sample.RequestID == "" || !validOutcome(sample.Outcome) {
-		return State{}, nil, fmt.Errorf("entity, request ID and valid outcome required")
-	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	state, event, err := e.observeLocked(key, sample)
+	if state == nil {
+		return State{}, event, err
+	}
+	return clone(*state), event, err
+}
+
+// ApplySample makes the same decision as Observe without cloning the entire
+// window and deduplication map. Batch writers take one Snapshot at the end.
+func (e *Engine) ApplySample(key string, sample Sample) (*Event, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, event, err := e.observeLocked(key, sample)
+	return event, err
+}
+
+func (e *Engine) observeLocked(key string, sample Sample) (*State, *Event, error) {
+	if key == "" || sample.RequestID == "" || !validOutcome(sample.Outcome) {
+		return nil, nil, fmt.Errorf("entity, request ID and valid outcome required")
+	}
 	sample.At = nowOr(sample.At)
 	s := e.get(key, sample.At)
 	now := sample.At
@@ -325,14 +346,15 @@ func (e *Engine) Observe(key string, sample Sample) (State, *Event, error) {
 	}
 	ev := expire(s, now)
 	if sample.Epoch != s.Epoch {
-		return clone(*s), ev, ErrStaleEpoch
+		return s, ev, ErrStaleEpoch
 	}
 	prune(s, now)
 	if _, exists := s.Seen[sample.RequestID]; exists {
-		return clone(*s), ev, nil
+		return s, ev, nil
 	}
-	if sample.At.Before(now.Add(-time.Duration(s.Rule.WindowSeconds) * time.Second)) {
-		return clone(*s), ev, nil
+	cutoff := now.Add(-time.Duration(s.Rule.WindowSeconds) * time.Second)
+	if sample.At.Before(cutoff) {
+		return s, ev, nil
 	}
 	s.Seen[sample.RequestID] = sample.At
 	s.Samples = append(s.Samples, sample)
@@ -340,9 +362,10 @@ func (e *Engine) Observe(key string, sample Sample) (State, *Event, error) {
 	// Late results within the window must be ordered by observation time before
 	// applying a maximum sample count. Stable ordering preserves equal timestamps.
 	sort.SliceStable(s.Samples, func(i, j int) bool { return s.Samples[i].At.Before(s.Samples[j].At) })
-	prune(s, now)
+	// Seen was already pruned at this cutoff before the duplicate check.
+	pruneSamples(s, cutoff)
 	if s.Phase == Forced || !s.Complete || s.Rule.Action == "observe" {
-		return clone(*s), ev, nil
+		return s, ev, nil
 	}
 	reason := ""
 	if s.Rule.InstantFailure && sample.Outcome == Failure {
@@ -368,7 +391,7 @@ func (e *Engine) Observe(key string, sample Sample) (State, *Event, error) {
 		s.Recovery = RecoveryState{}
 		ev = event(s, "automatic_penalty", before, reason, now)
 	}
-	return clone(*s), ev, nil
+	return s, ev, nil
 }
 
 func (e *Engine) Force(key string, until, now time.Time) (State, *Event) {

@@ -213,9 +213,7 @@ func (m *Manager) commitHealthLocked(states []healthkit.State, events []healthki
 	if err := m.writeHealth(batch, save); err != nil {
 		return err
 	}
-	for _, record := range batch.records {
-		m.states[record.Key] = record
-	}
+	m.publishRecordsLocked(batch.records)
 	return nil
 }
 
@@ -332,12 +330,17 @@ func (m *Manager) writeHealth(batch *healthBatch, save func(*gorm.DB) error) err
 
 // Callers protect the selected windows with beginObservation or
 // beginHealthChange. Routing can use the last committed state throughout SQL.
-func (m *Manager) persistStagedHealth(states []healthkit.State, events []healthkit.Event, requestID string, publish func()) error {
+func (m *Manager) persistStagedHealth(states []healthkit.State, events []healthkit.Event, sources map[string]string, publish func()) error {
 	m.mu.RLock()
-	batch, err := m.prepareHealthLocked(states, events, requestID, "")
+	batch, err := m.prepareHealthLocked(states, events, "", "")
 	m.mu.RUnlock()
 	if err != nil {
 		return err
+	}
+	for i, event := range events {
+		if event.Kind == "automatic_penalty" {
+			batch.incidents[i].RequestID = sources[event.Key]
+		}
 	}
 	if err := m.writeHealth(batch, nil); err != nil {
 		return err
@@ -345,9 +348,7 @@ func (m *Manager) persistStagedHealth(states []healthkit.State, events []healthk
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	publish()
-	for _, record := range batch.records {
-		m.states[record.Key] = record
-	}
+	m.publishRecordsLocked(batch.records)
 	return nil
 }
 
@@ -487,8 +488,22 @@ func (m *Manager) EligibleState(target routekit.Target) bool {
 	if err := m.expireForcedKeys(keys); err != nil {
 		return false
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	return m.committedEligible(keys)
+}
+
+func (m *Manager) eligibleForRelay(target routekit.Target) bool {
+	if m.writers == nil {
+		return m.EligibleState(target)
+	}
+	// An expired force becomes available. It cannot override a disabled
+	// ancestor. The writer/timer persists expiry before using the new epoch.
+	return m.committedEligible(m.targetHealthKeys(target))
+}
+
+func (m *Manager) committedEligible(keys []string) bool {
+	lock := m.relayLock()
+	lock.RLock()
+	defer lock.RUnlock()
 	for _, key := range keys {
 		if m.states[key].Status == string(healthkit.Disabled) {
 			return false
@@ -510,8 +525,9 @@ func (m *Manager) Deprioritized(target routekit.Target) bool {
 		}
 		return false
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	lock := m.relayLock()
+	lock.RLock()
+	defer lock.RUnlock()
 	for _, key := range keys {
 		if m.states[key].Status == string(healthkit.Deprioritized) {
 			return true
@@ -706,27 +722,18 @@ func (m *Manager) beginObservation(attempts []Attempt) (func(), error) {
 	}, nil
 }
 
-func (m *Manager) observationOutcomesLocked(attempts []Attempt, epochs map[string]uint64, cfg Config) map[string]healthkit.Outcome {
-	outcomes := map[string]healthkit.Outcome{}
+func observationOutcomes(attempts []Attempt, epochs map[string]uint64, cfg Config) map[string]entityObservation {
+	outcomes := map[string]entityObservation{}
 	rank := map[healthkit.Outcome]int{healthkit.Success: 5, healthkit.Failure: 4, healthkit.Unknown: 3, healthkit.Cancelled: 2, healthkit.CallerError: 1}
 	for _, attempt := range attempts {
-		if attempt.ChannelID < 1 {
+		if attempt.ChannelID < 1 || (attempt.Phase != "" && attempt.Phase != "completed") {
 			continue
 		}
 		for _, entity := range cfg.HealthEntities(routekit.Target{LineID: attempt.LineID, Alias: attempt.Alias, ChannelID: attempt.ChannelID, Model: attempt.Model}) {
-			if !cfg.observesEntity(entity) || !m.snapshot.Config.observesEntity(entity) {
-				continue
-			}
-			if cfg.Policies.Enabled != m.snapshot.Config.Policies.Enabled {
-				continue
-			}
-			if cfg.Policies.Enabled && (entity.Scope == "channel" || entity.Scope == "model") && m.snapshot.Config.Policies.Shared == nil {
+			if !cfg.observesEntity(entity) {
 				continue
 			}
 			policy := cfg.policyForEntity(entity)
-			if cfg.entityPolicyVersion(entity) != m.snapshot.Config.entityPolicyVersion(entity) {
-				continue
-			}
 			if (entity.Scope == "channel" && policy.Health.Scope == "model") || (entity.Scope == "model" && policy.Health.Scope == "channel") {
 				continue
 			}
@@ -741,54 +748,114 @@ func (m *Manager) observationOutcomesLocked(attempts []Attempt, epochs map[strin
 				}
 			}
 			key := entity.Key()
-			if epoch, ready := m.currentHealthEpochLocked(entity); !ready || epochs[key] != epoch {
-				continue
-			}
-			if rank[outcome] > rank[outcomes[key]] {
-				outcomes[key] = outcome
+			if epochs[key] != 0 && rank[outcome] > rank[outcomes[key].outcome] {
+				outcomes[key] = entityObservation{entity: entity, version: policyVersion(policy), epoch: epochs[key], outcome: outcome}
 			}
 		}
 	}
 	return outcomes
 }
 
+type requestObservation struct {
+	requestID string
+	attempts  []Attempt
+	epochs    map[string]uint64
+	config    Config
+}
+
+type observationBatch struct {
+	requests []requestObservation
+	done     chan struct{}
+}
+
 func (m *Manager) ObserveRequest(requestID string, attempts []Attempt, epochs map[string]uint64, cfg Config) {
 	if len(attempts) == 0 || len(epochs) == 0 {
 		return
 	}
+	request := requestObservation{requestID, attempts, epochs, cfg}
+	var batch *observationBatch
+	var modelKey string
+	// Only share a commit when all requests target one standalone model window.
+	if !m.clustered() && !cfg.Policies.Enabled && len(attempts) == 1 && attempts[0].ChannelID > 0 && attempts[0].Model != "" {
+		modelKey = HealthEntity{Scope: "model", ChannelID: attempts[0].ChannelID, Model: attempts[0].Model}.Key()
+		m.pendingMu.Lock()
+		if pending := m.pendingHealth[modelKey]; pending != nil && len(pending.requests) < 64 {
+			pending.requests = append(pending.requests, request)
+			m.pendingMu.Unlock()
+			<-pending.done
+			return
+		}
+		if m.pendingHealth == nil {
+			m.pendingHealth = make(map[string]*observationBatch)
+		}
+		batch = &observationBatch{requests: []requestObservation{request}, done: make(chan struct{})}
+		m.pendingHealth[modelKey] = batch
+		m.pendingMu.Unlock()
+		defer close(batch.done)
+	}
 	end, err := m.beginObservation(attempts)
+	if batch != nil {
+		m.pendingMu.Lock()
+		if m.pendingHealth[modelKey] == batch {
+			delete(m.pendingHealth, modelKey)
+		}
+		m.pendingMu.Unlock()
+	}
 	if err != nil {
 		common.SysError("line manager shared health unavailable: " + err.Error())
 		return
 	}
 	defer end()
+	requests := []requestObservation{request}
+	if batch != nil {
+		requests = batch.requests
+	}
+	samples := make(map[string][]healthkit.Sample)
 	m.mu.RLock()
-	outcomes := m.observationOutcomesLocked(attempts, epochs, cfg)
+	for _, observation := range requests {
+		outcomes := observationOutcomes(observation.attempts, observation.epochs, observation.config)
+		for key, item := range outcomes {
+			if !item.matches(m.snapshot.Config, observation.config.Policies.Enabled) {
+				continue
+			}
+			if epoch, ready := m.currentHealthEpochLocked(item.entity); !ready || epoch != item.epoch {
+				continue
+			}
+			samples[key] = append(samples[key], healthkit.Sample{RequestID: observation.requestID, Epoch: item.epoch, At: time.Now(), Outcome: item.outcome})
+		}
+	}
 	m.mu.RUnlock()
-	if len(outcomes) == 0 {
+	if len(samples) == 0 {
 		return
 	}
-	keys := make([]string, 0, len(outcomes))
-	for key := range outcomes {
+	keys := make([]string, 0, len(samples))
+	for key := range samples {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	staged, publish := m.engine.Stage(keys)
 	states := make([]healthkit.State, 0, len(keys))
 	events := []healthkit.Event{}
-	now := time.Now()
+	sources := map[string]string{}
 	for _, key := range keys {
-		state, event, err := staged.Observe(key, healthkit.Sample{RequestID: requestID, Epoch: epochs[key], At: now, Outcome: outcomes[key]})
-		if err != nil && !errors.Is(err, healthkit.ErrStaleEpoch) {
-			common.SysError("line manager observe: " + err.Error())
-			continue
+		var latest healthkit.State
+		for _, sample := range samples[key] {
+			state, event, err := staged.Observe(key, sample)
+			if err != nil && !errors.Is(err, healthkit.ErrStaleEpoch) {
+				common.SysError("line manager observe: " + err.Error())
+				continue
+			}
+			latest = state
+			if event != nil {
+				events = append(events, *event)
+				sources[key] = sample.RequestID
+			}
 		}
-		states = append(states, state)
-		if event != nil {
-			events = append(events, *event)
+		if latest.Key != "" {
+			states = append(states, latest)
 		}
 	}
-	if err := m.persistStagedHealth(states, events, requestID, publish); err != nil {
+	if err := m.persistStagedHealth(states, events, sources, publish); err != nil {
 		m.mu.Lock()
 		for _, key := range keys {
 			m.engine.SetComplete(key, false)

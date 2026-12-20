@@ -319,14 +319,17 @@ func (m *Manager) RecordSwitchWithContext(requestID string, previous, current At
 		Epoch       uint64  `json:"epoch"`
 		RuleVersion int64   `json:"rule_version"`
 	}{previous, current, "同一请求发生实际候选切换；本次尝试结果单独列出，不代表之后的最终请求结果。", entityKey, epoch, revision})
-	cfg := m.Snapshot().Config.Notifications
+	lock := m.relayLock()
+	lock.RLock()
+	cfg := m.snapshot.Config.Notifications
+	lock.RUnlock()
 	incident := Incident{CreatedAt: time.Now().Unix(), Kind: "request_switch", Key: entityKey, RequestID: requestID, Detail: LargeText(detail), Delivery: "disabled", NextAttempt: time.Now().Unix()}
 	if err := prepareIncident(&incident, cfg); err != nil {
 		common.SysError("line manager switch notification: " + err.Error())
 		return
 	}
 	eventID := notificationHash(fmt.Sprintf("switch:%s:%d:%d:%s:%s:%d:%d:%s:%s", requestID, previous.Number, previous.ChannelID, previous.LineID, previous.Model, current.Number, current.ChannelID, current.LineID, current.Model))
-	if err := m.persistIncident(eventID, incident); err != nil {
+	if err := m.submitIncident(eventID, incident); err != nil {
 		common.SysError("line manager switch incident: " + err.Error())
 	}
 }
@@ -340,7 +343,10 @@ func (m *Manager) RecordNoBackup(requestID, key, reason string) {
 	m.RecordNoBackupWithContext(requestID, key, reason, state.Epoch, revision)
 }
 func (m *Manager) RecordNoBackupWithContext(requestID, key, reason string, epoch uint64, revision int64) {
-	cfg := m.Snapshot().Config.Notifications
+	lock := m.relayLock()
+	lock.RLock()
+	cfg := m.snapshot.Config.Notifications
+	lock.RUnlock()
 	detail, _ := common.Marshal(struct {
 		EntityKey   string `json:"entity_key"`
 		Epoch       uint64 `json:"epoch"`
@@ -353,7 +359,7 @@ func (m *Manager) RecordNoBackupWithContext(requestID, key, reason string, epoch
 		return
 	}
 	eventID := notificationHash("no_backup:" + requestID)
-	if err := m.persistIncident(eventID, incident); err != nil {
+	if err := m.submitIncident(eventID, incident); err != nil {
 		common.SysError("line manager no-backup event: " + err.Error())
 	}
 }
@@ -363,9 +369,7 @@ func (m *Manager) restoreIncident(eventID string, incident Incident) error {
 		return fmt.Errorf("%w: invalid durable incident identity", ErrDiagnosticConflict)
 	}
 	fingerprint := notificationHash(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s", incident.Kind, incident.Key, incident.RequestID, incident.Detail, incident.Recipients))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return m.diagnosticTransaction(func(tx *gorm.DB) error {
 		if err := m.controllerFence(tx); err != nil {
 			return err
 		}

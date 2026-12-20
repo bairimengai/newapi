@@ -264,7 +264,7 @@ func (m *Manager) runRecovery(ctx context.Context, probe func(context.Context, i
 		if !resuming {
 			current := m.states[record.Key]
 			current.NextProbe = next
-			m.states[record.Key] = current
+			m.publishRecordsLocked([]StateRecord{current})
 		}
 		m.mu.Unlock()
 		endHealth()

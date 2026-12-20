@@ -304,11 +304,7 @@ func (m *Manager) createConnection(in connectInput, actor int) (connectResult, e
 		return nil
 	})
 	if err == nil && committed != nil {
-		if err = m.router.Publish(committed.Config.Routing); err != nil {
-			return result, err
-		}
-		m.snapshot = *committed
-		m.modelLimits = physicalLimits(committed.Config)
+		err = m.publishRoutingLocked(*committed)
 	}
 	return result, err
 }

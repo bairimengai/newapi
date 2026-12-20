@@ -75,6 +75,7 @@ func TestNotificationIncidentDurableReplayIsIdempotent(t *testing.T) {
 	current := Attempt{Number: 2, ChannelID: 2, Model: "model", LineID: "line", Success: true}
 	m.RecordSwitchWithContext("durable-switch", previous, current, "channel:1", 4, 2)
 	m.RecordNoBackupWithContext("durable-empty", "channel:1", "api_key=another-hidden", 4, 2)
+	require.NoError(t, m.FlushObservations(t.Context()))
 	assert.Equal(t, 2, m.SpoolStatus().Pending)
 	files, err := os.ReadDir(directory)
 	require.NoError(t, err)
@@ -201,6 +202,7 @@ func TestNotificationRecordsLineOnlyFallback(t *testing.T) {
 	previous := Attempt{ChannelID: 1, Model: "m", LineID: "primary", Quality: "failure"}
 	current := Attempt{ChannelID: 1, Model: "m", LineID: "backup", Quality: "success", Success: true}
 	m.RecordSwitchWithContext("line-switch", previous, current, "route_candidate:test", 1, 1)
+	require.NoError(t, m.FlushObservations(t.Context()))
 	var events []Incident
 	require.NoError(t, m.db.Find(&events).Error)
 	require.Len(t, events, 1)
@@ -209,6 +211,7 @@ func TestNotificationRecordsLineOnlyFallback(t *testing.T) {
 	assert.Contains(t, body, "线路 backup")
 	current.LineID = previous.LineID
 	m.RecordSwitchWithContext("same-candidate", previous, current, "route_candidate:test", 1, 1)
+	require.NoError(t, m.FlushObservations(t.Context()))
 	var count int64
 	require.NoError(t, m.db.Model(&Incident{}).Count(&count).Error)
 	assert.EqualValues(t, 1, count)

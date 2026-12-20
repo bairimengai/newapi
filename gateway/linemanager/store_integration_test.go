@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -371,6 +372,50 @@ func TestStoreIntegration(t *testing.T) {
 			assert.True(t, manager.EligibleState(target))
 		}
 	}
+	// Exercise the standalone producer, running snapshot, terminal update,
+	// attempt index and health persistence against every actual dialect.
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set(common.RequestIdKey, "matrix-async-relay")
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, baseline.Token.Group)
+	common.SetContextKey(c, constant.ContextKeyTokenId, baseline.Token.Id)
+	common.SetContextKey(c, constant.ContextKeyUserId, baseline.User.Id)
+	channel, err := Begin(c, "model-a", []string{baseline.Token.Group})
+	require.NoError(t, err)
+	require.NotNil(t, channel)
+	request := RequestOf(c)
+	require.NotNil(t, request)
+	_, err = request.Next(c)
+	require.NoError(t, err)
+	progress := request.progressTrace(c)
+	progress.Attempts = observedResult(progress.ID, request.Target, healthkit.Success).Attempts
+	progress.Attempts[0].Phase = "running"
+	progress.Attempts[0].Success = false
+	require.NoError(t, request.saveProgress(progress))
+	require.NoError(t, manager.FlushObservations(t.Context()))
+	running, err := manager.TraceDetail(progress.ID)
+	require.NoError(t, err)
+	require.Equal(t, "running", running.Status)
+	require.Len(t, running.Attempts, 1)
+	require.Equal(t, "running", running.Attempts[0].Phase)
+	request.Attempts = observedResult(progress.ID, request.Target, healthkit.Success).Attempts
+	request.Finish(c)
+	require.NoError(t, manager.FlushObservations(t.Context()))
+	manager, err = Open(model.DB)
+	require.NoError(t, err)
+	Default = manager
+	final, err := manager.TraceDetail(progress.ID)
+	require.NoError(t, err)
+	require.Equal(t, "success", final.Status)
+	require.Equal(t, running.RegisteredNS, final.RegisteredNS)
+	require.Positive(t, final.RegisteredNS)
+	require.GreaterOrEqual(t, final.ClosedNS, final.RegisteredNS)
+	require.Len(t, final.Attempts, 1)
+	require.Equal(t, "completed", final.Attempts[0].Phase)
+	observed := manager.engine.Snapshot(stateKey)
+	require.Equal(t, healthkit.Forced, observed.Phase)
+	require.Contains(t, observed.Seen, progress.ID)
+
 	duplicateToken := baseline.Token
 	duplicateToken.Id = 0
 	require.Error(t, model.DB.Create(&duplicateToken).Error, "native token key uniqueness must survive migration")

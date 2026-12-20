@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,10 +22,12 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 	"local/newapi/routekit"
 )
 
@@ -75,6 +78,9 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	service.InitHttpClient()
 	db := modelManagementDB(t, "sqlite", "")
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+	})
 	connection, err := db.DB()
 	require.NoError(t, err)
 	// Native asynchronous refunds and trace writes share SQLite in this
@@ -108,6 +114,11 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 	})
 	manager, err := linemanager.Open(db)
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, manager.FlushObservations(ctx))
+	})
 	linemanager.Default = manager
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"lm-alias":1}`))
 	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"lm-alias":1}`))
@@ -280,6 +291,7 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 	assert.Greater(t, firstHeldBalance.Load(), int64(0))
 	assert.Less(t, firstHeldBalance.Load(), int64(1_000_000), "native reservation must occur before the first attempt")
 	assert.Equal(t, firstHeldBalance.Load(), secondHeldBalance.Load(), "the second channel must reuse the same reservation")
+	require.NoError(t, manager.FlushObservations(t.Context()))
 	var trace linemanager.Trace
 	require.NoError(t, db.First(&trace, "id = ?", "line-relay-e2e").Error)
 	assert.True(t, trace.Success)
@@ -345,6 +357,7 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		assert.Contains(t, result.Body.String(), "Short answer.")
 		assert.Equal(t, primaryBefore+1, badCalls.Load())
 		assert.Equal(t, backupBefore, goodCalls.Load())
+		require.NoError(t, manager.FlushObservations(t.Context()))
 		var recorded linemanager.Trace
 		require.NoError(t, db.First(&recorded, "id = ?", id).Error)
 		assert.Equal(t, "success", recorded.Status)
@@ -387,6 +400,7 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		assert.Contains(t, response.Body.String(), "generated.png")
 		assert.Equal(t, beforeBad+1, badCalls.Load())
 		assert.Equal(t, beforeGood+1, goodCalls.Load())
+		require.NoError(t, manager.FlushObservations(t.Context()))
 		var imageTrace linemanager.Trace
 		require.NoError(t, db.First(&imageTrace, "id = ?", "line-image-retry").Error)
 		assert.True(t, imageTrace.Success)
@@ -413,6 +427,7 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		engine.ServeHTTP(response, request)
 		assert.GreaterOrEqual(t, response.Code, 400)
 		assert.Equal(t, beforeGood, goodCalls.Load())
+		require.NoError(t, manager.FlushObservations(t.Context()))
 		var uncertain linemanager.Trace
 		require.NoError(t, db.First(&uncertain, "id = ?", "line-image-uncertain").Error)
 		assert.Equal(t, 1, uncertain.AttemptsCount)
@@ -526,6 +541,7 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 			req.Header.Set("X-Test-Request-Id", scenario.name)
 			response := httptest.NewRecorder()
 			engine.ServeHTTP(response, req)
+			require.NoError(t, manager.FlushObservations(t.Context()))
 			var stored linemanager.Trace
 			require.NoError(t, db.First(&stored, "id = ?", scenario.name).Error)
 			if scenario.name == "exhausted-refunds" {
@@ -639,6 +655,7 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		}
 		assert.Equal(t, int32(1), badCalls.Load()-badBefore)
 		assert.Equal(t, goodBefore, goodCalls.Load())
+		require.NoError(t, manager.FlushObservations(t.Context()))
 		var trace linemanager.Trace
 		require.NoError(t, db.First(&trace, "id = ?", "retry-after-cancel").Error)
 		assert.Equal(t, "cancelled", trace.Status)
@@ -696,6 +713,65 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		req.Header.Set("X-Test-Request-Id", id)
 		return req
 	}
+	t.Run("retry-and-return-while-both-observation-writers-are-stalled", func(t *testing.T) {
+		require.NoError(t, manager.FlushObservations(t.Context()))
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+		_, err := manager.Publish(manager.Snapshot().Revision, cfg, user.Id, "stalled observation writers")
+		require.NoError(t, err)
+		badMode.Store(0)
+		goodMode.Store(0)
+		// Leave one connection available for native auth, quota and logs.
+		// Pause before the two transactions take any SQLite table locks.
+		connection.SetMaxOpenConns(3)
+		defer connection.SetMaxOpenConns(1)
+		diagnostic, health, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		pauseTrace := sync.OnceFunc(func() { close(diagnostic); <-release })
+		pauseHealth := sync.OnceFunc(func() { close(health); <-release })
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:hold_trace", func(tx *gorm.DB) {
+			if tx.Statement.Table == (linemanager.Trace{}).TableName() {
+				pauseTrace()
+			}
+		}))
+		require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:hold_health", func(tx *gorm.DB) {
+			if tx.Statement.Table == (linemanager.StateRecord{}).TableName() {
+				pauseHealth()
+			}
+		}))
+		before, backup := badCalls.Load(), goodCalls.Load()
+		for _, id := range []string{"stalled-first", "stalled-second"} {
+			resp, done := httptest.NewRecorder(), make(chan struct{})
+			go func() {
+				defer close(done)
+				engine.ServeHTTP(resp, makeRequest(id))
+			}()
+			for _, ready := range []chan struct{}{diagnostic, health, done} {
+				select {
+				case <-ready:
+				case <-time.After(3 * time.Second):
+					unblock()
+					<-done
+					t.Fatal("relay or independent writer stalled on observation SQL")
+				}
+			}
+			require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+			assert.Contains(t, resp.Body.String(), "hello")
+		}
+		assert.Equal(t, before+2, badCalls.Load())
+		assert.Equal(t, backup+2, goodCalls.Load())
+		unblock()
+		require.NoError(t, manager.FlushObservations(t.Context()))
+		for _, id := range []string{"stalled-first", "stalled-second"} {
+			detail, err := manager.TraceDetail(id)
+			require.NoError(t, err)
+			assert.Equal(t, "success", detail.Status)
+			assert.Len(t, detail.Attempts, 2)
+			var count int64
+			require.NoError(t, db.Model(&model.Log{}).Where("request_id = ? AND type = ?", id, model.LogTypeConsume).Count(&count).Error)
+			assert.EqualValues(t, 1, count)
+		}
+	})
 	t.Run("mixed-group-weights-queue-and-designated-backup", func(t *testing.T) {
 		verifyMixedGroupRelay(t, manager, cfg, channels[0], engine, makeRequest)
 	})
@@ -741,6 +817,7 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		var consumption int64
 		require.NoError(t, db.Model(&model.Log{}).Where("request_id = ? AND type = ?", "admission-rejected", model.LogTypeConsume).Count(&consumption).Error)
 		assert.Zero(t, consumption)
+		require.NoError(t, manager.FlushObservations(t.Context()))
 		var rejected linemanager.Trace
 		require.NoError(t, db.First(&rejected, "id = ?", "admission-rejected").Error)
 		assert.Zero(t, rejected.AttemptsCount)
@@ -804,6 +881,7 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		assert.Equal(t, http.StatusOK, second.Code, second.Body.String())
 		assert.Equal(t, primaryBefore, badCalls.Load())
 		assert.Equal(t, backupBefore+1, goodCalls.Load())
+		require.NoError(t, manager.FlushObservations(t.Context()))
 		var trace linemanager.Trace
 		require.NoError(t, db.First(&trace, "id = ?", "redistribute-queued").Error)
 		assert.True(t, trace.Success)
@@ -861,6 +939,7 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 		assert.Equal(t, http.StatusOK, first.Code, first.Body.String())
 		assert.Equal(t, int32(1), badCalls.Load()-badBefore, "queued request must not call the manually stopped upstream")
 		assert.Equal(t, int32(1), goodCalls.Load()-goodBefore)
+		require.NoError(t, manager.FlushObservations(t.Context()))
 		var stopped linemanager.Trace
 		require.NoError(t, db.First(&stopped, "id = ?", "queue-stopped").Error)
 		assert.Zero(t, stopped.AttemptsCount)
@@ -904,6 +983,7 @@ func TestLineManagerNativeRelayRetryAndBilling(t *testing.T) {
 			request.Header.Set("X-Test-Request-Id", tc.name)
 			w := &terminalRecorder{ResponseRecorder: httptest.NewRecorder(), cancel: cancel, mode: tc.mode}
 			engine.ServeHTTP(w, request)
+			require.NoError(t, manager.FlushObservations(t.Context()))
 			saved, err := manager.TraceDetail(tc.name)
 			require.NoError(t, err)
 			require.Len(t, saved.Attempts, 1)

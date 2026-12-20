@@ -50,7 +50,7 @@ func beginSnapshotRequest(t *testing.T, group string, token int, allowed []strin
 	common.SetContextKey(c, constant.ContextKeyTokenId, token)
 	channel, err := Begin(c, "a", allowed)
 	if request := RequestOf(c); request != nil {
-		t.Cleanup(request.Cancel)
+		t.Cleanup(func() { request.Finish(c) })
 	}
 	return c, channel, err
 }

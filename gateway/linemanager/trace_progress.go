@@ -7,8 +7,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// StartAttempt registers intent immediately before the one upstream dispatch.
-// A crash can prove dispatch was admitted, never whether the provider executed it.
+// StartAttempt captures intent immediately before dispatch. A running snapshot
+// is never evidence that the provider accepted a request.
 func (r *Request) StartAttempt(c *gin.Context) error {
 	if err := r.beginExecution(c); err != nil {
 		return err
@@ -21,7 +21,7 @@ func (r *Request) StartAttempt(c *gin.Context) error {
 	trace.Attempts = append(trace.Attempts, entry)
 	trace.AttemptsCount = len(trace.Attempts)
 	r.pendingAttempt = &entry
-	if err := r.Manager.SaveTrace(trace); err != nil {
+	if err := r.saveProgress(trace); err != nil {
 		r.pendingAttempt.Phase = "not_dispatched"
 		r.pendingAttempt.Error = "attempt registration failed; upstream dispatch was not started"
 		r.execution.close()
