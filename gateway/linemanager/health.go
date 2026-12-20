@@ -752,40 +752,96 @@ func (m *Manager) observationOutcomesLocked(attempts []Attempt, epochs map[strin
 	return outcomes
 }
 
+type requestObservation struct {
+	requestID string
+	attempts  []Attempt
+	epochs    map[string]uint64
+	config    Config
+}
+
+type observationBatch struct {
+	requests []requestObservation
+	done     chan struct{}
+}
+
 func (m *Manager) ObserveRequest(requestID string, attempts []Attempt, epochs map[string]uint64, cfg Config) {
 	if len(attempts) == 0 || len(epochs) == 0 {
 		return
 	}
+	request := requestObservation{requestID, attempts, epochs, cfg}
+	var batch *observationBatch
+	var modelKey string
+	// Only share a commit when all requests target one standalone model window.
+	if !m.clustered() && !cfg.Policies.Enabled && len(attempts) == 1 && attempts[0].ChannelID > 0 && attempts[0].Model != "" {
+		modelKey = HealthEntity{Scope: "model", ChannelID: attempts[0].ChannelID, Model: attempts[0].Model}.Key()
+		m.pendingMu.Lock()
+		if pending := m.pendingHealth[modelKey]; pending != nil && len(pending.requests) < 64 {
+			pending.requests = append(pending.requests, request)
+			m.pendingMu.Unlock()
+			<-pending.done
+			return
+		}
+		if m.pendingHealth == nil {
+			m.pendingHealth = make(map[string]*observationBatch)
+		}
+		batch = &observationBatch{requests: []requestObservation{request}, done: make(chan struct{})}
+		m.pendingHealth[modelKey] = batch
+		m.pendingMu.Unlock()
+		defer close(batch.done)
+	}
 	end, err := m.beginObservation(attempts)
+	if batch != nil {
+		m.pendingMu.Lock()
+		if m.pendingHealth[modelKey] == batch {
+			delete(m.pendingHealth, modelKey)
+		}
+		m.pendingMu.Unlock()
+	}
 	if err != nil {
 		common.SysError("line manager shared health unavailable: " + err.Error())
 		return
 	}
 	defer end()
+	requests := []requestObservation{request}
+	if batch != nil {
+		requests = batch.requests
+	}
+	samples := make(map[string][]healthkit.Sample)
 	m.mu.RLock()
-	outcomes := m.observationOutcomesLocked(attempts, epochs, cfg)
+	for _, observation := range requests {
+		outcomes := m.observationOutcomesLocked(observation.attempts, observation.epochs, observation.config)
+		for key, outcome := range outcomes {
+			samples[key] = append(samples[key], healthkit.Sample{RequestID: observation.requestID, Epoch: observation.epochs[key], At: time.Now(), Outcome: outcome})
+		}
+	}
 	m.mu.RUnlock()
-	if len(outcomes) == 0 {
+	if len(samples) == 0 {
 		return
 	}
-	keys := make([]string, 0, len(outcomes))
-	for key := range outcomes {
+	keys := make([]string, 0, len(samples))
+	for key := range samples {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	staged, publish := m.engine.Stage(keys)
 	states := make([]healthkit.State, 0, len(keys))
 	events := []healthkit.Event{}
-	now := time.Now()
 	for _, key := range keys {
-		state, event, err := staged.Observe(key, healthkit.Sample{RequestID: requestID, Epoch: epochs[key], At: now, Outcome: outcomes[key]})
-		if err != nil && !errors.Is(err, healthkit.ErrStaleEpoch) {
-			common.SysError("line manager observe: " + err.Error())
-			continue
+		var latest healthkit.State
+		for _, sample := range samples[key] {
+			state, event, err := staged.Observe(key, sample)
+			if err != nil && !errors.Is(err, healthkit.ErrStaleEpoch) {
+				common.SysError("line manager observe: " + err.Error())
+				continue
+			}
+			latest = state
+			if event != nil {
+				events = append(events, *event)
+				requestID = sample.RequestID
+			}
 		}
-		states = append(states, state)
-		if event != nil {
-			events = append(events, *event)
+		if latest.Key != "" {
+			states = append(states, latest)
 		}
 	}
 	if err := m.persistStagedHealth(states, events, requestID, publish); err != nil {

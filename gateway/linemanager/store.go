@@ -64,7 +64,7 @@ type Trace struct {
 	StartConcurrency *int64    `json:"start_concurrency,omitempty"`
 	NodeID           string    `gorm:"size:100;index" json:"node_id,omitempty"`
 	ID               string    `gorm:"primaryKey;size:100" json:"id"`
-	CreatedAt        int64     `gorm:"index" json:"created_at"`
+	CreatedAt        int64     `gorm:"index;index:idx_trace_backfill,priority:2" json:"created_at"`
 	UserID           int       `gorm:"index" json:"user_id"`
 	TokenID          int       `gorm:"index" json:"token_id"`
 	Alias            string    `gorm:"index;size:200" json:"alias"`
@@ -75,7 +75,7 @@ type Trace struct {
 	Status           string    `gorm:"size:24;index" json:"status"`
 	Quality          string    `gorm:"size:24" json:"quality"`
 	ActualLineID     string    `gorm:"size:120;index" json:"actual_line_id"`
-	AttemptsIndexed  bool      `json:"-"`
+	AttemptsIndexed  bool      `gorm:"index:idx_trace_backfill,priority:1" json:"-"`
 	DetailsExpired   bool      `json:"details_expired"`
 	Success          bool      `gorm:"index" json:"success"`
 	AttemptsCount    int       `json:"attempts_count"`
@@ -164,6 +164,8 @@ type Manager struct {
 	// Acquire before mu. Warm routing readers need neither writer lock.
 	healthChanges     sync.RWMutex
 	channelWrites     [64]sync.Mutex
+	pendingMu         sync.Mutex
+	pendingHealth     map[string]*observationBatch
 	mu                sync.RWMutex
 	db                *gorm.DB
 	snapshot          Snapshot

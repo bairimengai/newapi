@@ -139,6 +139,50 @@ func TestRoutingReadsCommittedHealthDuringOtherChannelWrite(t *testing.T) {
 	assert.True(t, m.EligibleState(other))
 }
 
+func TestQueuedModelObservationsCommitOnce(t *testing.T) {
+	manager := testHealthManager(t)
+	target := routekit.Target{ChannelID: 9, Model: "hot"}
+	epochs := manager.Epochs(target)
+	config := manager.Snapshot().Config
+	var writes atomic.Int32
+	require.NoError(t, manager.db.Callback().Update().Before("gorm:update").Register("count_health_writes", func(tx *gorm.DB) {
+		if tx.Statement.Table == (StateRecord{}).TableName() {
+			writes.Add(1)
+		}
+	}))
+	manager.channelWrites[9].Lock()
+	release := sync.OnceFunc(manager.channelWrites[9].Unlock)
+	var workers sync.WaitGroup
+	defer func() { release(); workers.Wait() }()
+	for index, item := range []struct{ id, quality string }{
+		{"first", "success"}, {"first", "success"}, {"penalty", "failure"}, {"late", "success"},
+	} {
+		workers.Go(func() {
+			manager.ObserveRequest(item.id, []Attempt{{ChannelID: 9, Model: "hot", Quality: item.quality}}, epochs, config)
+		})
+		require.Eventually(t, func() bool {
+			manager.pendingMu.Lock()
+			defer manager.pendingMu.Unlock()
+			batch := manager.pendingHealth["model:9:hot"]
+			return batch != nil && len(batch.requests) == index+1
+		}, 3*time.Second, time.Millisecond)
+	}
+	release()
+	workers.Wait()
+	assert.EqualValues(t, 1, writes.Load())
+	var incidents []Incident
+	require.NoError(t, manager.db.Find(&incidents).Error)
+	require.Len(t, incidents, 1)
+	assert.Equal(t, "penalty", incidents[0].RequestID)
+	restarted, err := Open(manager.db)
+	require.NoError(t, err)
+	state := restarted.engine.Snapshot("model:9:hot")
+	assert.Equal(t, healthkit.Disabled, state.Phase)
+	assert.Equal(t, 1, state.Successes)
+	assert.Equal(t, 1, state.Failures)
+	assert.NotContains(t, state.Seen, "late")
+}
+
 func TestConcurrentRetryChainsPreserveEachRequestOnce(t *testing.T) {
 	m := testHealthManager(t)
 	epochs := m.Epochs(routekit.Target{ChannelID: 1, Model: "one"})
