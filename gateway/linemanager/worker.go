@@ -23,9 +23,21 @@ func (m *Manager) StartWorker(probe func(context.Context, int, string) healthkit
 		m.mu.Unlock()
 		return
 	}
+	m.workerMu.Lock()
+	select {
+	case <-m.stop:
+		m.workerMu.Unlock()
+		m.mu.Unlock()
+		return
+	default:
+	}
+	done := make(chan struct{})
+	m.workerDone = done
+	m.workerMu.Unlock()
 	m.workerRunning = true
 	m.mu.Unlock()
 	go func() {
+		defer close(done)
 		defer func() { m.mu.Lock(); m.workerRunning = false; m.mu.Unlock() }()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -87,7 +99,9 @@ func (m *Manager) StartWorker(probe func(context.Context, int, string) healthkit
 			}
 		}, false)
 		lastMaintenance := time.Now()
-		launch(func(context.Context) {
+		launch(func(ctx context.Context) {
+			// Failed cleanups stay pending for the next tick.
+			_ = m.closeLostTraces(ctx)
 			if err := m.ReplayTraceSpool(10); err != nil {
 				common.SysError("line manager diagnostic replay: " + err.Error())
 			}
@@ -135,13 +149,38 @@ func (m *Manager) reconcileNativeHealth() {
 	}
 }
 func (m *Manager) StopWorker() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.workerMu.Lock()
+	defer m.workerMu.Unlock()
 	select {
 	case <-m.stop:
 	default:
 		close(m.stop)
 	}
+}
+
+// Shutdown runs after HTTP shutdown. Queued writes and the maintenance
+// worker share the remaining deadline before the gateway closes its DB.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.StopWorker()
+	if err := m.flushObservations(ctx, true); err != nil {
+		return err
+	}
+	m.workerMu.Lock()
+	done := m.workerDone
+	m.workerMu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	for m.writers != nil && m.writers.unclosedCount() > 0 {
+		if err := m.closeLostTraces(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *Manager) tickHealth(now time.Time) error {
@@ -167,7 +206,7 @@ func (m *Manager) tickHealth(now time.Time) error {
 	if len(changed) == 0 && len(events) == 0 {
 		return nil
 	}
-	if err := m.persistStagedHealth(changed, events, "", publish); err != nil {
+	if err := m.persistStagedHealth(changed, events, nil, publish); err != nil {
 		common.SysError("line manager health timer: " + err.Error())
 		return err
 	}
@@ -177,8 +216,8 @@ func (m *Manager) tickHealth(now time.Time) error {
 	return nil
 }
 
-// The selection path does not rely on a timer having run. Expired force state
-// must be persisted before another dispatch observes the newly available epoch.
+// Synchronous management and cluster paths persist expiry before returning.
+// Standalone relay uses the committed phase and previews the new epoch.
 func (m *Manager) expireForcedKeys(keys []string) error {
 	now := time.Now()
 	due := false

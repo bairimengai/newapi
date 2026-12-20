@@ -32,6 +32,11 @@ func testHealthManager(t *testing.T) *Manager {
 	t.Cleanup(func() { _ = pool.Close() })
 	m, err := Open(db)
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, m.FlushObservations(ctx))
+	})
 	cfg := m.Snapshot().Config
 	cfg.Health.InstantFailure = true
 	cfg.Health.Scope = "model"
@@ -227,6 +232,7 @@ func TestFaultSwitchMailRecordAndEscaping(t *testing.T) {
 	previous := Attempt{ChannelID: 1, Model: "<old>", Number: 1, Quality: "failure", Status: 503, Error: "upstream Bearer topsecret sk-secretlongtoken"}
 	current := Attempt{ChannelID: 2, Model: "new", Number: 2, Quality: "success", Success: true, ResponseWritten: true}
 	m.RecordSwitch("r-1", previous, current)
+	require.NoError(t, m.FlushObservations(t.Context()))
 	var records []Incident
 	require.NoError(t, m.db.Find(&records).Error)
 	require.Len(t, records, 1)
@@ -240,6 +246,7 @@ func TestFaultSwitchMailRecordAndEscaping(t *testing.T) {
 	assert.Contains(t, body, "切换后本次尝试成功")
 	previous.Success = true
 	m.RecordSwitch("r-2", previous, current)
+	require.NoError(t, m.FlushObservations(t.Context()))
 	var count int64
 	require.NoError(t, m.db.Model(&Incident{}).Count(&count).Error)
 	assert.Equal(t, int64(1), count)

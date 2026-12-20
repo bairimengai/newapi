@@ -24,6 +24,7 @@ const requestKey = "line_manager_request"
 const TargetModelKey = service.LineTargetModelKey
 
 type Request struct {
+	local            *requestDiagnostic
 	Manager          *Manager
 	Session          *routekit.Session
 	Config           Config
@@ -77,19 +78,21 @@ func Begin(c *gin.Context, alias string, groups []string) (selected *model.Chann
 	group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 	autoGroup := group == "auto"
 	tokenID := strconv.Itoa(common.GetContextKeyInt(c, constant.ContextKeyTokenId))
-	m.mu.RLock()
+	lock := m.relayLock()
+	lock.RLock()
 	limits := m.modelLimits
 	line, source := resolveAlias(m.snapshot.Config.Routing, alias, tokenID, group)
 	if line == "" {
 		if order := m.snapshot.Config.ModelOrder[alias]; len(order) > 0 {
 			c.Set(service.ModelChannelOrderKey, order)
 		}
-		m.mu.RUnlock()
+		lock.RUnlock()
 		return nil, nil
 	}
-	snapshot := Snapshot{Revision: m.snapshot.Revision, Config: cloneConfig(m.snapshot.Config)}
+	snapshot := m.snapshot
 	session, err := m.router.BeginAlias(routekit.Request{TokenID: tokenID, Group: group, Alias: alias, Authorized: true}, line, source)
-	m.mu.RUnlock()
+	lock.RUnlock()
+	snapshot.Config = cloneConfig(snapshot.Config)
 	registered := false
 	started := time.Now()
 	defer func() {
@@ -102,7 +105,10 @@ func Begin(c *gin.Context, alias string, groups []string) (selected *model.Chann
 			c.Set(common.RequestIdKey, id)
 		}
 		trace := Trace{ID: id, CreatedAt: started.Unix(), UserID: common.GetContextKeyInt(c, constant.ContextKeyUserId), TokenID: common.GetContextKeyInt(c, constant.ContextKeyTokenId), Alias: alias, LineID: line, GroupName: group, BindingSource: source, Revision: snapshot.Revision, Status: "failed", Quality: "unknown", UsageSource: "unknown", Error: SanitizeError(failure.Error(), c), CompleteMS: time.Since(started).Milliseconds()}
-		if e := m.PersistFinalTrace(trace); e != nil {
+		if m.writers != nil {
+			trace.ClosedNS = time.Now().UnixNano()
+			m.writers.diagnostics.put(nil, diagnosticWrite{trace: trace}, traceBytes(trace), 0, true)
+		} else if e := m.PersistFinalTrace(trace); e != nil {
 			common.SysError("line admission diagnostic unavailable: " + e.Error())
 		}
 	}()
@@ -120,27 +126,12 @@ func Begin(c *gin.Context, alias string, groups []string) (selected *model.Chann
 		}
 	}()
 	c.Request = c.Request.WithContext(requestCtx)
-	// Fail before reserving quota if durable state is unavailable.
-	sqlDB, err := m.db.DB()
-	if err != nil {
-		return nil, err
-	}
-	pingCtx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
-	err = sqlDB.PingContext(pingCtx)
-	cancel()
-	if err != nil {
-		return nil, errors.New("line state database unavailable")
-	}
 	r := &Request{Manager: m, modelLimits: limits, Session: session, Config: snapshot.Config, Revision: snapshot.Revision, Alias: alias, Group: group, Started: session.Metadata().StartedAt, Epochs: map[string]uint64{}, Cancel: requestCancel, context: requestCtx}
 	if c.GetString(common.RequestIdKey) == "" {
 		c.Set(common.RequestIdKey, common.NewRequestId())
 	}
-	if err := m.ReserveTraceSpool(c.GetString(common.RequestIdKey)); err != nil {
+	if err := r.registerDiagnostic(c); err != nil {
 		return nil, err
-	}
-	if err := m.StartTraceContext(requestCtx, r.traceBase(c)); err != nil {
-		m.ReleaseTraceSpool(c.GetString(common.RequestIdKey))
-		return nil, errors.New("line request registration unavailable")
 	}
 	registered = true
 	defer func() {
@@ -200,7 +191,7 @@ func Begin(c *gin.Context, alias string, groups []string) (selected *model.Chann
 		ch := &model.Channel{}
 		err := model.DB.WithContext(requestCtx).First(ch, "id = ?", t.ChannelID).Error
 		frozen := r.Channels[t.ChannelID]
-		if err != nil || ch == nil || frozen == nil || ch.Status != common.ChannelStatusEnabled || ch.Key == "" || ch.Key != frozen.Key || !m.EligibleState(t) {
+		if err != nil || ch == nil || frozen == nil || ch.Status != common.ChannelStatusEnabled || ch.Key == "" || ch.Key != frozen.Key || !m.eligibleForRelay(t) {
 			return false
 		}
 		if allowed, _ := model.ChannelSatisfiesFilters(ch, t.Model, service.GetChannelConstraints(c).Filters); !allowed {
@@ -313,10 +304,15 @@ func (r *Request) channelForTarget(c *gin.Context) (*model.Channel, error) {
 	if err != nil {
 		return nil, err
 	}
-	if ch.Status != common.ChannelStatusEnabled || !r.Manager.EligibleState(r.Target) {
+	if ch.Status != common.ChannelStatusEnabled || !r.Manager.eligibleForRelay(r.Target) {
 		return nil, errors.New("selected channel became unavailable")
 	}
-	epochs := r.Manager.Epochs(r.Target)
+	var epochs map[string]uint64
+	if r.local != nil {
+		epochs = r.Manager.observationEpochs(r.Target, r.Config)
+	} else {
+		epochs = r.Manager.Epochs(r.Target)
+	}
 	if r.Manager.clustered() {
 		for _, key := range r.Manager.targetHealthKeys(r.Target) {
 			if _, ok := epochs[key]; !ok {
@@ -455,9 +451,8 @@ func (r *Request) Record(c *gin.Context, o *Observer, apiErr *types.NewAPIError,
 	ApplyProtocolAttempt(c, o, &entry)
 	r.Attempts = append(r.Attempts, entry)
 	r.pendingAttempt = nil
-	// Each completed attempt survives a crash during a later retry. If progress
-	// cannot be committed, stop retrying; Finish still spools the final evidence.
-	progressErr := r.Manager.SaveTrace(r.progressTrace(c))
+	// Only clustered dispatch needs a synchronous durable progress fence.
+	progressErr := r.saveProgress(r.progressTrace(c))
 	if progressErr != nil {
 		common.SysError("line attempt progress persistence failed: " + progressErr.Error())
 	}
@@ -560,6 +555,12 @@ func (r *Request) Finish(c *gin.Context) {
 		// A final gateway JSON error also writes a response. Only a committed
 		// upstream attempt proves that a failed answer was interrupted.
 		trace.Status = "interrupted"
+	}
+	if r.local != nil {
+		trace.ClosedNS = time.Now().UnixNano()
+		r.saveLocalTrace(trace, true)
+		r.Manager.queueHealth(trace, r.Epochs, r.Config)
+		return
 	}
 	if err := r.Manager.PersistFinalTrace(trace); err != nil {
 		common.SysError(fmt.Sprintf("line trace persistence failed request=%s: %v", trace.ID, err))

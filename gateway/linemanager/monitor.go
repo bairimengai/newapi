@@ -214,6 +214,26 @@ func (m *Manager) MonitorMetrics(parent context.Context) string {
 	} else {
 		fmt.Fprintf(&out, "newapi_line_admission_global 0\nnewapi_line_channel_inflight %d\nnewapi_line_channel_queued %d\n", active, queued)
 	}
+	if w := m.writers; w != nil {
+		fmt.Fprintf(&out, "newapi_line_active_requests %d\n", w.active.Load())
+		fmt.Fprintf(&out, "newapi_line_unclosed_diagnostics %d\n", w.unclosedCount())
+		for _, name := range []string{"diagnostic", "health"} {
+			var stats writeStats
+			if name == "diagnostic" {
+				stats = w.diagnostics.stats()
+			} else {
+				stats = w.health.stats()
+			}
+			fmt.Fprintf(&out, "newapi_line_queue_pending{queue=%q} %d\n", name, stats.Pending)
+			fmt.Fprintf(&out, "newapi_line_queue_reserved{queue=%q} %d\n", name, stats.Reserved)
+			fmt.Fprintf(&out, "newapi_line_queue_capacity{queue=%q} %d\n", name, stats.Capacity)
+			fmt.Fprintf(&out, "newapi_line_queue_bytes{queue=%q} %d\n", name, stats.Bytes)
+			fmt.Fprintf(&out, "newapi_line_queue_byte_limit{queue=%q} %d\n", name, stats.ByteLimit)
+			fmt.Fprintf(&out, "newapi_line_queue_dropped_total{queue=%q} %d\n", name, stats.Dropped)
+			fmt.Fprintf(&out, "newapi_line_queue_failed_total{queue=%q} %d\n", name, stats.Failed)
+			fmt.Fprintf(&out, "newapi_line_queue_coalesced_total{queue=%q} %d\n", name, stats.Coalesced)
+		}
+	}
 	spool := m.SpoolStatus()
 	fmt.Fprintf(&out, "newapi_line_spool_pending %d\nnewapi_line_spool_bytes %d\nnewapi_line_spool_oldest_seconds %d\nnewapi_line_spool_lost_total %d\n", spool.Pending, spool.Bytes, spool.OldestSeconds, spool.Lost)
 	var heap runtime.MemStats

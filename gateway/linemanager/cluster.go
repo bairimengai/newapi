@@ -89,7 +89,8 @@ func databaseMillis(db *gorm.DB) (int64, error) {
 const coordinationAttempts = 6
 
 // coordinationTransaction is only for database coordination before dispatch,
-// or idempotent admission cleanup. Callbacks must not perform external I/O or
+// idempotent admission cleanup or diagnostic writes. Never retry an upstream
+// call or settlement. Callbacks must not perform external I/O or
 // publish in-memory state. Replay requires a successfully rolled-back body;
 // Begin, rollback, and commit errors are never replayed.
 func coordinationTransaction(ctx context.Context, db *gorm.DB, fn func(*gorm.DB) error) error {

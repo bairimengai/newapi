@@ -43,13 +43,15 @@ type traceSpoolEntry struct {
 // Version 1 final trace files remain readable. Version 2 adds immutable events;
 // no replay path invokes inference, settlement or health observation.
 type traceSpoolEnvelope struct {
-	Version    int       `json:"version"`
-	CreatedAt  int64     `json:"created_at"`
-	Trace      Trace     `json:"trace"`
-	Kind       string    `json:"kind,omitempty"`
-	EventID    string    `json:"event_id,omitempty"`
-	Incident   *Incident `json:"incident,omitempty"`
-	Recipients string    `json:"recipients,omitempty"`
+	RegisteredNS int64     `json:"registered_ns,omitempty"`
+	ClosedNS     int64     `json:"closed_ns,omitempty"`
+	Version      int       `json:"version"`
+	CreatedAt    int64     `json:"created_at"`
+	Trace        Trace     `json:"trace"`
+	Kind         string    `json:"kind,omitempty"`
+	EventID      string    `json:"event_id,omitempty"`
+	Incident     *Incident `json:"incident,omitempty"`
+	Recipients   string    `json:"recipients,omitempty"`
 }
 type SpoolQuarantineRecord struct {
 	ID           string `json:"id"`
@@ -429,7 +431,7 @@ func (m *Manager) PersistFinalTrace(trace Trace) error {
 	if err := m.SaveTrace(trace); err == nil {
 		return nil
 	}
-	return m.enqueueSpool(traceSpoolEnvelope{Version: 1, CreatedAt: time.Now().Unix(), Trace: trace}, trace.ID)
+	return m.enqueueSpool(traceSpoolEnvelope{Version: 1, CreatedAt: time.Now().Unix(), Trace: trace, RegisteredNS: trace.RegisteredNS, ClosedNS: trace.ClosedNS}, trace.ID)
 }
 func (m *Manager) enqueueSpool(envelope traceSpoolEnvelope, reservation string) error {
 	s, err := m.traceSpool()
@@ -496,7 +498,7 @@ func (m *Manager) enqueueSpool(envelope traceSpoolEnvelope, reservation string) 
 		if !committed {
 			s.lost++
 		}
-		s.lastError = "persistent diagnostic write failed; new enhanced requests are blocked"
+		s.lastError = "persistent diagnostic write failed"
 		return errors.New(s.lastError)
 	}
 	s.lastError = "database write failed; diagnostic evidence durably queued"
@@ -519,6 +521,8 @@ func (s *traceSpool) readEnvelopeLocked(name, path string) (traceSpoolEnvelope, 
 }
 func (m *Manager) restoreSpoolEnvelope(envelope traceSpoolEnvelope) error {
 	if envelope.Version == 1 {
+		envelope.Trace.RegisteredNS = envelope.RegisteredNS
+		envelope.Trace.ClosedNS = envelope.ClosedNS
 		return m.RestoreFinalTrace(sanitizeSpoolTrace(envelope.Trace))
 	}
 	incident := *envelope.Incident

@@ -267,8 +267,9 @@ func (m *Manager) entityLocked(key string) (HealthEntity, error) {
 	return HealthEntity{Scope: scope, ChannelID: id, Model: name}, nil
 }
 func (m *Manager) targetHealthKeys(t routekit.Target) []string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	lock := m.relayLock()
+	lock.RLock()
+	defer lock.RUnlock()
 	return m.targetHealthKeysLocked(t)
 }
 func (m *Manager) targetHealthKeysLocked(t routekit.Target) []string {

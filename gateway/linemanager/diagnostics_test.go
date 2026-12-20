@@ -326,6 +326,7 @@ func TestBoundRequestWithoutEligibleChannelStillHasTrace(t *testing.T) {
 	common.SetContextKey(c, constant.ContextKeyUserId, 1)
 	_, err = Begin(c, "a", []string{"default"})
 	require.ErrorIs(t, err, routekit.ErrExhausted)
+	require.NoError(t, m.FlushObservations(t.Context()))
 	trace, err := m.TraceDetail("no-eligible-request")
 	require.NoError(t, err)
 	require.Equal(t, "failed", trace.Status)

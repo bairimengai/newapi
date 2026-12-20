@@ -191,8 +191,10 @@ func main() {
 	// schedules and executes them. Master-only execution and the UpdateTask
 	// switch are enforced inside the runner and each handler's Enabled().
 	controller.RegisterScheduledSystemTasks()
+	monitorCtx, stopMonitoring := context.WithCancel(context.Background())
+	defer stopMonitoring()
 	if linemanager.Default != nil {
-		if err := linemanager.Default.StartMonitoring(context.Background()); err != nil {
+		if err := linemanager.Default.StartMonitoring(monitorCtx); err != nil {
 			common.FatalLog("line manager monitoring: " + err.Error())
 			return
 		}
@@ -272,6 +274,14 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
+	}
+	stopMonitoring()
+	if linemanager.Default != nil {
+		drainCtx, cancelDrain := context.WithTimeout(ctx, 10*time.Second)
+		if err := linemanager.Default.Shutdown(drainCtx); err != nil {
+			common.SysError(common.LogText("line manager shutdown incomplete: %v", err))
+		}
+		cancelDrain()
 	}
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {

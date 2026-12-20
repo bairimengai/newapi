@@ -155,6 +155,7 @@ func (Trace) TableName() string       { return "line_manager_traces" }
 func (Incident) TableName() string    { return "line_manager_incidents" }
 
 type Manager struct {
+	writers       *requestWriters
 	cluster       *clusterRuntime
 	execution     executionControl
 	modelLimits   map[admissionModel]int
@@ -175,6 +176,8 @@ type Manager struct {
 	healthEntities    map[string]HealthEntity
 	probeSeedRevision int64
 	workerRunning     bool
+	workerMu          sync.Mutex
+	workerDone        chan struct{}
 	stop              chan struct{}
 }
 
@@ -275,12 +278,49 @@ func Open(db *gorm.DB) (*Manager, error) {
 		if err = m.db.Model(&AttemptRecord{}).Where("phase = ?", "running").Updates(map[string]any{"phase": "unknown", "quality": "unknown", "error": "process ended before the attempt outcome was recorded"}).Error; err != nil {
 			return nil, err
 		}
+		m.initRequestWriters()
 	}
 	return m, nil
 }
+
+// Relay only reads snapshot, router, modelLimits and states. Standalone
+// requests must not queue behind Manager.mu during a probe, configuration
+// change or manual health transaction. Management and cluster readers keep
+// using the original lock. Writers publish to both under the same lock order.
+func (m *Manager) relayLock() *sync.RWMutex {
+	if m.writers != nil {
+		return &m.writers.relayMu
+	}
+	return &m.mu
+}
+
+func (m *Manager) publishRoutingLocked(next Snapshot) error {
+	limits := physicalLimits(next.Config)
+	if w := m.writers; w != nil {
+		w.relayMu.Lock()
+		defer w.relayMu.Unlock()
+	}
+	if err := m.router.Publish(next.Config.Routing); err != nil {
+		return err
+	}
+	m.modelLimits, m.snapshot = limits, next
+	return nil
+}
+
+func (m *Manager) publishRecordsLocked(records []StateRecord) {
+	if w := m.writers; w != nil {
+		w.relayMu.Lock()
+		defer w.relayMu.Unlock()
+	}
+	for _, record := range records {
+		m.states[record.Key] = record
+	}
+}
+
 func (m *Manager) InMaintenance() bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	lock := m.relayLock()
+	lock.RLock()
+	defer lock.RUnlock()
 	return m.snapshot.Config.Maintenance
 }
 
@@ -357,11 +397,9 @@ func (m *Manager) publish(expected int64, cfg Config, actor int, note string, qu
 		return Snapshot{}, err
 	}
 	// Config was validated before committing; Publish only swaps a valid snapshot.
-	if err = m.router.Publish(cfg.Routing); err != nil {
+	if err = m.publishRoutingLocked(Snapshot{Revision: expected + 1, Config: cloneConfig(cfg)}); err != nil {
 		return Snapshot{}, err
 	}
-	m.modelLimits = physicalLimits(cfg)
-	m.snapshot = Snapshot{Revision: expected + 1, Config: cloneConfig(cfg)}
 	return Snapshot{Revision: expected + 1, Config: cloneConfig(cfg)}, nil
 }
 
@@ -371,6 +409,18 @@ func (m *Manager) SaveTrace(trace Trace) error {
 func (m *Manager) RestoreFinalTrace(trace Trace) error {
 	return m.saveTrace(trace, true)
 }
+
+func (m *Manager) diagnosticTransaction(fn func(*gorm.DB) error) error {
+	if m.writers != nil {
+		// Concurrent writers can invalidate a SQLite snapshot between SELECT
+		// and UPDATE. Retry only confirmed rollbacks within one time budget.
+		return coordinationTransaction(context.Background(), m.db, fn)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return m.db.WithContext(ctx).Transaction(fn)
+}
+
 func (m *Manager) saveTrace(trace Trace, recovered bool) error {
 	if len(trace.Attempts) > 0 {
 		trace.AttemptsCount = len(trace.Attempts)
@@ -397,19 +447,35 @@ func (m *Manager) saveTrace(trace Trace, recovered bool) error {
 			trace.Status = "success"
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	initial := trace
+	return m.diagnosticTransaction(func(tx *gorm.DB) error {
+		trace := initial
 		var existing Trace
-		err := tx.Where("id = ?", trace.ID).First(&existing).Error
-		if err == nil {
+		found := tx.Where("id = ?", trace.ID).Limit(1).Find(&existing)
+		if found.Error != nil {
+			return found.Error
+		}
+		if found.RowsAffected != 0 {
+			// A standalone snapshot can arrive without a prior INSERT. Never
+			// overwrite another registration with the same diagnostic ID.
+			if existing.RegisteredNS != 0 && trace.RegisteredNS != 0 && trace.RegisteredNS != existing.RegisteredNS {
+				return fmt.Errorf("%w: conflicting registration", ErrDiagnosticConflict)
+			}
 			trace.StartConcurrency = existing.StartConcurrency
 			trace.RegisteredNS = existing.RegisteredNS
+			closed := trace.ClosedNS
 			trace.ClosedNS = existing.ClosedNS
 			if existing.Status == "running" && trace.Status != "running" {
-				trace.ClosedNS = time.Now().UnixNano()
+				trace.ClosedNS = closed
+				if trace.ClosedNS == 0 {
+					trace.ClosedNS = time.Now().UnixNano()
+				}
 			}
-			canRecover := recovered && existing.Status == "unknown" && existing.Error == "process ended before a final diagnostic record" && existing.UserID == trace.UserID && existing.TokenID == trace.TokenID && existing.Revision == trace.Revision && existing.Alias == trace.Alias && existing.LineID == trace.LineID
+			interrupted := existing.Error == "process ended before a final diagnostic record" || existing.Error == lostDiagnostic && initial.RegisteredNS != 0
+			canRecover := recovered && existing.Status == "unknown" && interrupted && existing.UserID == trace.UserID && existing.TokenID == trace.TokenID && existing.Revision == trace.Revision && existing.Alias == trace.Alias && existing.LineID == trace.LineID
+			if canRecover && closed != 0 {
+				trace.ClosedNS = closed
+			}
 			if existing.Status != "running" && !canRecover {
 				left, right := existing, trace
 				left.Attempts = nil
@@ -428,12 +494,15 @@ func (m *Manager) saveTrace(trace Trace, recovered bool) error {
 			if result.RowsAffected == 0 {
 				return errors.New("trace finalization changed concurrently")
 			}
-		} else if errors.Is(err, gorm.ErrRecordNotFound) {
+		} else {
 			if err := tx.Create(&trace).Error; err != nil {
 				return err
 			}
-		} else {
-			return err
+		}
+		if trace.DetailsExpired && len(trace.Attempts) == 0 {
+			// A compact terminal summary supersedes any running snapshot.
+			return tx.Model(&AttemptRecord{}).Where("trace_id = ? AND phase = ?", trace.ID, "running").
+				Updates(map[string]any{"phase": "unknown", "quality": "unknown"}).Error
 		}
 		return saveAttempts(tx, trace)
 	})
